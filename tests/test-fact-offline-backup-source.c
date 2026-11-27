@@ -1799,13 +1799,14 @@ test_restore_begin_authenticated (void)
     g_assert_cmpuint (committed.revision, ==, prepared_revision);
     wyl_fact_offline_restore_journal_clear (&committed);
 #ifdef __APPLE__
-    /* macOS (#1303): a tenant journal stops at prepared, because tenant bind
-     * and commit admission refuse with the journal byte-identical (U6), and
-     * abort retires both stages and releases the claim, leaving both
-     * namespaces exactly as they were before begin.  A graph journal binds
-     * to its provisioned main through the ADR 0006 evidence witness (U3),
-     * and commit admission decides COMMIT (U5-16), after which abort is
-     * barred and only resume moves it on. */
+    /* macOS (#1303): a prepared tenant journal stops there, because
+     * bind-all and commit admission refuse with the journal byte-identical
+     * (U6; the per-graph bind of U6-1 is macos/tenant-bind), and abort
+     * retires both stages and releases the claim, leaving both namespaces
+     * exactly as they were before begin.  A graph journal binds to its
+     * provisioned main through the ADR 0006 evidence witness (U3), and
+     * commit admission decides COMMIT (U5-16), after which abort is barred
+     * and only resume moves it on. */
     {
       g_autoptr (GBytes) prepared_journal = NULL;
       g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -1823,13 +1824,9 @@ test_restore_begin_authenticated (void)
                 stage_name);
         g_assert_true (g_file_test (alpha_stage, G_FILE_TEST_EXISTS));
         g_assert_true (g_file_test (zeta_stage, G_FILE_TEST_EXISTS));
-        g_assert_cmpint
-          (wyl_fact_offline_restore_tenant_bind_provisioned_old_run
-              (fixture.policy, fixture.root, fixture.runtime, operation,
-            "alpha", prepared_revision, 0, &committed), ==, WYRELOG_E_POLICY);
-        g_assert_null (committed.operation_uuid);
-        assert_restore_journal_unchanged (fixture.policy, operation,
-            prepared_journal, prepared_revision);
+        /* The per-graph bind is open (macos/tenant-bind), but bind-all
+         * and commit admission still refuse before they read anything
+         * (#1303 U6-12 opens both), and abort from prepared works. */
         g_assert_cmpint
           (wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
               (fixture.policy, fixture.root, fixture.runtime, operation,
@@ -7469,16 +7466,13 @@ tenant_preflight_test_worker (TenantPreflightTestJob *job)
   return rc;
 }
 
-#ifndef __linux__
-static void test_tenant_provisioned_binding_fail_closed (void);
-#endif
-
 static void
 test_tenant_provisioned_binding (void)
 {
 #ifndef __linux__
-  /* Off Linux, pin the binding refusal before reporting SKIP. */
-  test_tenant_provisioned_binding_fail_closed ();
+  /* macOS binds a tenant graph by ADR 0006 evidence instead, pinned by
+   * macos/tenant-bind; Windows registers the refusal directly. */
+  g_test_skip ("tenant provisioned binding by companion is Linux-only");
   return;
 #endif
   SessionFixture f = { 0 };
@@ -15282,12 +15276,10 @@ test_replacement_row_equal_evidence (void)
         (&a, &b));
 }
 
-#ifndef __linux__
-/* Offline restore runs only on Linux; elsewhere the binding entry points
- * refuse with WYRELOG_E_POLICY.  Pin that refusal, then skip, so the suite
- * reports SKIP off Linux instead of passing with no cases run.  Windows
- * registers this function directly; macOS reaches it from
- * test_tenant_provisioned_binding, which is registered like Linux. */
+#ifdef G_OS_WIN32
+/* On Windows the tenant binding entry points refuse with WYRELOG_E_POLICY.
+ * Pin that refusal, then skip, so the suite reports SKIP there instead of
+ * passing with no cases run.  Windows registers this function directly. */
 static void
 test_tenant_provisioned_binding_fail_closed (void)
 {
@@ -16619,21 +16611,23 @@ darwin_restore_fixture_init (BackupFixture *fixture, const gchar *name,
       ==, WYRELOG_E_OK);
 }
 
-/* Bypass only the fixture's immutable-record guards and replace zeta's
- * stored evidence, NULL for none, so the commit step's read of it is what
- * refuses. */
+/* Bypass only the fixture's immutable-record guards and replace the
+ * graph's stored evidence, NULL for none, so the commit step's read of it
+ * is what refuses.  The guards stay dropped, so a second call can put the
+ * original evidence back. */
 static void
-darwin_rewrite_graph_evidence (BackupFixture *fixture, GBytes *evidence)
+darwin_rewrite_graph_evidence (BackupFixture *fixture, const gchar *graph_id,
+    GBytes *evidence)
 {
   sqlite3 *db = wyl_policy_store_get_db (fixture->policy);
   g_assert_cmpint (sqlite3_exec (db,
-      "DROP TRIGGER fact_graph_provisioning_immutable;"
-      "DROP TRIGGER fact_graph_provisioning_update_guard;", NULL, NULL,
-      NULL), ==, SQLITE_OK);
+      "DROP TRIGGER IF EXISTS fact_graph_provisioning_immutable;"
+      "DROP TRIGGER IF EXISTS fact_graph_provisioning_update_guard;", NULL,
+      NULL, NULL), ==, SQLITE_OK);
   sqlite3_stmt *update = NULL;
   g_assert_cmpint (sqlite3_prepare_v2 (db,
       "UPDATE fact_graph_provisioning SET darwin_operation_evidence=?1 "
-      "WHERE tenant_id='tenant-a' AND graph_id='zeta';", -1, &update, NULL),
+      "WHERE tenant_id='tenant-a' AND graph_id=?2;", -1, &update, NULL),
       ==, SQLITE_OK);
   gsize length = 0;
   gconstpointer bytes = evidence == NULL ? NULL
@@ -16641,6 +16635,8 @@ darwin_rewrite_graph_evidence (BackupFixture *fixture, GBytes *evidence)
   g_assert_cmpint (bytes == NULL ? sqlite3_bind_null (update, 1)
       : sqlite3_bind_blob (update, 1, bytes, (int) length, SQLITE_TRANSIENT),
       ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (update, 2, graph_id, -1,
+      SQLITE_TRANSIENT), ==, SQLITE_OK);
   g_assert_cmpint (sqlite3_step (update), ==, SQLITE_DONE);
   g_assert_cmpint (sqlite3_changes (db), ==, 1);
   g_assert_cmpint (sqlite3_finalize (update), ==, SQLITE_OK);
@@ -16740,15 +16736,30 @@ darwin_replace_with_same_bytes (const gchar *path)
   g_assert_cmpint (g_remove (parked), ==, 0);
 }
 
-/* Flips the first byte of the volume UUID (ADR 0006 layout) in zeta's
+/* Flips one byte of the file at path in place: same inode, same size. */
+static void
+darwin_flip_file_byte (const gchar *path, off_t offset)
+{
+  gint fd = g_open (path, O_RDWR | O_CLOEXEC, 0);
+  g_assert_cmpint (fd, >=, 0);
+  guint8 value = 0;
+  g_assert_cmpint (pread (fd, &value, 1, offset), ==, 1);
+  value ^= 0xffu;
+  g_assert_cmpint (pwrite (fd, &value, 1, offset), ==, 1);
+  g_assert_cmpint (fsync (fd), ==, 0);
+  g_assert_cmpint (close (fd), ==, 0);
+}
+
+/* Flips the first byte of the volume UUID (ADR 0006 layout) in the graph's
  * stored evidence: still decodable against the operation, so only the
  * witness's comparison with the descriptor's evidence can refuse it. */
 static void
-darwin_flip_graph_evidence_volume (BackupFixture *fixture)
+darwin_flip_graph_evidence_volume (BackupFixture *fixture,
+    const gchar *graph_id)
 {
   g_autoptr (GPtrArray) records = NULL;
   g_assert_cmpint (wyl_policy_store_graph_provisioning_list_for_graph
-        (fixture->policy, "tenant-a", "zeta", &records), ==, WYRELOG_E_OK);
+        (fixture->policy, "tenant-a", graph_id, &records), ==, WYRELOG_E_OK);
   g_assert_cmpuint (records->len, ==, 1);
   const WylPolicyGraphProvisioningRecord *record =
       g_ptr_array_index (records, 0);
@@ -16766,7 +16777,7 @@ darwin_flip_graph_evidence_volume (BackupFixture *fixture)
   g_assert_cmpint (wyl_fact_graph_darwin_evidence_decode (wrong,
       sizeof wrong, record->op_uuid, &decoded), ==, WYRELOG_E_OK);
   g_autoptr (GBytes) replaced = g_bytes_new (wrong, sizeof wrong);
-  darwin_rewrite_graph_evidence (fixture, replaced);
+  darwin_rewrite_graph_evidence (fixture, graph_id, replaced);
 }
 
 /* Runs a decided macOS graph commit through the stage sync and RETAIN,
@@ -16943,9 +16954,9 @@ test_graph_commit_sync_staged_macos (gconstpointer data)
       copy_artifact_secure (main_path, swap);
       g_assert_cmpint (g_rename (swap, main_path), ==, 0);
     } else if (g_str_equal (mode, "missing-evidence")) {
-      darwin_rewrite_graph_evidence (&fixture, NULL);
+      darwin_rewrite_graph_evidence (&fixture, "zeta", NULL);
     } else {
-      darwin_flip_graph_evidence_volume (&fixture);
+      darwin_flip_graph_evidence_volume (&fixture, "zeta");
     }
     g_assert_cmpint (wyl_fact_offline_restore_graph_commit_sync_staged_run
           (fixture.policy, fixture.root, fixture.runtime, operation,
@@ -17044,6 +17055,356 @@ test_graph_commit_sync_staged_macos (gconstpointer data)
           synced_journal, synced);
     }
   }
+  g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
+  remove_tree (bundle_root);
+  destination_capture_clear (&capture);
+  fixture_clear (&fixture);
+#endif
+}
+
+#ifdef __APPLE__
+/* Begins a tenant restore of the darwin_restore_fixture_init pair, stages
+ * both graphs and prepares them, the macOS route of
+ * test_restore_begin_authenticated, whose replay leaves both graphs known
+ * to the runtime the bind quiesces.  Returns the prepared revision and its
+ * journal bytes. */
+static guint64
+darwin_tenant_prepared (BackupFixture *fixture, DestinationCapture *capture,
+    WylFactOfflineBackupBundle *bundle, const gchar *operation,
+    GBytes **out_prepared)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_begin_run (fixture->policy,
+      fixture->root, fixture->runtime, bundle,
+      WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT, NULL, operation, TRUE, 0,
+      &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.revision, ==, 1);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  g_assert_cmpint (wyl_fact_offline_restore_tenant_stages_run
+        (fixture->policy, fixture->root, fixture->runtime, "tenant-a",
+      capture->manifest, operation, 1, 0, &journal), ==, WYRELOG_E_OK);
+  const guint64 staged = journal.revision;
+  wyl_fact_offline_restore_journal_clear (&journal);
+  WylFactReplaySchedulerConfig config;
+  wyl_fact_replay_scheduler_config_defaults (&config);
+  g_autoptr (WylFactReplayScheduler) scheduler = NULL;
+  g_assert_cmpint (wyl_fact_replay_scheduler_new (&config, NULL,
+      &scheduler), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_prepare_run (fixture->policy,
+      fixture->root, fixture->runtime, scheduler, bundle, operation, staged,
+      0, NULL, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_replay_scheduler_shutdown (scheduler), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpuint (journal.graphs->len, ==, 2);
+  g_assert_cmpuint (journal.revision, ==, 1 + 2 * journal.graphs->len);
+  g_assert_cmpint (journal.decision, ==,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+  const guint64 prepared = journal.revision;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      out_prepared), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  return prepared;
+}
+
+/* The single ACTIVE provisioning row of the graph: its operation and its
+ * stored evidence. */
+static gchar *
+darwin_active_provisioning (BackupFixture *fixture, const gchar *graph_id,
+    GBytes **out_evidence)
+{
+  g_autoptr (GPtrArray) records = NULL;
+  g_assert_cmpint (wyl_policy_store_graph_provisioning_list_for_graph
+        (fixture->policy, "tenant-a", graph_id, &records), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (records->len, ==, 1);
+  const WylPolicyGraphProvisioningRecord *record =
+      g_ptr_array_index (records, 0);
+  g_assert_cmpint (record->phase, ==, WYL_POLICY_GRAPH_PROVISIONING_ACTIVE);
+  if (out_evidence != NULL) {
+    g_assert_nonnull (record->darwin_operation_evidence);
+    *out_evidence = g_bytes_ref (record->darwin_operation_evidence);
+  }
+  return g_strdup (record->op_uuid);
+}
+
+/* One per-graph tenant bind from revision.  A refusal leaves the journal
+ * byte-identical and returns its revision; a bind writes the next revision,
+ * TENANT_BOUND, with the graph bound to its ACTIVE operation. */
+static guint64
+darwin_tenant_bind (BackupFixture *fixture, const gchar *operation,
+    const gchar *graph_id, guint64 revision, wyrelog_error_t expected)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  const guint64 current = journal.revision;
+  g_autoptr (GBytes) before = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &before), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  g_assert_cmpint (wyl_fact_offline_restore_tenant_bind_provisioned_old_run
+        (fixture->policy, fixture->root, fixture->runtime, operation,
+      graph_id, revision, 0, &journal), ==, expected);
+  if (expected != WYRELOG_E_OK) {
+    g_assert_null (journal.operation_uuid);
+    assert_restore_journal_unchanged (fixture->policy, operation, before,
+        current);
+    return current;
+  }
+  g_assert_cmpuint (journal.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION);
+  g_assert_cmpuint (journal.revision, ==, revision + 1);
+  g_autofree gchar *active = darwin_active_provisioning (fixture, graph_id,
+          NULL);
+  guint found = 0;
+  for (guint i = 0; i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    if (g_strcmp0 (graph->graph_id, graph_id) != 0)
+      continue;
+    g_assert_cmpstr (graph->old_provisioning_uuid, ==, active);
+    found++;
+  }
+  g_assert_cmpuint (found, ==, 1);
+  const guint64 bound = journal.revision;
+  wyl_fact_offline_restore_journal_clear (&journal);
+  return bound;
+}
+
+/* Damages, or with restore set repairs, one input of the graph's witness:
+ * the main by inode, link count, symlink or mode, a stray entry, the
+ * stage's bytes, or its ACTIVE record's evidence.  Each damage is undone
+ * exactly, so a bind after the repair is the positive control for the
+ * refusal before it.  Moved originals are parked under the fact root,
+ * outside every graph directory, so the inventory sees no stray entry. */
+static void
+darwin_tenant_damage (BackupFixture *fixture, const gchar *operation,
+    const gchar *graph_id, const gchar *damage, gboolean restore,
+    GBytes **saved)
+{
+  g_autofree gchar *main_path = graph_file_path (fixture, graph_id,
+          "facts.duckdb");
+  g_autofree gchar *parked = g_build_filename (fixture->root,
+          "parked-main.duckdb", NULL);
+  if (g_str_equal (damage, "substituted-main")) {
+    /* Same bytes, owner and mode under a new inode while the original is
+     * parked, so it cannot be reused. */
+    if (!restore) {
+      g_assert_cmpint (g_rename (main_path, parked), ==, 0);
+      copy_artifact_secure (parked, main_path);
+    } else {
+      g_assert_cmpint (g_remove (main_path), ==, 0);
+      g_assert_cmpint (g_rename (parked, main_path), ==, 0);
+    }
+  } else if (g_str_equal (damage, "symlink-main")) {
+    if (!restore) {
+      g_assert_cmpint (g_rename (main_path, parked), ==, 0);
+      g_assert_cmpint (symlink (parked, main_path), ==, 0);
+    } else {
+      g_assert_cmpint (g_unlink (main_path), ==, 0);
+      g_assert_cmpint (g_rename (parked, main_path), ==, 0);
+    }
+  } else if (g_str_equal (damage, "hard-link")) {
+    g_autofree gchar *extra = g_build_filename (fixture->root,
+            "second-link", NULL);
+    if (!restore)
+      g_assert_cmpint (link (main_path, extra), ==, 0);
+    else
+      g_assert_cmpint (g_unlink (extra), ==, 0);
+  } else if (g_str_equal (damage, "bad-mode")) {
+    g_assert_cmpint (g_chmod (main_path, restore ? 0600 : 0644), ==, 0);
+  } else if (g_str_equal (damage, "stray-sidecar")
+      || g_str_equal (damage, "stray-legacy")) {
+    /* An entry the closed inventory does not know, or the legacy companion
+     * name of the ACTIVE operation, next to the main.  The inventory knows
+     * every canonical provision-<uuid>.sqlite as a policy companion, so a
+     * foreign operation's name is not a stray to it. */
+    g_autofree gchar *active = darwin_active_provisioning (fixture,
+            graph_id, NULL);
+    g_autofree gchar *name = g_str_equal (damage, "stray-legacy")
+      ? g_strdup_printf ("provision-%s.sqlite", active)
+      : g_strdup ("facts.duckdb.stray");
+    g_autofree gchar *path = graph_file_path (fixture, graph_id, name);
+    if (!restore) {
+      g_autoptr (GError) error = NULL;
+      g_assert_true (g_file_set_contents (path, "stray", -1, &error));
+      g_assert_no_error (error);
+      g_assert_cmpint (g_chmod (path, 0600), ==, 0);
+    } else {
+      g_assert_cmpint (g_remove (path), ==, 0);
+    }
+  } else if (g_str_equal (damage, "substituted-stage")) {
+    /* One byte flipped in place: the same inode, so the stage reader's
+     * identity check passes and only its content checksum refuses. */
+    g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+            operation);
+    g_autofree gchar *stage = graph_file_path (fixture, graph_id,
+            stage_name);
+    darwin_flip_file_byte (stage, 4096);
+  } else if (g_str_equal (damage, "missing-evidence")
+      || g_str_equal (damage, "wrong-evidence")) {
+    if (!restore) {
+      g_autofree gchar *active = darwin_active_provisioning (fixture,
+              graph_id, saved);
+      if (g_str_equal (damage, "missing-evidence"))
+        darwin_rewrite_graph_evidence (fixture, graph_id, NULL);
+      else
+        darwin_flip_graph_evidence_volume (fixture, graph_id);
+    } else {
+      darwin_rewrite_graph_evidence (fixture, graph_id, *saved);
+    }
+  } else {
+    g_assert_not_reached ();
+  }
+}
+#endif
+
+/* macOS (#1303 U6-1): a prepared tenant journal binds graph by graph to
+ * each ACTIVE provisioning operation through the ADR 0006 evidence witness.
+ * Each bind reads every graph's ACTIVE record and evidence before its
+ * transaction and re-proves every graph's main at READY_MAIN by that
+ * evidence inside it, so damage to the bound graph or to a sibling refuses
+ * with the journal byte-identical, and the same bind succeeds once the
+ * damage is undone.  A stale revision is BUSY and a bound graph does not
+ * bind again; the bind survives a store reopen between graphs and a lost
+ * commit response.  Bind-all, commit admission and abort from the bound
+ * journal still refuse with it byte-identical. */
+static void
+test_tenant_bind_macos (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS tenant bind by evidence");
+#else
+  const gchar *mode = data;
+  const gchar *operation = "018f22d0-7b6d-7a5b-8c31-1234567a0070";
+  BackupFixture fixture = { 0 };
+  DestinationCapture capture;
+  g_autofree gchar *bundle_root = NULL;
+  g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
+  darwin_restore_fixture_init (&fixture,
+      "wyl-offline-restore-tenant-bind-mac-XXXXXX", &capture, &bundle_root,
+      &bundle);
+  g_autoptr (GBytes) prepared_journal = NULL;
+  const guint64 prepared = darwin_tenant_prepared (&fixture, &capture,
+          bundle, operation, &prepared_journal);
+  g_autofree gchar *policy_path = g_build_filename (fixture.root,
+          "policy.db", NULL);
+  guint64 revision = prepared;
+  if (g_str_equal (mode, "bound") || g_str_equal (mode, "restart")) {
+    (void) darwin_tenant_bind (&fixture, operation, "alpha", prepared - 1,
+        WYRELOG_E_BUSY);
+    revision = darwin_tenant_bind (&fixture, operation, "alpha", revision,
+            WYRELOG_E_OK);
+    if (g_str_equal (mode, "restart")) {
+      g_clear_pointer (&fixture.policy, wyl_policy_store_close);
+      g_assert_cmpint (wyl_policy_store_open (policy_path, &fixture.policy),
+          ==, WYRELOG_E_OK);
+      g_assert_cmpint (wyl_policy_store_create_schema (fixture.policy), ==,
+          WYRELOG_E_OK);
+    }
+    (void) darwin_tenant_bind (&fixture, operation, "alpha", revision,
+        WYRELOG_E_POLICY);
+    revision = darwin_tenant_bind (&fixture, operation, "zeta", revision,
+            WYRELOG_E_OK);
+    (void) darwin_tenant_bind (&fixture, operation, "zeta", revision,
+        WYRELOG_E_POLICY);
+    /* With every graph bound, bind-all and commit admission still refuse
+     * before they read anything (#1303 U6-12 opens both).  So does abort:
+     * the journal store CAS takes no journal at or past
+     * WYL_FACT_OFFLINE_RESTORE_JOURNAL_SELECTED_VERSION, which
+     * TENANT_BOUND is, on every platform. */
+    g_autoptr (GBytes) bound_journal = NULL;
+    WylFactOfflineRestoreJournal committed = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&committed,
+        &bound_journal), ==, WYRELOG_E_OK);
+    wyl_fact_offline_restore_journal_clear (&committed);
+    g_assert_cmpint
+      (wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
+          (fixture.policy, fixture.root, fixture.runtime, operation,
+        revision, 0, &committed), ==, WYRELOG_E_POLICY);
+    g_assert_null (committed.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation,
+        bound_journal, revision);
+    WylFactReplaySchedulerConfig config;
+    wyl_fact_replay_scheduler_config_defaults (&config);
+    g_autoptr (WylFactReplayScheduler) scheduler = NULL;
+    g_assert_cmpint (wyl_fact_replay_scheduler_new (&config, NULL,
+        &scheduler), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_admit_run
+          (fixture.policy, fixture.root, fixture.runtime, scheduler, bundle,
+        operation, revision, 0, NULL, &committed), ==, WYRELOG_E_POLICY);
+    g_assert_null (committed.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation,
+        bound_journal, revision);
+    g_assert_cmpint (wyl_fact_replay_scheduler_shutdown (scheduler), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+          (fixture.policy, fixture.root, fixture.runtime, operation, 0,
+        &committed), ==, WYRELOG_E_POLICY);
+    g_assert_null (committed.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation,
+        bound_journal, revision);
+  } else if (g_str_equal (mode, "lost-response")) {
+#ifndef WYL_TEST_HANDLE_SEAMS
+    g_test_skip ("needs the policy store commit-response seam");
+    revision = prepared + 2;
+#else
+    /* The bind is durable but reported as IO, and the store is terminal
+     * afterwards, so reopen it: alpha is bound and only zeta binds. */
+    wyl_policy_store_offline_restore_fail_once (fixture.policy,
+        WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+    WylFactOfflineRestoreJournal committed = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_bind_provisioned_old_run
+          (fixture.policy, fixture.root, fixture.runtime, operation, "alpha",
+        prepared, 0, &committed), ==, WYRELOG_E_IO);
+    g_assert_null (committed.operation_uuid);
+    g_clear_pointer (&fixture.policy, wyl_policy_store_close);
+    g_assert_cmpint (wyl_policy_store_open (policy_path, &fixture.policy),
+        ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_policy_store_create_schema (fixture.policy), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (committed.revision, ==, prepared + 1);
+    g_autofree gchar *alpha_active = darwin_active_provisioning (&fixture,
+            "alpha", NULL);
+    g_assert_cmpstr (((const WylFactOfflineRestoreJournalGraph *)
+        g_ptr_array_index (committed.graphs, 0))->old_provisioning_uuid, ==,
+        alpha_active);
+    revision = committed.revision;
+    wyl_fact_offline_restore_journal_clear (&committed);
+    (void) darwin_tenant_bind (&fixture, operation, "alpha", revision,
+        WYRELOG_E_POLICY);
+    revision = darwin_tenant_bind (&fixture, operation, "zeta", revision,
+            WYRELOG_E_OK);
+#endif
+  } else {
+    /* A damaged sibling is refused by the bind of alpha, which proves the
+     * whole tenant; a damaged alpha by its own bind, after zeta's has
+     * shown the witness passes. */
+    const gboolean sibling = g_str_has_prefix (mode, "sibling-")
+        || g_str_equal (mode, "hard-link");
+    const gchar *damage = g_str_has_prefix (mode, "sibling-")
+        ? mode + strlen ("sibling-") : mode;
+    const gchar *victim = sibling ? "zeta" : "alpha";
+    g_autoptr (GBytes) saved = NULL;
+    if (!sibling)
+      revision = darwin_tenant_bind (&fixture, operation, "zeta", revision,
+              WYRELOG_E_OK);
+    darwin_tenant_damage (&fixture, operation, victim, damage, FALSE,
+        &saved);
+    (void) darwin_tenant_bind (&fixture, operation, "alpha", revision,
+        WYRELOG_E_POLICY);
+    darwin_tenant_damage (&fixture, operation, victim, damage, TRUE, &saved);
+    revision = darwin_tenant_bind (&fixture, operation, "alpha", revision,
+            WYRELOG_E_OK);
+    if (sibling)
+      revision = darwin_tenant_bind (&fixture, operation, "zeta", revision,
+              WYRELOG_E_OK);
+  }
+  g_assert_cmpuint (revision, ==, prepared + 2);
   g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
   remove_tree (bundle_root);
   destination_capture_clear (&capture);
@@ -17294,7 +17655,7 @@ test_graph_commit_sync_retained_macos (gconstpointer data)
           stage_name);
   if (g_str_equal (mode, "missing-evidence")) {
     /* The provenance read refuses before the run journals anything. */
-    darwin_rewrite_graph_evidence (&fixture, NULL);
+    darwin_rewrite_graph_evidence (&fixture, "zeta", NULL);
     g_assert_cmpint (wyl_fact_offline_restore_graph_commit_sync_retained_run
           (fixture.policy, fixture.root, fixture.runtime, operation,
         retained, 0, &committed), ==, WYRELOG_E_POLICY);
@@ -17308,7 +17669,7 @@ test_graph_commit_sync_retained_macos (gconstpointer data)
      * by the journal-pinned identity. */
     WylFactArtifactInventoryIdentity expected = old_main;
     if (g_str_equal (mode, "wrong-evidence")) {
-      darwin_flip_graph_evidence_volume (&fixture);
+      darwin_flip_graph_evidence_volume (&fixture, "zeta");
     } else {
       darwin_replace_with_same_bytes (rollback_path);
       expected = darwin_file_identity (rollback_path);
@@ -17593,7 +17954,7 @@ test_graph_commit_publish_macos (gconstpointer data)
             operation, decided, &publishable_journal, &old_main);
     if (g_str_equal (mode, "missing-evidence")) {
       /* The provenance read refuses before the run journals anything. */
-      darwin_rewrite_graph_evidence (&fixture, NULL);
+      darwin_rewrite_graph_evidence (&fixture, "zeta", NULL);
       g_assert_cmpint (wyl_fact_offline_restore_graph_commit_publish_run
             (fixture.policy, fixture.root, fixture.runtime, operation,
           publishable, 0, &committed), ==, WYRELOG_E_POLICY);
@@ -17616,7 +17977,7 @@ test_graph_commit_publish_macos (gconstpointer data)
       WylFactArtifactInventoryIdentity at_rollback = old_main;
       WylFactArtifactInventoryIdentity foreign = { 0 };
       if (g_str_equal (mode, "wrong-evidence")) {
-        darwin_flip_graph_evidence_volume (&fixture);
+        darwin_flip_graph_evidence_volume (&fixture, "zeta");
       } else if (g_str_equal (mode, "substituted-rollback")) {
         darwin_replace_with_same_bytes (rollback_path);
         at_rollback = darwin_file_identity (rollback_path);
@@ -18991,7 +19352,7 @@ test_graph_commit_select_macos (gconstpointer data)
           sizeof bytes, old_uuid, &decoded), ==, WYRELOG_E_OK);
       rewritten = g_bytes_new (bytes, sizeof bytes);
     }
-    darwin_rewrite_graph_evidence (&fixture, rewritten);
+    darwin_rewrite_graph_evidence (&fixture, "zeta", rewritten);
     probe.act_at = SELECT_WITNESS_POINT;
     probe.action = SELECT_PROBE_FAIL;
     rc = select_run (&fixture, &probe, operation, durable, &committed);
@@ -19203,20 +19564,6 @@ darwin_flip_evidence (GBytes *evidence, const gchar *uuid, gsize offset)
   g_assert_cmpint (wyl_fact_graph_darwin_evidence_decode (bytes,
       sizeof bytes, uuid, &decoded), ==, WYRELOG_E_OK);
   return g_bytes_new (bytes, sizeof bytes);
-}
-
-/* Flips one byte of the file at path in place: same inode, same size. */
-static void
-darwin_flip_file_byte (const gchar *path, off_t offset)
-{
-  gint fd = g_open (path, O_RDWR | O_CLOEXEC, 0);
-  g_assert_cmpint (fd, >=, 0);
-  guint8 value = 0;
-  g_assert_cmpint (pread (fd, &value, 1, offset), ==, 1);
-  value ^= 0xffu;
-  g_assert_cmpint (pwrite (fd, &value, 1, offset), ==, 1);
-  g_assert_cmpint (fsync (fd), ==, 0);
-  g_assert_cmpint (close (fd), ==, 0);
 }
 
 /* A graph restore taken to selected_pending_cleanup on macOS by direct
@@ -25738,6 +26085,53 @@ main (int argc, char **argv)
   g_test_add_func
     ("/fact-offline-backup-source/windows/graph-source-evidence-drift",
       test_graph_source_windows_evidence_drift);
+  /* macOS tenant bind by evidence (#1303 U6-1); each case skips off macOS. */
+  g_test_add_data_func ("/fact-offline-backup-source/macos/tenant-bind",
+      "bound", test_tenant_bind_macos);
+  g_test_add_data_func ("/fact-offline-backup-source/macos/tenant-bind-restart",
+      "restart", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-lost-response",
+      "lost-response", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-substituted-main",
+      "substituted-main", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-sibling-substituted-main",
+      "sibling-substituted-main", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-sibling-wrong-evidence",
+      "sibling-wrong-evidence", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-sibling-bad-mode",
+      "sibling-bad-mode", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-missing-evidence",
+      "missing-evidence", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-sibling-missing-evidence",
+      "sibling-missing-evidence", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-wrong-evidence",
+      "wrong-evidence", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-hard-link",
+      "hard-link", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-symlink-main",
+      "symlink-main", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-bad-mode",
+      "bad-mode", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-stray-sidecar",
+      "stray-sidecar", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-stray-legacy",
+      "stray-legacy", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant-bind-substituted-stage",
+      "substituted-stage", test_tenant_bind_macos);
   /* macOS ports of the graph commit steps; each case skips off macOS. */
   g_test_add_data_func ("/fact-offline-backup-source/macos/commit-sync-staged",
       "applied", test_graph_commit_sync_staged_macos);
