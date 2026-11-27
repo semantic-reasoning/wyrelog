@@ -427,9 +427,12 @@ Tenant-scope commit stays refused on macOS. The daemon now reaches
 refuses on every host but Linux before it reads the journal, so a tenant
 commit still answers 403 with the journal byte-identical, and tenant
 admission refuses on macOS and Windows as well. Tenant resume refuses on
-macOS. `tests/test-darwin-restore-bind-wiring.py` pins both gates
-(E_TENANT_BIND_ALL_GATE, E_TENANT_ADMIT_GATE), and lifting either is #1303
-U6. Windows still refuses commit, at the handler and at admission (#1304).
+macOS. The per-graph tenant bind that bind-all calls is open on macOS since
+#1303 U6-1 (see "macOS tenant bind"), but only a direct caller reaches it.
+`tests/test-darwin-restore-bind-wiring.py` pins both gates
+(E_TENANT_BIND_ALL_GATE, E_TENANT_ADMIT_GATE), and both open together in
+#1303 U6-12. Windows still refuses commit, at the handler and at admission
+(#1304).
 The `G_OS_WIN32` blocks in `wyrelog/daemon/http.c` and
 `wyrelog/fact/offline-restore-prepare-private.c` keep comments that still
 name macOS, because the Windows view of both files stays byte-identical;
@@ -437,6 +440,45 @@ name macOS, because the Windows view of both files stays byte-identical;
 order and the absence of any `__APPLE__` in `http.c`, and graph admission's
 gate (E_HTTP_COMMIT_GATE, E_HTTP_COMMIT_ORDER, E_HTTP_NO_APPLE,
 E_GRAPH_ADMIT_GATE).
+
+### macOS tenant bind
+
+`wyl_fact_offline_restore_tenant_bind_provisioned_old_run` binds one graph
+of a prepared tenant journal to its `ACTIVE` provisioning operation (#1303
+U6-1). On macOS it first reads every graph's `ACTIVE` record, before it
+quiesces or opens any graph: exactly one row, `ACTIVE`, for the journal's
+store, naming the operation the journal already binds where it binds one,
+with version 1 evidence that decodes against that operation. A missing,
+malformed or foreign record refuses with `WYRELOG_E_POLICY` and the journal
+byte-identical. Inside the bind transaction the authority names each
+graph's `ACTIVE` operation. It refuses the selected graph and an already
+bound sibling with `WYRELOG_E_POLICY` when that operation is not the one
+the bind or the journal names (`tenant_restore_bind_authority_locked` in
+`wyrelog/policy/store.c`), so only an unbound sibling whose operation
+differs from the earlier read reaches the effect's compare, which answers
+`WYRELOG_E_BUSY`, for a retry to re-read, as in the graph bind. No test
+reaches that compare; the guard pins it by its text only. Every graph of
+the tenant, not only the one being bound, is then proved at `READY_MAIN`
+through the restore witness by its own record's evidence (see "Restore
+witness"), with its stage re-verified. A substituted, hard-linked or
+symlinked main, a main with mode 0644, an unknown entry or the legacy
+companion name beside it, or a changed stage, in any graph, refuses the
+bind with the journal byte-identical. As on Linux, each bind re-reads every
+graph's stage.
+
+Bind-all still refuses on macOS, so the daemon still answers a tenant
+commit with 403 and the journal byte-identical. A journal bound graph by
+graph cannot be aborted on any host: rollback decides through the journal
+store CAS, which takes no journal at or past
+`WYL_FACT_OFFLINE_RESTORE_JOURNAL_SELECTED_VERSION`, and `TENANT_BOUND` is
+past it. On macOS only a direct caller of the per-graph bind can leave such
+a journal until bind-all opens in #1303 U6-12. The guard pins the gate,
+the Darwin arm and its stale-operation `WYRELOG_E_BUSY`, the Apple-only
+capture helper and evidence read, and the read's order (E_TENANT_BIND_GATE,
+E_TENANT_BIND_ARM, E_TENANT_CAPTURE_HELPER, E_TENANT_PROVENANCE,
+E_TENANT_BIND_PROVENANCE_ORDER). `macos/tenant-bind*` in
+`tests/test-fact-offline-backup-source.c` cover it; each refusal there is
+followed by the same bind succeeding once the damage is undone.
 
 ## Restore replacement evidence
 

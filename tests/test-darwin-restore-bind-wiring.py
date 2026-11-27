@@ -328,7 +328,42 @@ drain_timeout_us; return WYRELOG_E_POLICY;``, and no wyl_policy_store_* or
 wyl_fact_offline_restore_journal_store_* call precedes it
 (E_TENANT_BIND_ALL_GATE).  Since #1303 U5-16 the daemon's commit handler
 reaches this function on macOS, and this gate is what keeps a tenant commit
-there from binding anything; lifting it is #1303 U6.
+there from binding anything; it opens with tenant admission in #1303
+U6-12.  The per-graph tenant bind it calls is open on macOS since U6-1.
+
+Tenant bind rules (check_tenant_bind_rules), on the authority source, for
+the macOS per-graph tenant bind (#1303 U6-1):
+
+- tenant_bind_provisioned_old_run opens to macOS in place: its gate passes
+  check_refusing_gate and no wyl_policy_store_* or
+  wyl_fact_offline_restore_journal_store_* call precedes it
+  (E_TENANT_BIND_GATE);
+- tenant_bind_prove_graph has exactly one ``#ifdef __APPLE__`` arm, which
+  holds ``if (rc == WYRELOG_E_OK && g_strcmp0 (active_uuid,
+  held->darwin_provisioning_uuid) != 0) rc = WYRELOG_E_BUSY;`` with
+  whitespace removed, then calls tenant_darwin_capture_provisioned exactly
+  once, and calls no plain provider form and no provisioned capture or
+  execute form directly; its ``#else`` keeps the one name-only capture,
+  and the body calls each of the two exactly once (E_TENANT_BIND_ARM);
+- tenant_darwin_capture_provisioned is defined inside the true arm of an
+  ``#ifdef __APPLE__`` that encloses it, calls the evidence capture exactly
+  once and no plain provider form (E_TENANT_CAPTURE_HELPER);
+- tenant_darwin_provenance_load is defined the same way, calls the
+  provisioning list and the evidence decode exactly once each, names
+  WYL_POLICY_GRAPH_PROVISIONING_ACTIVE, and decodes against
+  ``row->op_uuid`` (E_TENANT_PROVENANCE);
+- in the gate's ``#else`` of tenant_bind_provisioned_old_run, the one
+  tenant_darwin_provenance_load call and one tenant_darwin_graph_clear call
+  lie in ``#ifdef __APPLE__`` arms, and the load precedes the first
+  wyl_fact_graph_runtime_manager_quiesce,
+  wyl_fact_artifact_transition_posix_open and
+  wyl_policy_store_tenant_restore_*_with_effect call, so every graph's
+  evidence is read before any graph is quiesced or opened and before the
+  transaction (E_TENANT_BIND_PROVENANCE_ORDER).
+
+An Apple-only helper has no inner ``#ifdef __APPLE__`` arm for the arm rules
+to judge, so enclosing_conditionals reads the conditionals open where its
+definition starts instead.
 
 Commit handler rules (check_http_source), on wyrelog/daemon/http.c with
 comments and literals blanked by c_code_only, copied from
@@ -652,8 +687,8 @@ def strip_comments(source: str) -> str:
     return re.sub(r"//[^\n]*", "", source)
 
 
-def function_body(source: str, name: str) -> str:
-    """The brace-delimited body of the definition of ``name``.
+def function_definition(source: str, name: str) -> tuple[int, int]:
+    """Where the definition of ``name`` starts, and its opening brace.
 
     The return type sits on the line before the name, or on the same line
     as it.  A match whose parameter list reaches a ``;`` before the next
@@ -663,15 +698,17 @@ def function_body(source: str, name: str) -> str:
         + re.escape(name) + r"\s*\(",
         re.M,
     )
-    start = -1
     for match in pattern.finditer(source):
         brace = source.find("{", match.end())
         semicolon = source.find(";", match.end())
         if brace >= 0 and (semicolon < 0 or brace < semicolon):
-            start = brace
-            break
-    if start < 0:
-        raise ContractError(f"E_NO_FUNCTION: {name} is not defined")
+            return match.start(), brace
+    raise ContractError(f"E_NO_FUNCTION: {name} is not defined")
+
+
+def function_body(source: str, name: str) -> str:
+    """The brace-delimited body of the definition of ``name``."""
+    _, start = function_definition(source, name)
     depth = 0
     for index in range(start, len(source)):
         if source[index] == "{":
@@ -1605,6 +1642,7 @@ def check_source(source: str) -> None:
     check_select_resume_rules(source)
     check_restore_unseal_rules(source)
     check_tenant_bind_all_rules(source)
+    check_tenant_bind_rules(source)
 
 
 def check_finalize_resume_rules(source: str) -> None:
@@ -1843,6 +1881,168 @@ def check_tenant_bind_all_rules(source: str) -> None:
             f"E_TENANT_BIND_ALL_GATE: {TENANT_BIND_ALL_RUN} calls"
             f" {store.group(0).rstrip('( ')} before its gate, but a tenant"
             " bind must refuse off Linux before it reads anything"
+        )
+
+
+TENANT_BIND_RUN = "tenant_bind_provisioned_old_run"
+TENANT_BIND_PROVE = "tenant_bind_prove_graph"
+TENANT_CAPTURE = "tenant_darwin_capture_provisioned"
+TENANT_PROVENANCE = "tenant_darwin_provenance_load"
+TENANT_CLEAR = "tenant_darwin_graph_clear"
+TENANT_STALE_BUSY = (
+    "if(rc==WYRELOG_E_OK&&g_strcmp0(active_uuid,"
+    "held->darwin_provisioning_uuid)!=0)rc=WYRELOG_E_BUSY;"
+)
+TENANT_ACTIVE = re.compile(r"\bWYL_POLICY_GRAPH_PROVISIONING_ACTIVE\b")
+TENANT_EFFECT_CALL = re.compile(
+    r"(?<![\w])wyl_policy_store_tenant_restore_\w+_with_effect\s*\("
+)
+TENANT_LATER_CALLS = ("wyl_fact_graph_runtime_manager_quiesce",
+                      "wyl_fact_artifact_transition_posix_open")
+
+
+def enclosing_conditionals(source: str, name: str) -> list[tuple[str, bool]]:
+    """The conditionals open where the definition of ``name`` starts,
+    outermost first, each as its ``#if``-family line and whether an
+    ``#else`` or ``#elif`` of it has been passed."""
+    start, _ = function_definition(source, name)
+    stack: list[tuple[str, bool]] = []
+    for line in source[:start].splitlines():
+        if re.match(r"^\s*#\s*if", line):
+            stack.append((line.strip(), False))
+        elif re.match(r"^\s*#\s*el", line) and stack:
+            stack[-1] = (stack[-1][0], True)
+        elif re.match(r"^\s*#\s*endif", line) and stack:
+            stack.pop()
+    return stack
+
+
+def check_apple_only(source: str, name: str, code: str) -> str:
+    """The body of ``name``, which the true arm of an ``#ifdef __APPLE__``
+    must directly enclose."""
+    stack = enclosing_conditionals(source, name)
+    if not stack or stack[-1] != ("#ifdef __APPLE__", False):
+        raise ContractError(
+            f"{code}: {name} must be defined directly inside the true arm"
+            " of an #ifdef __APPLE__"
+        )
+    return function_body(source, name)
+
+
+def call_arguments(text: str, name: str) -> list[str]:
+    """The arguments of the first call of ``name``, whitespace removed."""
+    start = first_call(text, name)
+    if start < 0:
+        return []
+    index = text.index("(", start) + 1
+    depth = 0
+    current: list[str] = []
+    arguments: list[str] = []
+    while index < len(text):
+        char = text[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        elif char == "," and depth == 0:
+            arguments.append(flat("".join(current)))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    arguments.append(flat("".join(current)))
+    return arguments
+
+
+def check_tenant_bind_rules(source: str) -> None:
+    body = function_body(source, TENANT_BIND_RUN)
+    shared = check_refusing_gate(body, TENANT_BIND_RUN, "E_TENANT_BIND_GATE")
+    head = body[:re.search(r"^\s*#\s*if", body, re.M).start()]
+    store = STORE_ENTRY.search(head)
+    if store is not None:
+        raise ContractError(
+            f"E_TENANT_BIND_GATE: {TENANT_BIND_RUN} calls"
+            f" {store.group(0).rstrip('( ')} before its gate, but off Linux"
+            " and macOS a tenant bind must refuse before it reads anything"
+        )
+
+    prove = function_body(source, TENANT_BIND_PROVE)
+    arms = apple_arms(prove)
+    if len(arms) != 1:
+        raise ContractError(
+            f"E_TENANT_BIND_ARM: {TENANT_BIND_PROVE} has {len(arms)}"
+            " #ifdef __APPLE__ arms, expected 1"
+        )
+    apple, other = arms[0]
+    for direct in ROUTE_FORBIDDEN + FORBIDDEN_CALLS:
+        if count_calls(apple, direct) != 0:
+            raise ContractError(
+                f"E_TENANT_BIND_ARM: the Darwin arm of {TENANT_BIND_PROVE}"
+                f" calls {direct}, not {TENANT_CAPTURE}"
+            )
+    stale = flat(apple).find(TENANT_STALE_BUSY)
+    helper = flat(apple).find(TENANT_CAPTURE + "(")
+    if (count_calls(apple, TENANT_CAPTURE) != 1 or stale < 0
+            or helper < stale):
+        raise ContractError(
+            f"E_TENANT_BIND_ARM: the Darwin arm of {TENANT_BIND_PROVE} must"
+            " refuse a stale ACTIVE operation with WYRELOG_E_BUSY and then"
+            f" call {TENANT_CAPTURE} exactly once"
+        )
+    if (count_calls(other, PLAIN_CALLS[0]) != 1
+            or count_calls(prove, PLAIN_CALLS[0]) != 1
+            or count_calls(prove, TENANT_CAPTURE) != 1):
+        raise ContractError(
+            f"E_TENANT_BIND_ARM: the #else arm of {TENANT_BIND_PROVE} must"
+            f" keep its one {PLAIN_CALLS[0]} call, and neither call may"
+            " appear outside the arms"
+        )
+
+    load = check_apple_only(source, TENANT_PROVENANCE, "E_TENANT_PROVENANCE")
+    arguments = call_arguments(load, DECODE_CALL)
+    if (count_calls(load, PROVISIONING_LIST_CALL) != 1
+            or count_calls(load, DECODE_CALL) != 1
+            or not TENANT_ACTIVE.search(load)
+            or len(arguments) < 3 or arguments[2] != "row->op_uuid"):
+        raise ContractError(
+            f"E_TENANT_PROVENANCE: {TENANT_PROVENANCE} must call"
+            f" {PROVISIONING_LIST_CALL} and {DECODE_CALL} exactly once each,"
+            " name WYL_POLICY_GRAPH_PROVISIONING_ACTIVE, and decode against"
+            " row->op_uuid"
+        )
+
+    helper_body = check_apple_only(source, TENANT_CAPTURE,
+                                   "E_TENANT_CAPTURE_HELPER")
+    if count_calls(helper_body, EVIDENCE_CALL) != 1 or any(
+            count_calls(helper_body, plain) != 0
+            for plain in FORBIDDEN_CALLS):
+        raise ContractError(
+            f"E_TENANT_CAPTURE_HELPER: {TENANT_CAPTURE} must call"
+            f" {EVIDENCE_CALL} exactly once and no plain provider form"
+        )
+
+    darwin = "\n".join(arm for arm, _ in apple_arms(shared))
+    if (count_calls(shared, TENANT_PROVENANCE) != 1
+            or count_calls(darwin, TENANT_PROVENANCE) != 1
+            or count_calls(shared, TENANT_CLEAR) != 1
+            or count_calls(darwin, TENANT_CLEAR) != 1):
+        raise ContractError(
+            f"E_TENANT_BIND_PROVENANCE_ORDER: {TENANT_BIND_RUN} must call"
+            f" {TENANT_PROVENANCE} and {TENANT_CLEAR} exactly once each,"
+            " inside #ifdef __APPLE__ arms"
+        )
+    loaded = first_call(shared, TENANT_PROVENANCE)
+    effect = TENANT_EFFECT_CALL.search(shared)
+    later = [first_call(shared, name) for name in TENANT_LATER_CALLS]
+    later.append(-1 if effect is None else effect.start())
+    if any(position < loaded for position in later):
+        raise ContractError(
+            f"E_TENANT_BIND_PROVENANCE_ORDER: {TENANT_BIND_RUN} must call"
+            f" {TENANT_PROVENANCE} before it quiesces or opens any graph and"
+            " before the tenant store transaction"
         )
 
 
@@ -3731,6 +3931,175 @@ wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
 """
 
 
+# The real tenant bind run, trimmed.
+TENANT_BIND_RUN_FIXTURE = """\
+static wyrelog_error_t
+tenant_bind_provisioned_old_run
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    const gchar *graph_id, guint64 expected_revision,
+    gint64 drain_timeout_us, WylFactOfflineRestoreJournal *out_committed,
+    gboolean prove_bound)
+{
+  if (out_committed != NULL)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  if (policy == NULL || fact_root == NULL || *fact_root == '\\0'
+      || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_store_load (policy,
+            operation_uuid, &journal);
+#ifndef __APPLE__
+  g_autoptr (GPtrArray) provisioning = NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_graph_provisioning_list_for_graph (policy,
+            journal.tenant_id, graph_id, &provisioning);
+#endif
+  if (rc == WYRELOG_E_OK) {
+    graph_count = journal.graphs->len;
+    held = g_try_new0 (TenantBindGraph, graph_count);
+    if (held == NULL)
+      rc = WYRELOG_E_NOMEM;
+  }
+#ifdef __APPLE__
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    rc = tenant_darwin_provenance_load (policy, journal.tenant_id, graph,
+            &held[i]);
+    if (rc == WYRELOG_E_OK && graph == selected)
+      old_uuid = g_strdup (held[i].darwin_provisioning_uuid);
+  }
+#endif
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    TenantBindGraph *item = &held[i];
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_graph_runtime_manager_quiesce (runtime, &item->key,
+              remaining, &item->quiescence);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_artifact_transition_posix_open (&resolver,
+              &item->directory, lease, operation_uuid, &capability,
+              &item->provider);
+  }
+  if (rc == WYRELOG_E_OK) {
+    if (prove_bound) {
+      rc = wyl_policy_store_tenant_restore_prove_bound_old_with_effect
+            (policy, expected, tenant_bind_effect, &effect);
+    } else
+      rc = wyl_policy_store_tenant_restore_bind_provisioned_old_with_effect
+            (policy, expected, graph_id, old_uuid, tenant_bind_effect,
+              &effect, &result, &committed);
+  }
+  for (guint i = 0; i < graph_count; i++) {
+    wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
+  }
+  g_free (held);
+  return rc;
+#endif
+}
+"""
+
+# The real tenant bind proof, trimmed around its capture.
+TENANT_BIND_PROVE_FIXTURE = """\
+static wyrelog_error_t
+tenant_bind_prove_graph (TenantBindEffect *context,
+    const WylFactOfflineRestoreJournal *journal,
+    const WylFactOfflineRestoreJournalGraph *graph,
+    TenantBindGraph *held, const gchar *active_uuid)
+{
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_verify (context->lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_transition_posix_capture (held->provider,
+            &lifecycle, &initial, &observation);
+  g_autoptr (WylFactArtifactInventorySnapshot) snapshot = NULL;
+  WylFactArtifactMainTransitionObservation ready = { 0 };
+#ifdef __APPLE__
+  /* A comment naming wyl_fact_artifact_transition_posix_capture_provisioned
+   * (held->provider) is ignored. */
+  if (rc == WYRELOG_E_OK
+      && g_strcmp0 (active_uuid, held->darwin_provisioning_uuid) != 0)
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_capture_provisioned (held, &request,
+            WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &lifecycle,
+            &snapshot, &ready);
+#else
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_transition_posix_capture_provisioned
+          (held->provider, active_uuid, &request,
+            WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &lifecycle,
+            &snapshot, &ready);
+#endif
+  return rc;
+}
+"""
+
+# The real Apple-only tenant helpers, inside their enclosing conditionals.
+TENANT_PROVENANCE_FIXTURE = """\
+#if defined(__linux__) || defined(__APPLE__)
+#ifdef __linux__
+static wyrelog_error_t
+tenant_commit_v8_quiesce (wyl_policy_store_t *policy)
+{
+  return WYRELOG_E_OK;
+}
+#endif
+#ifdef __APPLE__
+static wyrelog_error_t
+tenant_darwin_provenance_load (wyl_policy_store_t *policy,
+    const gchar *tenant_id, const WylFactOfflineRestoreJournalGraph *graph,
+    TenantBindGraph *held)
+{
+  g_autoptr (GPtrArray) provisioning = NULL;
+  wyrelog_error_t rc = wyl_policy_store_graph_provisioning_list_for_graph
+        (policy, tenant_id, graph->graph_id, &provisioning);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  if (row->phase != WYL_POLICY_GRAPH_PROVISIONING_ACTIVE
+      || evidence_bytes == NULL
+      || evidence_length != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)
+    return WYRELOG_E_POLICY;
+  rc = wyl_fact_graph_darwin_evidence_decode (evidence_bytes,
+          evidence_length, row->op_uuid, &held->darwin_evidence);
+  if (rc == WYRELOG_E_OK)
+    held->darwin_provisioning_uuid = g_strdup (row->op_uuid);
+  return rc;
+}
+
+static void
+tenant_darwin_graph_clear (TenantBindGraph *held)
+{
+  g_clear_pointer (&held->darwin_provisioning_uuid, g_free);
+}
+"""
+
+TENANT_CAPTURE_FIXTURE = """\
+static wyrelog_error_t
+tenant_darwin_capture_provisioned (const TenantBindGraph *held,
+    const WylFactArtifactMainTransitionRequest *request,
+    WylFactGraphProvisionedRestoreSlot slot,
+    const WylFactArtifactTransitionPosixLifecycle *lifecycle,
+    WylFactArtifactInventorySnapshot **out_snapshot,
+    WylFactArtifactMainTransitionObservation *out_observation)
+{
+  return wyl_fact_artifact_transition_posix_capture_provisioned_with_evidence
+           (held->provider, held->darwin_provisioning_uuid,
+             &held->darwin_evidence, request, slot, lifecycle, out_snapshot,
+             out_observation);
+}
+#endif
+#endif
+"""
+
+
 POSITIVE = {
     "graph_bind_prove_effect": BIND_FIXTURE,
     "graph_capture_provisioned": CAPTURE_FIXTURE,
@@ -3774,6 +4143,10 @@ POSITIVE = {
     "darwin_selected_namespace_prove": DARWIN_SELECTED_PROVE_FIXTURE,
     "restore_unseal_graph": RESTORE_UNSEAL_FIXTURE,
     TENANT_BIND_ALL_RUN: TENANT_BIND_ALL_FIXTURE,
+    TENANT_BIND_RUN: TENANT_BIND_RUN_FIXTURE,
+    TENANT_BIND_PROVE: TENANT_BIND_PROVE_FIXTURE,
+    TENANT_PROVENANCE: TENANT_PROVENANCE_FIXTURE,
+    TENANT_CAPTURE: TENANT_CAPTURE_FIXTURE,
 }
 
 
@@ -4196,6 +4569,18 @@ def move_before(block: str, anchor: str):
         text = text.replace(block, "", 1)
         return text.replace(anchor, block + anchor, 1)
     return transform
+
+
+TENANT_BIND_GATE_LINE = "#if !defined(__linux__) && !defined(__APPLE__)\n"
+TENANT_STALE_LINES = (
+    "  if (rc == WYRELOG_E_OK\n"
+    "      && g_strcmp0 (active_uuid, held->darwin_provisioning_uuid) != 0)\n"
+    "    rc = WYRELOG_E_BUSY;\n"
+)
+TENANT_PROVENANCE_LOOP = TENANT_BIND_RUN_FIXTURE[
+    TENANT_BIND_RUN_FIXTURE.index("#ifdef __APPLE__\n  for"):
+    TENANT_BIND_RUN_FIXTURE.index("#endif\n", TENANT_BIND_RUN_FIXTURE.index(
+        "#ifdef __APPLE__\n  for")) + len("#endif\n")]
 
 
 MUTANTS = (
@@ -5191,6 +5576,103 @@ MUTANTS = (
              "  (void) wyl_fact_offline_restore_journal_store_load (policy,"
              " operation_uuid,\n      &early);\n#ifndef __linux__\n"),
      "E_TENANT_BIND_ALL_GATE"),
+    ("tenant bind: gate back to #ifndef __linux__", TENANT_BIND_RUN, replace(
+        TENANT_BIND_GATE_LINE, "#ifndef __linux__\n"), "E_TENANT_BIND_GATE"),
+    ("tenant bind: gate refusal returns OK", TENANT_BIND_RUN, replace(
+        TENANT_BIND_GATE_LINE + "  (void) drain_timeout_us;\n"
+        "  return WYRELOG_E_POLICY;\n",
+        TENANT_BIND_GATE_LINE + "  (void) drain_timeout_us;\n"
+        "  return WYRELOG_E_OK;\n"), "E_TENANT_BIND_GATE"),
+    ("tenant bind: journal load before the gate", TENANT_BIND_RUN, replace(
+        TENANT_BIND_GATE_LINE,
+        "  WylFactOfflineRestoreJournal early = { 0 };\n"
+        "  (void) wyl_fact_offline_restore_journal_store_load (policy,"
+        " operation_uuid,\n      &early);\n" + TENANT_BIND_GATE_LINE),
+     "E_TENANT_BIND_GATE"),
+    ("tenant bind: Apple arm calls the name-only capture", TENANT_BIND_PROVE,
+     replace("    rc = tenant_darwin_capture_provisioned (held, &request,\n",
+             "    rc = wyl_fact_artifact_transition_posix_capture_provisioned"
+             " (held->provider,\n            active_uuid, &request,\n"),
+     "E_TENANT_BIND_ARM"),
+    ("tenant bind: Apple arm calls the evidence capture directly",
+     TENANT_BIND_PROVE, replace(
+         "#else\n",
+         "  rc = wyl_fact_artifact_transition_posix_capture_provisioned"
+         "_with_evidence (held->provider, active_uuid, evidence, &request,"
+         " slot, &lifecycle, &snapshot, &ready);\n#else\n", 1),
+     "E_TENANT_BIND_ARM"),
+    ("tenant bind: stale UUID compare deleted", TENANT_BIND_PROVE, replace(
+        TENANT_STALE_LINES, ""), "E_TENANT_BIND_ARM"),
+    ("tenant bind: stale UUID is POLICY", TENANT_BIND_PROVE, replace(
+        TENANT_STALE_LINES, TENANT_STALE_LINES.replace(
+            "WYRELOG_E_BUSY", "WYRELOG_E_POLICY")), "E_TENANT_BIND_ARM"),
+    ("tenant bind: stale UUID compare after the capture", TENANT_BIND_PROVE,
+     lambda text: text.replace(TENANT_STALE_LINES, "", 1).replace(
+         "#else\n", TENANT_STALE_LINES + "#else\n", 1),
+     "E_TENANT_BIND_ARM"),
+    ("tenant bind: Apple arm duplicated", TENANT_BIND_PROVE, replace(
+        "  return rc;\n}\n",
+        "#ifdef __APPLE__\n  rc = WYRELOG_E_OK;\n#endif\n  return rc;\n}\n"),
+     "E_TENANT_BIND_ARM"),
+    ("tenant bind: #else arm calls the helper", TENANT_BIND_PROVE, replace(
+        "    rc = wyl_fact_artifact_transition_posix_capture_provisioned\n"
+        "          (held->provider, active_uuid, &request,\n",
+        "    rc = tenant_darwin_capture_provisioned (held, &request,\n"),
+     "E_TENANT_BIND_ARM"),
+    ("tenant capture: helper calls the plain capture", TENANT_CAPTURE,
+     replace("  return wyl_fact_artifact_transition_posix_capture_provisioned"
+             "_with_evidence\n           (held->provider,"
+             " held->darwin_provisioning_uuid,\n"
+             "             &held->darwin_evidence,",
+             "  return wyl_fact_artifact_transition_posix_capture_provisioned"
+             "\n           (held->provider, held->darwin_provisioning_uuid,"
+             "\n"), "E_TENANT_CAPTURE_HELPER"),
+    ("tenant capture: helper adds a plain observe", TENANT_CAPTURE, replace(
+        "{\n  return",
+        "{\n  (void) wyl_fact_artifact_transition_posix_observe"
+        " (held->provider,\n      lifecycle, out_observation);\n  return"),
+     "E_TENANT_CAPTURE_HELPER"),
+    ("tenant capture: helper outside the Apple block", TENANT_CAPTURE,
+     lambda text: "#endif\n#ifdef __linux__\n" + text,
+     "E_TENANT_CAPTURE_HELPER"),
+    ("tenant capture: helper in the #else of the Apple block",
+     TENANT_CAPTURE, lambda text: "#else\n" + text,
+     "E_TENANT_CAPTURE_HELPER"),
+    ("tenant provenance: decode against the journal's UUID",
+     TENANT_PROVENANCE, replace(
+         "evidence_length, row->op_uuid, &held->darwin_evidence);",
+         "evidence_length, graph->old_provisioning_uuid,"
+         " &held->darwin_evidence);"), "E_TENANT_PROVENANCE"),
+    ("tenant provenance: ACTIVE dropped", TENANT_PROVENANCE, replace(
+        "  if (row->phase != WYL_POLICY_GRAPH_PROVISIONING_ACTIVE\n"
+        "      || evidence_bytes == NULL\n",
+        "  if (evidence_bytes == NULL\n"), "E_TENANT_PROVENANCE"),
+    ("tenant provenance: decode dropped", TENANT_PROVENANCE, replace(
+        "  rc = wyl_fact_graph_darwin_evidence_decode (evidence_bytes,\n"
+        "          evidence_length, row->op_uuid, &held->darwin_evidence);\n",
+        ""), "E_TENANT_PROVENANCE"),
+    ("tenant provenance: load outside the Apple block", TENANT_PROVENANCE,
+     replace("#endif\n#ifdef __APPLE__\n", "#endif\n#ifdef __linux__\n"),
+     "E_TENANT_PROVENANCE"),
+    ("tenant bind: provenance load after the transaction", TENANT_BIND_RUN,
+     lambda text: text.replace(TENANT_PROVENANCE_LOOP, "", 1).replace(
+         "  for (guint i = 0; i < graph_count; i++) {\n",
+         TENANT_PROVENANCE_LOOP
+         + "  for (guint i = 0; i < graph_count; i++) {\n", 1),
+     "E_TENANT_BIND_PROVENANCE_ORDER"),
+    ("tenant bind: provenance load after the quiesce", TENANT_BIND_RUN,
+     lambda text: text.replace(TENANT_PROVENANCE_LOOP, "", 1).replace(
+         "  if (rc == WYRELOG_E_OK) {\n    if (prove_bound) {\n",
+         TENANT_PROVENANCE_LOOP
+         + "  if (rc == WYRELOG_E_OK) {\n    if (prove_bound) {\n", 1),
+     "E_TENANT_BIND_PROVENANCE_ORDER"),
+    ("tenant bind: provenance load outside an Apple arm", TENANT_BIND_RUN,
+     replace(TENANT_PROVENANCE_LOOP, TENANT_PROVENANCE_LOOP.replace(
+         "#ifdef __APPLE__\n", "#ifdef __linux__\n", 1)),
+     "E_TENANT_BIND_PROVENANCE_ORDER"),
+    ("tenant bind: held evidence never cleared", TENANT_BIND_RUN, replace(
+        "#ifdef __APPLE__\n    tenant_darwin_graph_clear (&held[i]);\n"
+        "#endif\n", ""), "E_TENANT_BIND_PROVENANCE_ORDER"),
 )
 
 
