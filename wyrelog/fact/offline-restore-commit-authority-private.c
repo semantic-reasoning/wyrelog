@@ -146,7 +146,7 @@ done:
   return rc;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #ifdef WYL_TEST_HANDLE_SEAMS
 static wyrelog_error_t (*tenant_sync_staged_checkpoint)(const gchar *,
     gpointer);
@@ -169,8 +169,10 @@ static wyrelog_error_t (*tenant_reserve_checkpoint)
 static gpointer tenant_reserve_checkpoint_data;
 static wyrelog_error_t (*tenant_companion_checkpoint) (const gchar *, gpointer);
 static gpointer tenant_companion_checkpoint_data;
+#ifdef __linux__
 static wyrelog_error_t (*finalize_checkpoint) (const gchar *, gpointer);
 static gpointer finalize_checkpoint_data;
+#endif
 
 void
 wyl_fact_offline_restore_tenant_commit_sync_staged_set_checkpoint_for_test
@@ -353,7 +355,6 @@ wyl_fact_offline_restore_tenant_commit_step_eligible
   return found;
 }
 
-#ifdef __linux__
 static wyrelog_error_t
 tenant_commit_v5_prove_reacquire (wyl_policy_store_t *policy,
     WylFactRootWriterLease *lease, WylFactGraphResolver *resolver,
@@ -472,6 +473,7 @@ tenant_commit_v5_quiesce (wyl_policy_store_t *policy,
   return rc;
 }
 
+#ifdef __linux__
 static wyrelog_error_t
 tenant_commit_v6_quiesce (wyl_policy_store_t *policy,
     WylFactRootWriterLease *lease, WylFactGraphResolver *resolver,
@@ -623,6 +625,21 @@ tenant_darwin_provenance_load (wyl_policy_store_t *policy,
   return rc;
 }
 
+/* Every graph's ACTIVE record and evidence, into the held graph of the
+ * same index: the read a tenant run makes before it quiesces or opens any
+ * graph, and so before its transaction. */
+static wyrelog_error_t
+tenant_darwin_provenance_load_all (wyl_policy_store_t *policy,
+    const WylFactOfflineRestoreJournal *journal, TenantBindGraph *held,
+    guint graph_count)
+{
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++)
+    rc = tenant_darwin_provenance_load (policy, journal->tenant_id,
+            g_ptr_array_index (journal->graphs, i), &held[i]);
+  return rc;
+}
+
 /* Frees what tenant_darwin_provenance_load stored in a held graph. */
 static void
 tenant_darwin_graph_clear (TenantBindGraph *held)
@@ -646,6 +663,22 @@ tenant_darwin_capture_provisioned (const TenantBindGraph *held,
            (held->provider, held->darwin_provisioning_uuid,
              &held->darwin_evidence, request, slot, lifecycle, out_snapshot,
              out_observation);
+}
+
+/* The one call through which a tenant step names the provisioned execute
+ * on macOS, by the same held evidence. */
+static wyrelog_error_t
+tenant_darwin_execute_provisioned (const TenantBindGraph *held,
+    const WylFactArtifactMainTransitionRequest *request,
+    const WylFactArtifactMainTransitionObservation *authorized,
+    WylFactArtifactMainTransitionOp op,
+    WylFactArtifactMainTransitionEffect *out_effect,
+    WylFactArtifactMainTransitionDurabilityEvidence *out_durability)
+{
+  return wyl_fact_artifact_transition_posix_execute_provisioned_with_evidence
+           (held->provider, held->darwin_provisioning_uuid,
+             &held->darwin_evidence, request, authorized, op, out_effect,
+             out_durability);
 }
 #endif
 
@@ -1334,6 +1367,7 @@ wyrelog_error_t wyl_fact_offline_restore_graph_commit_published_prove_terminal(
 #endif
 }
 #endif
+#if defined(__linux__) || defined(__APPLE__)
 #ifdef __linux__
 
 static wyrelog_error_t tenant_reserve_effect(GBytes *canonical_journal,
@@ -1398,6 +1432,7 @@ static wyrelog_error_t tenant_reserve_effect(GBytes *canonical_journal,
   }
   return WYRELOG_E_OK;
 }
+#endif
 
 typedef struct
 {
@@ -1448,11 +1483,24 @@ tenant_sync_staged_effect (GBytes *canonical_journal,
     };
     g_autoptr (WylFactArtifactInventorySnapshot) snapshot = NULL;
     WylFactArtifactMainTransitionObservation before = { 0 };
+#ifdef __APPLE__
+    /* tenant_bind_effect has already proved every graph by its held
+     * evidence; the selected graph's ACTIVE operation is compared again
+     * here so the sync's own captures and execute name the same one. */
+    if (rc == WYRELOG_E_OK
+        && g_strcmp0 (uuid, held->darwin_provisioning_uuid) != 0)
+      rc = WYRELOG_E_BUSY;
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_darwin_capture_provisioned (held, &request,
+              WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &lifecycle,
+              &snapshot, &before);
+#else
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_artifact_transition_posix_capture_provisioned
             (held->provider, uuid, &request,
               WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &lifecycle,
               &snapshot, &before);
+#endif
     g_autoptr (WylFactArtifactMainTransition) transition = NULL;
     WylFactArtifactMainTransitionResult result = { 0 };
     if (rc == WYRELOG_E_OK)
@@ -1469,11 +1517,18 @@ tenant_sync_staged_effect (GBytes *canonical_journal,
               WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED, &before,
               &result);
     WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_darwin_execute_provisioned (held, &request, &before,
+              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED,
+              &context->observed_effect, &durability);
+#else
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_artifact_transition_posix_execute_provisioned
             (held->provider, uuid, &request, &before,
               WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED,
               &context->observed_effect, &durability);
+#endif
     if (rc == WYRELOG_E_OK
         && context->observed_effect ==
         WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_NOT_APPLIED)
@@ -1486,11 +1541,18 @@ tenant_sync_staged_effect (GBytes *canonical_journal,
       rc = WYRELOG_E_BUSY;
     g_clear_pointer (&snapshot, wyl_fact_artifact_inventory_snapshot_free);
     WylFactArtifactMainTransitionObservation after = { 0 };
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_darwin_capture_provisioned (held, &request,
+              WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &lifecycle,
+              &snapshot, &after);
+#else
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_artifact_transition_posix_capture_provisioned
             (held->provider, uuid, &request,
               WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &lifecycle,
               &snapshot, &after);
+#endif
     if (rc == WYRELOG_E_OK) {
       after.durability = durability;
       rc = wyl_fact_artifact_main_transition_record (transition,
@@ -2277,12 +2339,11 @@ tenant_bind_provisioned_old_run
    * quiesced or opened and so before the transaction: a missing, malformed
    * or foreign record refuses with the journal untouched.  The selected
    * graph's operation is the one to bind. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_provenance_load_all (policy, &journal, held,
+            graph_count);
   for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
-    const WylFactOfflineRestoreJournalGraph *graph =
-        g_ptr_array_index (journal.graphs, i);
-    rc = tenant_darwin_provenance_load (policy, journal.tenant_id, graph,
-            &held[i]);
-    if (rc == WYRELOG_E_OK && graph == selected)
+    if (g_ptr_array_index (journal.graphs, i) == selected)
       old_uuid = g_strdup (held[i].darwin_provisioning_uuid);
   }
 #endif
@@ -3491,10 +3552,19 @@ tenant_commit_step_run
       && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH
       && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR))
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
+#ifdef __APPLE__
+  /* #1303 U6-2 interim: only SYNC_STAGED is ported to macOS.  The other
+   * steps' effects still call the name-only provider forms, so they are
+   * refused here, before the root writer lease or any read. */
+  if (operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED) {
+    (void) drain_timeout_us;
+    return WYRELOG_E_POLICY;
+  }
+#endif
   WylFactRootWriterLease *lease = NULL;
   WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
   g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
@@ -3545,6 +3615,15 @@ tenant_commit_step_run
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
   }
+#ifdef __APPLE__
+  /* Every graph's ACTIVE record and evidence, read before any graph is
+   * quiesced or opened and so before either transaction, as in the bind:
+   * a missing, malformed or foreign record refuses with the journal
+   * untouched. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_provenance_load_all (policy, &journal, held,
+            graph_count);
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -3746,6 +3825,9 @@ tenant_commit_step_run
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_policy_offline_restore_record_free (committed);
