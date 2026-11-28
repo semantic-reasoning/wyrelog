@@ -507,16 +507,16 @@ cases, which would refuse if an arm kept a name-only call, and the guard
 cover those arms.
 
 `tenant_commit_step_run` serves all six tenant steps and is now open on
-macOS, but until #1303 U6-3 and U6-4b port their effects it refuses
-`RETAIN`, `SYNC_ROLLBACK_FILE`, `SYNC_RETAIN_DIR`, `PUBLISH` and
-`SYNC_PUBLISH_DIR` there with `WYRELOG_E_POLICY` as the first statement
-after argument validation, before the root writer lease or any read. The
-effects of those steps compile on macOS but are unreachable there because
-of that refusal. A decided macOS tenant journal is reachable only by a
-direct library caller, because tenant admission still refuses (#1303
-U6-12), and such a caller can leave the journal at `RETAIN` until U6-3
-lands; U6-2 to U6-4b ship together for that reason. The tenant resume
-dispatchers stay closed until #1303 U6-5.
+macOS, but at U6-2 it refused `RETAIN`, `SYNC_ROLLBACK_FILE`,
+`SYNC_RETAIN_DIR`, `PUBLISH` and `SYNC_PUBLISH_DIR` there with
+`WYRELOG_E_POLICY` as the first statement after argument validation,
+before the root writer lease or any read; U6-3 narrows that refusal, as
+below, and U6-4b removes it. The effects of a refused step compile on
+macOS but are unreachable there. A decided macOS tenant journal is
+reachable only by a direct library caller, because tenant admission still
+refuses (#1303 U6-12), and such a caller can leave the journal short of
+publication until U6-4b lands; U6-2 to U6-4b ship together for that
+reason. The tenant resume dispatchers stay closed until #1303 U6-5.
 
 The guard pins the step's gate, the interim refusal and its position, and
 couples the refusal to porting: an admitted step may reach no function that
@@ -534,6 +534,60 @@ on macOS, before any quiesce, open or transaction
 `tests/test-fact-offline-backup-source.c` cover the step, each refusal
 followed by the same step succeeding once the damage is undone, and run in
 their own meson suite, `fact-offline-restore-macos-tenant`.
+
+### macOS tenant retain and rollback syncs
+
+The tenant `RETAIN`, `SYNC_ROLLBACK_FILE` and `SYNC_RETAIN_DIR` steps run
+on macOS by evidence (#1303 U6-3). They share one proof,
+`tenant_retain_prove_graph`, which both transactions of each step run for
+every graph: it compares the authority's `ACTIVE` operation with the
+earlier read, answering `WYRELOG_E_BUSY` when they differ, and captures the
+graph by its own record's evidence at its own slot, `READY_MAIN` before
+its `RETAIN` and its rollback name once `RETAINED`. So a sibling already
+retained is proved by its evidence at its own rollback name.
+
+The `RETAIN` transaction flushes the stage again, renames the old main to
+the rollback name with `RENAME_EXCL` and flushes the directory, each
+execute running on an observation the same transaction has just proved by
+evidence. The directory flush is not authorized first: the evidence
+execute infers the `RETAINED_ROLLBACK` slot from that observation. A
+pending `RETAIN` whose rename happened finds the main absent, proves the
+old main at the rollback name and only flushes the directory; one whose
+rename was lost, the old main back at the main name, renames again. The
+rollback-side syncs flush the stage, the old main at the rollback name and,
+for `SYNC_RETAIN_DIR`, the directory, each re-proved there afterwards.
+
+As in the graph steps (U5-4), a damage present before a step begins is
+refused in its `BEGIN` transaction with the journal byte-identical: a
+substituted main, a substituted, symlinked, hard-linked or wrong-mode
+object at the rollback name and evidence naming another volume by the
+evidence capture, a record without evidence by the pre-read, and a stray
+entry at the rollback name or a new object at the main name after `RETAIN`
+by the transition's classification. A damage made after `BEGIN` is refused
+by the `COMPLETE` transaction's preflight proof with the attempt kept
+`UNKNOWN`. A failed rename or flush answers `WYRELOG_E_BUSY` with the
+attempt `UNKNOWN`, and the retry completes it.
+
+The tests run the steps in the order the resume dispatcher takes, lowest
+rank first. `step_eligible` accepts other orders, and one of them wedges
+the tenant: once one graph has synced its rollback file, a sibling still
+at `RETAIN` can never retain. Only a direct library caller can reach it;
+the windows are pre-existing and platform-neutral, and the wedge is left
+to a follow-up issue.
+
+`tenant_commit_step_run` now refuses on macOS only `PUBLISH` and
+`SYNC_PUBLISH_DIR`, whose effects still reach a name-only execute and the
+Linux post-publish shape, until #1303 U6-4b. The guard pins the Darwin arm
+of the proof, its stale-operation `WYRELOG_E_BUSY` and its slot
+(E_TENANT_RETAIN_PROVE_ARM), the three executes of the `RETAIN`
+transaction, their ops, their order, the observation each runs on and the
+proof before each (E_TENANT_RETAIN_ARM), and the one execute of the
+rollback-side syncs (E_TENANT_SYNC_ROLLBACK_ARM); the coupling rules above
+admit the three steps together because they share the proof.
+`macos/tenant/retain/*` in `tests/test-fact-offline-backup-source.c` cover
+them, each refusal followed by the same step succeeding once the damage is
+undone, and run in their own meson suite,
+`fact-offline-restore-macos-tenant-retain`, which the suite above excludes.
 
 ## Restore replacement evidence
 

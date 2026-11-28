@@ -17175,43 +17175,44 @@ darwin_tenant_bind (BackupFixture *fixture, const gchar *operation,
  * stage's bytes, or its ACTIVE record's evidence.  Each damage is undone
  * exactly, so a bind after the repair is the positive control for the
  * refusal before it.  Moved originals are parked under the fact root,
- * outside every graph directory, so the inventory sees no stray entry. */
+ * outside every graph directory, so the inventory sees no stray entry.
+ * The object damages apply to the entry called entry, the main or the
+ * rollback name. */
 static void
-darwin_tenant_damage (BackupFixture *fixture, const gchar *operation,
-    const gchar *graph_id, const gchar *damage, gboolean restore,
-    GBytes **saved)
+darwin_tenant_damage_at (BackupFixture *fixture, const gchar *operation,
+    const gchar *graph_id, const gchar *entry, const gchar *damage,
+    gboolean restore, GBytes **saved)
 {
-  g_autofree gchar *main_path = graph_file_path (fixture, graph_id,
-          "facts.duckdb");
+  g_autofree gchar *path = graph_file_path (fixture, graph_id, entry);
   g_autofree gchar *parked = g_build_filename (fixture->root,
           "parked-main.duckdb", NULL);
   if (g_str_equal (damage, "substituted-main")) {
     /* Same bytes, owner and mode under a new inode while the original is
      * parked, so it cannot be reused. */
     if (!restore) {
-      g_assert_cmpint (g_rename (main_path, parked), ==, 0);
-      copy_artifact_secure (parked, main_path);
+      g_assert_cmpint (g_rename (path, parked), ==, 0);
+      copy_artifact_secure (parked, path);
     } else {
-      g_assert_cmpint (g_remove (main_path), ==, 0);
-      g_assert_cmpint (g_rename (parked, main_path), ==, 0);
+      g_assert_cmpint (g_remove (path), ==, 0);
+      g_assert_cmpint (g_rename (parked, path), ==, 0);
     }
   } else if (g_str_equal (damage, "symlink-main")) {
     if (!restore) {
-      g_assert_cmpint (g_rename (main_path, parked), ==, 0);
-      g_assert_cmpint (symlink (parked, main_path), ==, 0);
+      g_assert_cmpint (g_rename (path, parked), ==, 0);
+      g_assert_cmpint (symlink (parked, path), ==, 0);
     } else {
-      g_assert_cmpint (g_unlink (main_path), ==, 0);
-      g_assert_cmpint (g_rename (parked, main_path), ==, 0);
+      g_assert_cmpint (g_unlink (path), ==, 0);
+      g_assert_cmpint (g_rename (parked, path), ==, 0);
     }
   } else if (g_str_equal (damage, "hard-link")) {
     g_autofree gchar *extra = g_build_filename (fixture->root,
             "second-link", NULL);
     if (!restore)
-      g_assert_cmpint (link (main_path, extra), ==, 0);
+      g_assert_cmpint (link (path, extra), ==, 0);
     else
       g_assert_cmpint (g_unlink (extra), ==, 0);
   } else if (g_str_equal (damage, "bad-mode")) {
-    g_assert_cmpint (g_chmod (main_path, restore ? 0600 : 0644), ==, 0);
+    g_assert_cmpint (g_chmod (path, restore ? 0600 : 0644), ==, 0);
   } else if (g_str_equal (damage, "stray-sidecar")
       || g_str_equal (damage, "stray-legacy")) {
     /* An entry the closed inventory does not know, or the legacy companion
@@ -17223,14 +17224,14 @@ darwin_tenant_damage (BackupFixture *fixture, const gchar *operation,
     g_autofree gchar *name = g_str_equal (damage, "stray-legacy")
       ? g_strdup_printf ("provision-%s.sqlite", active)
       : g_strdup ("facts.duckdb.stray");
-    g_autofree gchar *path = graph_file_path (fixture, graph_id, name);
+    g_autofree gchar *stray = graph_file_path (fixture, graph_id, name);
     if (!restore) {
       g_autoptr (GError) error = NULL;
-      g_assert_true (g_file_set_contents (path, "stray", -1, &error));
+      g_assert_true (g_file_set_contents (stray, "stray", -1, &error));
       g_assert_no_error (error);
-      g_assert_cmpint (g_chmod (path, 0600), ==, 0);
+      g_assert_cmpint (g_chmod (stray, 0600), ==, 0);
     } else {
-      g_assert_cmpint (g_remove (path), ==, 0);
+      g_assert_cmpint (g_remove (stray), ==, 0);
     }
   } else if (g_str_equal (damage, "substituted-stage")) {
     /* One byte flipped in place: the same inode, so the stage reader's
@@ -17255,6 +17256,16 @@ darwin_tenant_damage (BackupFixture *fixture, const gchar *operation,
   } else {
     g_assert_not_reached ();
   }
+}
+
+/* darwin_tenant_damage_at on the graph's main. */
+static void
+darwin_tenant_damage (BackupFixture *fixture, const gchar *operation,
+    const gchar *graph_id, const gchar *damage, gboolean restore,
+    GBytes **saved)
+{
+  darwin_tenant_damage_at (fixture, operation, graph_id, "facts.duckdb",
+      damage, restore, saved);
 }
 #endif
 
@@ -17567,6 +17578,184 @@ darwin_policy_reopen (BackupFixture *fixture)
   g_assert_cmpint (wyl_policy_store_create_schema (fixture->policy), ==,
       WYRELOG_E_OK);
 }
+
+/* The path of the operation's rollback name in graph_id's directory. */
+static gchar *
+darwin_tenant_rollback_path (BackupFixture *fixture, const gchar *operation,
+    const gchar *graph_id)
+{
+  g_autofree gchar *name = g_strdup_printf ("restore-%s.duckdb.superseded",
+          operation);
+  return graph_file_path (fixture, graph_id, name);
+}
+
+typedef wyrelog_error_t (*DarwinTenantStepRun) (wyl_policy_store_t *,
+    const gchar *, WylFactGraphRuntimeManager *, const gchar *,
+    const gchar *, guint64, gint64, WylFactOfflineRestoreJournal *);
+
+/* The tenant run of RETAIN, SYNC_ROLLBACK_FILE or SYNC_RETAIN_DIR, and the
+ * op a completed step of it journals next. */
+static DarwinTenantStepRun
+darwin_tenant_retain_run (WylFactArtifactMainTransitionOp op,
+    WylFactArtifactMainTransitionOp *out_next)
+{
+  if (op == WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN) {
+    *out_next = WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE;
+    return wyl_fact_offline_restore_tenant_commit_retain_run;
+  }
+  if (op == WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE) {
+    *out_next = WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR;
+    return wyl_fact_offline_restore_tenant_commit_sync_rollback_run;
+  }
+  g_assert_cmpint (op, ==,
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR);
+  *out_next = WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH;
+  return wyl_fact_offline_restore_tenant_commit_sync_retain_dir_run;
+}
+
+/* One tenant RETAIN, SYNC_ROLLBACK_FILE or SYNC_RETAIN_DIR step of graph_id
+ * from revision.  A refusal leaves the journal byte-identical and returns
+ * its revision.  A step from a fresh attempt writes BEGIN and COMPLETE, and
+ * one from an UNKNOWN attempt only COMPLETE; either leaves the graph
+ * RETAINED with the next op journaled, its main name empty, the old main
+ * object by dev/ino at the rollback name and the stage in place. */
+static guint64
+darwin_tenant_retain_step (BackupFixture *fixture, const gchar *operation,
+    WylFactArtifactMainTransitionOp op, const gchar *graph_id,
+    guint64 revision, wyrelog_error_t expected)
+{
+  WylFactArtifactMainTransitionOp next =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE;
+  const DarwinTenantStepRun run = darwin_tenant_retain_run (op, &next);
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  const guint64 current = journal.revision;
+  const gboolean pending = darwin_journal_graph (&journal,
+          graph_id)->attempt == WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN;
+  g_autoptr (GBytes) before = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &before), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  g_assert_cmpint (run (fixture->policy, fixture->root, fixture->runtime,
+      operation, graph_id, revision, 0, &journal), ==, expected);
+  if (expected != WYRELOG_E_OK) {
+    g_assert_null (journal.operation_uuid);
+    assert_restore_journal_unchanged (fixture->policy, operation, before,
+        current);
+    return current;
+  }
+  g_assert_cmpuint (journal.revision, ==, revision + (pending ? 1 : 2));
+  const WylFactOfflineRestoreJournalGraph *graph =
+      darwin_journal_graph (&journal, graph_id);
+  g_assert_cmpint (graph->transition_state, ==,
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_RETAINED);
+  g_assert_cmpint (graph->next_op, ==, next);
+  g_assert_cmpint (graph->attempt, ==,
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED);
+  g_assert_cmpint (graph->pending_op, ==,
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE);
+  g_autofree gchar *main_path = graph_file_path (fixture, graph_id,
+          "facts.duckdb");
+  g_assert_false (g_file_test (main_path, G_FILE_TEST_EXISTS));
+  g_autofree gchar *rollback_path = darwin_tenant_rollback_path (fixture,
+          operation, graph_id);
+  const WylFactArtifactInventoryIdentity at_rollback =
+      darwin_file_identity (rollback_path);
+  g_assert_true (wyl_fact_artifact_inventory_identity_equal
+        (&graph->expected_main_identity, &at_rollback));
+  g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+          operation);
+  g_autofree gchar *stage_path = graph_file_path (fixture, graph_id,
+          stage_name);
+  const WylFactArtifactInventoryIdentity stage =
+      darwin_file_identity (stage_path);
+  g_assert_true (wyl_fact_artifact_inventory_identity_equal
+        (&graph->staged_main_identity, &stage));
+  const guint64 stepped = journal.revision;
+  wyl_fact_offline_restore_journal_clear (&journal);
+  return stepped;
+}
+
+/* Arms the provider fault once for graph_id's step from revision: the run
+ * answers BUSY having consumed it, and leaves the attempt journaled
+ * UNKNOWN, begun by this run or by an earlier one.  Returns that
+ * revision. */
+static guint64
+darwin_tenant_retain_faulted (BackupFixture *fixture, const gchar *operation,
+    WylFactArtifactMainTransitionOp op, const gchar *graph_id,
+    guint64 revision, WylFactArtifactTransitionPosixTestFault fault)
+{
+  WylFactArtifactMainTransitionOp next =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE;
+  const DarwinTenantStepRun run = darwin_tenant_retain_run (op, &next);
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  const gboolean pending = darwin_journal_graph (&journal,
+          graph_id)->attempt == WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN;
+  wyl_fact_offline_restore_journal_clear (&journal);
+  wyl_fact_artifact_transition_posix_set_test_fault (fault);
+  g_assert_cmpint (run (fixture->policy, fixture->root, fixture->runtime,
+      operation, graph_id, revision, 0, &journal), ==, WYRELOG_E_BUSY);
+  g_assert_true (wyl_fact_artifact_transition_posix_test_fault_was_consumed
+        (fault));
+  wyl_fact_artifact_transition_posix_set_test_fault
+    (WYL_FACT_ARTIFACT_TRANSITION_POSIX_TEST_FAULT_NONE);
+  g_assert_null (journal.operation_uuid);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.revision, ==, revision + (pending ? 0 : 1));
+  const WylFactOfflineRestoreJournalGraph *graph =
+      darwin_journal_graph (&journal, graph_id);
+  g_assert_cmpint (graph->attempt, ==,
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+  g_assert_cmpint (graph->pending_op, ==, op);
+  const guint64 faulted = journal.revision;
+  wyl_fact_offline_restore_journal_clear (&journal);
+  return faulted;
+}
+
+#ifdef WYL_TEST_HANDLE_SEAMS
+/* Stops graph_id's step from a fresh attempt once at point: the run reports
+ * IO with the attempt journaled UNKNOWN at revision + 1, whether point
+ * follows the BEGIN commit or sits inside the COMPLETE effect, whose
+ * transaction then rolls back.  Returns that revision. */
+static guint64
+darwin_tenant_retain_pending (BackupFixture *fixture, const gchar *operation,
+    WylFactArtifactMainTransitionOp op, const gchar *graph_id,
+    guint64 revision, const gchar *point)
+{
+  void (*const set) (wyrelog_error_t (*) (const gchar *, gpointer),
+      gpointer) = op == WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN
+      ? wyl_fact_offline_restore_tenant_commit_retain_set_checkpoint_for_test
+      : op == WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE
+      ? wyl_fact_offline_restore_tenant_commit_sync_rollback_set_checkpoint_for_test
+      : wyl_fact_offline_restore_tenant_commit_sync_retain_dir_set_checkpoint_for_test;
+  WylFactArtifactMainTransitionOp next =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE;
+  const DarwinTenantStepRun run = darwin_tenant_retain_run (op, &next);
+  const gchar *failure = point;
+  WylFactOfflineRestoreJournal journal = { 0 };
+  set (fail_retain_once, &failure);
+  g_assert_cmpint (run (fixture->policy, fixture->root, fixture->runtime,
+      operation, graph_id, revision, 0, &journal), ==, WYRELOG_E_IO);
+  set (NULL, NULL);
+  g_assert_null (failure);
+  g_assert_null (journal.operation_uuid);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.revision, ==, revision + 1);
+  const WylFactOfflineRestoreJournalGraph *graph =
+      darwin_journal_graph (&journal, graph_id);
+  g_assert_cmpint (graph->attempt, ==,
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+  g_assert_cmpint (graph->pending_op, ==, op);
+  const guint64 pending = journal.revision;
+  wyl_fact_offline_restore_journal_clear (&journal);
+  return pending;
+}
+#endif
 #endif
 
 /* macOS (#1303 U6-2): the tenant SYNC_STAGED step of a decided tenant
@@ -17580,9 +17769,10 @@ darwin_policy_reopen (BackupFixture *fixture)
  * reached only by the positive modes, which would refuse if an arm kept the
  * name-only call; the source guard pins their text.  The step survives a
  * lost BEGIN or COMPLETE response, an interrupted attempt and a restart of
- * the store and runtime.  RETAIN through SYNC_PUBLISH_DIR are refused on
- * macOS before the root writer lease is taken (the "interim" mode), and
- * the tenant resume dispatcher still refuses. */
+ * the store and runtime.  PUBLISH and SYNC_PUBLISH_DIR are refused on
+ * macOS before the root writer lease is taken, even once PUBLISH is
+ * eligible (the "interim" mode), and the tenant resume dispatcher still
+ * refuses. */
 static void
 test_tenant_commit_sync_staged_macos (gconstpointer data)
 {
@@ -17603,7 +17793,8 @@ test_tenant_commit_sync_staged_macos (gconstpointer data)
   const guint64 decided = darwin_tenant_commit_decided (&fixture, &capture,
           bundle, operation, &decided_journal);
   guint64 revision = decided;
-  /* How many graphs end with SYNC_STAGED completed. */
+  /* How many two-revision steps complete: SYNC_STAGED of one graph or
+   * both, and in the interim mode alpha's three later steps. */
   guint synced = 1;
   if (g_str_equal (mode, "applied")) {
     revision = darwin_tenant_sync_staged (&fixture, operation, "alpha",
@@ -17653,10 +17844,10 @@ test_tenant_commit_sync_staged_macos (gconstpointer data)
     synced = 2;
     if (g_str_equal (mode, "interim")) {
       /* Both graphs are at RETAIN, which step_eligible admits for alpha on
-       * every host.  On macOS the five unported steps are refused before
-       * the root writer lease: with the lease held here, each still answers
-       * POLICY, where a step that took the lease would answer BUSY, as
-       * SYNC_STAGED does below. */
+       * every host.  On macOS PUBLISH and SYNC_PUBLISH_DIR are still
+       * refused before the root writer lease: with the lease held here,
+       * each answers POLICY, where a step that takes the lease answers
+       * BUSY, as the four ported steps do. */
       g_autoptr (GBytes) both_journal = NULL;
       WylFactOfflineRestoreJournal committed = { 0 };
       g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -17674,9 +17865,6 @@ test_tenant_commit_sync_staged_macos (gconstpointer data)
       wyrelog_error_t (*const unported[]) (wyl_policy_store_t *,
           const gchar *, WylFactGraphRuntimeManager *, const gchar *,
           const gchar *, guint64, gint64, WylFactOfflineRestoreJournal *) = {
-        wyl_fact_offline_restore_tenant_commit_retain_run,
-        wyl_fact_offline_restore_tenant_commit_sync_rollback_run,
-        wyl_fact_offline_restore_tenant_commit_sync_retain_dir_run,
         wyl_fact_offline_restore_tenant_commit_publish_run,
         wyl_fact_offline_restore_tenant_commit_sync_publish_dir_run,
       };
@@ -17688,32 +17876,61 @@ test_tenant_commit_sync_staged_macos (gconstpointer data)
         assert_restore_journal_unchanged (fixture.policy, operation,
             both_journal, revision);
       }
-      /* Positive control: SYNC_STAGED is admitted, so it reaches the lease
-       * and answers BUSY. */
-      g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_sync_staged_run
-            (fixture.policy, fixture.root, fixture.runtime, operation, "zeta",
-          revision, 0, &committed), ==, WYRELOG_E_BUSY);
-      g_assert_null (committed.operation_uuid);
-      assert_restore_journal_unchanged (fixture.policy, operation,
-          both_journal, revision);
+      /* Positive control: the ported steps are admitted, so they reach the
+       * lease and answer BUSY. */
+      wyrelog_error_t (*const ported[]) (wyl_policy_store_t *,
+          const gchar *, WylFactGraphRuntimeManager *, const gchar *,
+          const gchar *, guint64, gint64, WylFactOfflineRestoreJournal *) = {
+        wyl_fact_offline_restore_tenant_commit_sync_staged_run,
+        wyl_fact_offline_restore_tenant_commit_retain_run,
+        wyl_fact_offline_restore_tenant_commit_sync_rollback_run,
+        wyl_fact_offline_restore_tenant_commit_sync_retain_dir_run,
+      };
+      for (guint i = 0; i < G_N_ELEMENTS (ported); i++) {
+        g_assert_cmpint (ported[i] (fixture.policy, fixture.root,
+            fixture.runtime, operation, i == 0 ? "zeta" : "alpha", revision,
+            0, &committed), ==, WYRELOG_E_BUSY);
+        g_assert_null (committed.operation_uuid);
+        assert_restore_journal_unchanged (fixture.policy, operation,
+            both_journal, revision);
+      }
       wyl_fact_root_writer_lease_release (lease);
-      /* Released, RETAIN still refuses, nothing moved, and no lease was
-       * left behind. */
-      g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_retain_run
+      /* Released, alpha runs RETAIN and both rollback-side syncs, so PUBLISH
+       * is eligible for it; PUBLISH still refuses, nothing moved, and no
+       * lease was left behind. */
+      revision = darwin_tenant_retain_step (&fixture, operation,
+              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN, "alpha", revision,
+              WYRELOG_E_OK);
+      revision = darwin_tenant_retain_step (&fixture, operation,
+              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE, "alpha",
+              revision, WYRELOG_E_OK);
+      revision = darwin_tenant_retain_step (&fixture, operation,
+              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR, "alpha",
+              revision, WYRELOG_E_OK);
+      synced += 3;
+      g_autoptr (GBytes) publishable_journal = NULL;
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+      g_assert_true (wyl_fact_offline_restore_tenant_commit_step_eligible
+            (&committed, "alpha", WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH));
+      g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&committed,
+          &publishable_journal), ==, WYRELOG_E_OK);
+      wyl_fact_offline_restore_journal_clear (&committed);
+      g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_publish_run
             (fixture.policy, fixture.root, fixture.runtime, operation,
           "alpha", revision, 0, &committed), ==, WYRELOG_E_POLICY);
+      g_assert_null (committed.operation_uuid);
       assert_restore_journal_unchanged (fixture.policy, operation,
-          both_journal, revision);
+          publishable_journal, revision);
       g_autofree gchar *main_path = graph_file_path (&fixture, "alpha",
               "facts.duckdb");
-      GStatBuf main_stat;
-      g_assert_cmpint (g_stat (main_path, &main_stat), ==, 0);
-      g_assert_cmpuint ((guint64) main_stat.st_ino, ==, alpha_main.object);
-      g_autofree gchar *rollback_name = g_strdup_printf
-            ("restore-%s.duckdb.superseded", operation);
-      g_autofree gchar *rollback_path = graph_file_path (&fixture, "alpha",
-              rollback_name);
-      g_assert_false (g_file_test (rollback_path, G_FILE_TEST_EXISTS));
+      g_assert_false (g_file_test (main_path, G_FILE_TEST_EXISTS));
+      g_autofree gchar *rollback_path = darwin_tenant_rollback_path (&fixture,
+              operation, "alpha");
+      const WylFactArtifactInventoryIdentity at_rollback =
+          darwin_file_identity (rollback_path);
+      g_assert_true (wyl_fact_artifact_inventory_identity_equal (&alpha_main,
+          &at_rollback));
       g_assert_cmpint (wyl_fact_root_writer_lease_acquire (fixture.root,
           &lease), ==, WYRELOG_E_OK);
       wyl_fact_root_writer_lease_release (lease);
@@ -17848,6 +18065,434 @@ test_tenant_commit_sync_staged_macos (gconstpointer data)
 #endif
   }
   g_assert_cmpuint (revision, ==, decided + 2 * synced);
+  g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
+  remove_tree (bundle_root);
+  destination_capture_clear (&capture);
+  fixture_clear (&fixture);
+#endif
+}
+
+/* macOS (#1303 U6-3): from both graphs at RETAIN, the tenant RETAIN,
+ * SYNC_ROLLBACK_FILE and SYNC_RETAIN_DIR steps of a decided tenant journal
+ * move one graph's old main to the operation's rollback name and flush it
+ * and the graph directory through the evidence capture and execute.  Every
+ * graph is re-proved by tenant_retain_prove_graph in each transaction, by
+ * its own ACTIVE record's evidence, at READY_MAIN or, once RETAINED, at its
+ * rollback name.  A damage refused in the BEGIN effect leaves the journal
+ * byte-identical; one made after BEGIN is refused by the COMPLETE effect's
+ * preflight with the attempt kept UNKNOWN; each step succeeds once the
+ * damage is undone.  The steps survive an interrupted attempt, a failed
+ * rename or flush, a lost commit response and a restart of the store and
+ * runtime, and a pending RETAIN resumes by the directory flush alone when
+ * its rename happened, or renames again when it was lost.  The data names
+ * the step and the mode, as <step>/<mode>. */
+static void
+test_tenant_commit_retain_macos (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS tenant retain and rollback syncs by evidence");
+#else
+  const gchar *step = data;
+  const gchar *mode = strchr (step, '/') + 1;
+  const WylFactArtifactMainTransitionOp op =
+      g_str_has_prefix (step, "commit-retain/")
+      ? WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN
+      : g_str_has_prefix (step, "commit-sync-rollback/")
+      ? WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE
+      : WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR;
+  const WylFactArtifactMainTransitionOp R =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN;
+  const WylFactArtifactMainTransitionOp RB =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE;
+  const WylFactArtifactMainTransitionOp RD =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR;
+  const gchar *operation = "018f22d0-7b6d-7a5b-8c31-1234567a0073";
+  BackupFixture fixture = { 0 };
+  DestinationCapture capture;
+  g_autofree gchar *bundle_root = NULL;
+  g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
+  darwin_restore_fixture_init (&fixture,
+      "wyl-offline-restore-tenant-retain-mac-XXXXXX", &capture, &bundle_root,
+      &bundle);
+  g_autoptr (GBytes) decided_journal = NULL;
+  const guint64 decided = darwin_tenant_commit_decided (&fixture, &capture,
+          bundle, operation, &decided_journal);
+  guint64 base = darwin_tenant_sync_staged (&fixture, operation, "alpha",
+          decided, WYRELOG_E_OK);
+  base = darwin_tenant_sync_staged (&fixture, operation, "zeta", base,
+          WYRELOG_E_OK);
+  g_autofree gchar *alpha_main = graph_file_path (&fixture, "alpha",
+          "facts.duckdb");
+  g_autofree gchar *alpha_rollback = darwin_tenant_rollback_path (&fixture,
+          operation, "alpha");
+  g_autofree gchar *rollback_name = g_path_get_basename (alpha_rollback);
+  const WylFactArtifactInventoryIdentity old_main =
+      darwin_file_identity (alpha_main);
+  /* The steps before op: RETAIN of both graphs, then alpha's rollback-file
+   * sync, in the order the resume dispatcher takes, its lowest-rank step
+   * first. */
+  const gboolean from_both = g_str_equal (mode, "interleaved")
+      || g_str_equal (mode, "rollback-closes-retain");
+  if (op != R && !from_both) {
+    base = darwin_tenant_retain_step (&fixture, operation, R, "alpha", base,
+            WYRELOG_E_OK);
+    base = darwin_tenant_retain_step (&fixture, operation, R, "zeta", base,
+            WYRELOG_E_OK);
+  }
+  if (op == RD)
+    base = darwin_tenant_retain_step (&fixture, operation, RB, "alpha", base,
+            WYRELOG_E_OK);
+  guint64 revision = base;
+  /* How many two-revision steps complete after base. */
+  guint steps = 1;
+  if (g_str_equal (mode, "applied")) {
+    revision = darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+            revision, WYRELOG_E_OK);
+    if (op == R) {
+      /* The sibling did not move. */
+      WylFactOfflineRestoreJournal committed = { 0 };
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+      const WylFactOfflineRestoreJournalGraph *zeta =
+          darwin_journal_graph (&committed, "zeta");
+      g_assert_cmpint (zeta->transition_state, ==,
+          WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY);
+      g_assert_cmpint (zeta->next_op, ==, R);
+      g_autofree gchar *zeta_main = graph_file_path (&fixture, "zeta",
+              "facts.duckdb");
+      const WylFactArtifactInventoryIdentity zeta_at =
+          darwin_file_identity (zeta_main);
+      g_assert_true (wyl_fact_artifact_inventory_identity_equal
+            (&zeta->expected_main_identity, &zeta_at));
+      wyl_fact_offline_restore_journal_clear (&committed);
+      g_autofree gchar *zeta_rollback = darwin_tenant_rollback_path
+            (&fixture, operation, "zeta");
+      g_assert_false (g_file_test (zeta_rollback, G_FILE_TEST_EXISTS));
+    }
+    /* The completed step does not run again, neither from the revision it
+     * wrote nor from the one it left. */
+    (void) darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+        revision, WYRELOG_E_POLICY);
+    (void) darwin_tenant_retain_step (&fixture, operation, op, "alpha", base,
+        WYRELOG_E_BUSY);
+    if (op == RD) {
+      /* PUBLISH is next, and still refused on macOS (#1303 U6-4b). */
+      g_autoptr (GBytes) publishable = NULL;
+      WylFactOfflineRestoreJournal committed = { 0 };
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+      g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&committed,
+          &publishable), ==, WYRELOG_E_OK);
+      wyl_fact_offline_restore_journal_clear (&committed);
+      g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_publish_run
+            (fixture.policy, fixture.root, fixture.runtime, operation,
+          "alpha", revision, 0, &committed), ==, WYRELOG_E_POLICY);
+      g_assert_null (committed.operation_uuid);
+      assert_restore_journal_unchanged (fixture.policy, operation,
+          publishable, revision);
+    }
+  } else if (g_str_equal (mode, "both-forward")
+      || g_str_equal (mode, "both-reverse")) {
+    /* The second RETAIN re-proves the first graph at its rollback name. */
+    const gboolean reverse = g_str_equal (mode, "both-reverse");
+    revision = darwin_tenant_retain_step (&fixture, operation, op,
+            reverse ? "zeta" : "alpha", revision, WYRELOG_E_OK);
+    revision = darwin_tenant_retain_step (&fixture, operation, op,
+            reverse ? "alpha" : "zeta", revision, WYRELOG_E_OK);
+    steps = 2;
+  } else if (g_str_equal (mode, "interleaved")) {
+    /* The order the resume dispatcher takes, its lowest-rank step first:
+     * no graph's rollback-side sync before every graph is RETAINED.  The
+     * eligibility windows accept other orders too (rollback-closes-retain
+     * below). */
+    const struct
+    {
+      WylFactArtifactMainTransitionOp op;
+      const gchar *graph_id;
+    } order[] = {
+      { R, "alpha" }, { R, "zeta" }, { RB, "alpha" }, { RB, "zeta" },
+      { RD, "alpha" }, { RD, "zeta" },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (order); i++)
+      revision = darwin_tenant_retain_step (&fixture, operation,
+              order[i].op, order[i].graph_id, revision, WYRELOG_E_OK);
+    steps = G_N_ELEMENTS (order);
+  } else if (g_str_equal (mode, "rollback-closes-retain")) {
+    /* Once alpha has synced its rollback file, zeta can never RETAIN:
+     * step_eligible refuses it with the journal byte-identical, while alpha
+     * may still continue to SYNC_RETAIN_DIR and later PUBLISH.  The resume
+     * dispatcher, which takes the lowest-rank step first, never takes this
+     * order; only a direct library caller can reach it.  The asymmetric
+     * windows of step_eligible are pre-existing and platform-neutral, and
+     * the wedge leaves the tenant no way on, so this is its own mode. */
+    revision = darwin_tenant_retain_step (&fixture, operation, R, "alpha",
+            revision, WYRELOG_E_OK);
+    revision = darwin_tenant_retain_step (&fixture, operation, RB, "alpha",
+            revision, WYRELOG_E_OK);
+    WylFactOfflineRestoreJournal committed = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+    g_assert_false (wyl_fact_offline_restore_tenant_commit_step_eligible
+          (&committed, "zeta", R));
+    wyl_fact_offline_restore_journal_clear (&committed);
+    (void) darwin_tenant_retain_step (&fixture, operation, R, "zeta",
+        revision, WYRELOG_E_POLICY);
+    steps = 2;
+  } else if (g_str_equal (mode, "rollback-occupied")) {
+    /* A stray 0600 file the test owns at the rollback name: the READY_MAIN
+     * capture proves the main by evidence, and admit then refuses, its
+     * classification finding the rollback name occupied, in the BEGIN
+     * effect's tenant_retain_prove_graph. */
+    g_autoptr (GError) error = NULL;
+    g_assert_true (g_file_set_contents (alpha_rollback, "stray", -1,
+        &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (g_chmod (alpha_rollback, 0600), ==, 0);
+    (void) darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+        revision, WYRELOG_E_POLICY);
+    const WylFactArtifactInventoryIdentity at_main =
+        darwin_file_identity (alpha_main);
+    g_assert_true (wyl_fact_artifact_inventory_identity_equal (&old_main,
+        &at_main));
+    g_assert_cmpint (g_remove (alpha_rollback), ==, 0);
+    revision = darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+            revision, WYRELOG_E_OK);
+  } else if (g_str_equal (mode, "reappeared-main")) {
+    /* A new inode at the main name after RETAIN, with the old main's bytes:
+     * the RETAINED_ROLLBACK capture passes, and admit then refuses it as a
+     * foreign main, in the BEGIN effect's tenant_retain_prove_graph. */
+    copy_artifact_secure (alpha_rollback, alpha_main);
+    const WylFactArtifactInventoryIdentity foreign =
+        darwin_file_identity (alpha_main);
+    g_assert_false (wyl_fact_artifact_inventory_identity_equal (&old_main,
+        &foreign));
+    (void) darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+        revision, WYRELOG_E_POLICY);
+    g_assert_cmpint (g_remove (alpha_main), ==, 0);
+    revision = darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+            revision, WYRELOG_E_OK);
+  } else if (!g_str_has_prefix (mode, "pending-")
+      && (g_str_has_suffix (mode, "substituted-main")
+      || g_str_has_suffix (mode, "-rollback")
+      || g_str_equal (mode, "missing-evidence")
+      || g_str_equal (mode, "wrong-evidence"))) {
+    /* Refused in the BEGIN effect with the journal byte-identical: a
+     * substituted main, a substituted, symlinked, hard-linked or
+     * wrong-mode object at the rollback name, and evidence naming another
+     * volume, of alpha or of its sibling, by the evidence capture and its
+     * witness in tenant_darwin_capture_provisioned, reached from
+     * tenant_retain_prove_graph at the graph's own slot; a record without
+     * evidence by the pre-read, before any graph is quiesced. */
+    const gboolean sibling = g_str_has_prefix (mode, "sibling-");
+    const gchar *damage = sibling ? mode + strlen ("sibling-") : mode;
+    const gchar *victim = sibling ? "zeta" : "alpha";
+    const gboolean at_rollback = g_str_has_suffix (damage, "-rollback");
+    const gchar *object = !at_rollback ? damage
+        : g_str_equal (damage, "substituted-rollback") ? "substituted-main"
+        : g_str_equal (damage, "symlink-rollback") ? "symlink-main"
+        : g_str_equal (damage, "hard-link-rollback") ? "hard-link"
+        : "bad-mode";
+    const gchar *name = at_rollback ? rollback_name : "facts.duckdb";
+    g_autoptr (GBytes) saved = NULL;
+    darwin_tenant_damage_at (&fixture, operation, victim, name, object, FALSE,
+        &saved);
+    (void) darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+        revision, WYRELOG_E_POLICY);
+    darwin_tenant_damage_at (&fixture, operation, victim, name, object, TRUE,
+        &saved);
+    revision = darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+            revision, WYRELOG_E_OK);
+    if (sibling && op == R) {
+      revision = darwin_tenant_retain_step (&fixture, operation, op, "zeta",
+              revision, WYRELOG_E_OK);
+      steps = 2;
+    }
+  } else if (g_str_equal (mode, "rename-fault")
+      || g_str_equal (mode, "dir-fault") || g_str_equal (mode, "fsync-fault")) {
+    /* The failed rename moves nothing; a failed directory flush in RETAIN
+     * follows the rename, so the retry resumes with the main name empty. */
+    const WylFactArtifactTransitionPosixTestFault fault =
+        g_str_equal (mode, "rename-fault")
+        ? WYL_FACT_ARTIFACT_TRANSITION_POSIX_TEST_FAULT_EXECUTE_RETAIN_RENAME
+        : op == RB
+        ? WYL_FACT_ARTIFACT_TRANSITION_POSIX_TEST_FAULT_EXECUTE_SYNC_ROLLBACK_FSYNC
+        : WYL_FACT_ARTIFACT_TRANSITION_POSIX_TEST_FAULT_EXECUTE_SYNC_RETAIN_DIR_FSYNC;
+    revision = darwin_tenant_retain_faulted (&fixture, operation, op, "alpha",
+            revision, fault);
+    const gboolean moved = !g_str_equal (mode, "rename-fault");
+    g_assert_true (g_file_test (alpha_main, G_FILE_TEST_EXISTS) != moved);
+    const WylFactArtifactInventoryIdentity at =
+        darwin_file_identity (moved ? alpha_rollback : alpha_main);
+    g_assert_true (wyl_fact_artifact_inventory_identity_equal (&old_main,
+        &at));
+    revision = darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+            revision, WYRELOG_E_OK);
+  } else if (g_str_equal (mode, "dir-fault-unconsumed")) {
+    /* The rollback-file sync stops before the directory flush: armed for
+     * it, the directory fault is left for the next step to consume. */
+    const WylFactArtifactTransitionPosixTestFault fault =
+        WYL_FACT_ARTIFACT_TRANSITION_POSIX_TEST_FAULT_EXECUTE_SYNC_RETAIN_DIR_FSYNC;
+    wyl_fact_artifact_transition_posix_set_test_fault (fault);
+    revision = darwin_tenant_retain_step (&fixture, operation, RB, "alpha",
+            revision, WYRELOG_E_OK);
+    g_assert_false (wyl_fact_artifact_transition_posix_test_fault_was_consumed
+          (fault));
+    revision = darwin_tenant_retain_faulted (&fixture, operation, RD, "alpha",
+            revision, fault);
+    revision = darwin_tenant_retain_step (&fixture, operation, RD, "alpha",
+            revision, WYRELOG_E_OK);
+    steps = 2;
+  } else {
+#ifndef WYL_TEST_HANDLE_SEAMS
+    g_test_skip ("needs the tenant step checkpoints and the policy store"
+        " commit-response seam");
+    steps = g_str_equal (mode, "sibling-unknown") ? 2 : 1;
+    revision = base + 2 * steps;
+#else
+    if (g_str_equal (mode, "sibling-unknown")) {
+      /* alpha renamed and stopped, UNKNOWN: step_eligible refuses zeta's
+       * RETAIN with the journal byte-identical until alpha completes. */
+      revision = darwin_tenant_retain_pending (&fixture, operation, R,
+              "alpha", revision, "restore-retain-after-rename");
+      (void) darwin_tenant_retain_step (&fixture, operation, R, "zeta",
+          revision, WYRELOG_E_POLICY);
+      revision = darwin_tenant_retain_step (&fixture, operation, R, "alpha",
+              revision, WYRELOG_E_OK);
+      revision = darwin_tenant_retain_step (&fixture, operation, R, "zeta",
+              revision, WYRELOG_E_OK);
+      steps = 2;
+    } else if (g_str_equal (mode, "pending-after-begin")) {
+      /* Stopped before the COMPLETE effect: nothing moved, and the retry
+       * takes the READY branch. */
+      revision = darwin_tenant_retain_pending (&fixture, operation, R,
+              "alpha", revision, "restore-retain-after-begin");
+      const WylFactArtifactInventoryIdentity at_main =
+          darwin_file_identity (alpha_main);
+      g_assert_true (wyl_fact_artifact_inventory_identity_equal (&old_main,
+          &at_main));
+      revision = darwin_tenant_retain_step (&fixture, operation, R, "alpha",
+              revision, WYRELOG_E_OK);
+    } else if (g_str_equal (mode, "pending-substituted-rollback")
+        && op == RB) {
+      /* Begun, then stopped: the COMPLETE effect's preflight re-proves
+       * alpha at its rollback name by its evidence, so a same-bytes
+       * substitute there refuses with the UNKNOWN attempt kept. */
+      revision = darwin_tenant_retain_pending (&fixture, operation, RB,
+              "alpha", revision, "restore-sync-rollback-after-begin");
+      darwin_tenant_damage_at (&fixture, operation, "alpha", rollback_name,
+          "substituted-main", FALSE, NULL);
+      (void) darwin_tenant_retain_step (&fixture, operation, RB, "alpha",
+          revision, WYRELOG_E_POLICY);
+      darwin_tenant_damage_at (&fixture, operation, "alpha", rollback_name,
+          "substituted-main", TRUE, NULL);
+      revision = darwin_tenant_retain_step (&fixture, operation, RB, "alpha",
+              revision, WYRELOG_E_OK);
+    } else if (g_str_equal (mode, "pending-after-rename")
+        || g_str_equal (mode, "pending-lost-rename")
+        || g_str_equal (mode, "pending-substituted-rollback")) {
+      /* Renamed, then stopped: the old main holds the rollback name. */
+      revision = darwin_tenant_retain_pending (&fixture, operation, R,
+              "alpha", revision, "restore-retain-after-rename");
+      g_assert_false (g_file_test (alpha_main, G_FILE_TEST_EXISTS));
+      const WylFactArtifactInventoryIdentity renamed =
+          darwin_file_identity (alpha_rollback);
+      g_assert_true (wyl_fact_artifact_inventory_identity_equal (&old_main,
+          &renamed));
+      if (g_str_equal (mode, "pending-after-rename")) {
+        /* A fresh store and a runtime that knows no graph: the retry finds
+         * the main absent, proves alpha at its rollback name and only
+         * flushes the directory. */
+        darwin_policy_reopen (&fixture);
+        g_clear_pointer (&fixture.runtime,
+            wyl_fact_graph_runtime_manager_unref);
+        g_assert_cmpint (wyl_fact_graph_runtime_manager_new
+              (&fixture.runtime), ==, WYRELOG_E_OK);
+      } else if (g_str_equal (mode, "pending-lost-rename")) {
+        /* The rename was not durable, as after a power loss: the old main
+         * is back at the main name, and the retry renames it again. */
+        g_assert_cmpint (g_rename (alpha_rollback, alpha_main), ==, 0);
+      } else {
+        /* The COMPLETE effect's preflight re-proves alpha at its rollback
+         * name by its evidence: a same-bytes substitute there refuses with
+         * the UNKNOWN attempt kept. */
+        darwin_tenant_damage_at (&fixture, operation, "alpha",
+            rollback_name, "substituted-main", FALSE, NULL);
+        (void) darwin_tenant_retain_step (&fixture, operation, R, "alpha",
+            revision, WYRELOG_E_POLICY);
+        darwin_tenant_damage_at (&fixture, operation, "alpha",
+            rollback_name, "substituted-main", TRUE, NULL);
+      }
+      revision = darwin_tenant_retain_step (&fixture, operation, R, "alpha",
+              revision, WYRELOG_E_OK);
+    } else if (g_str_equal (mode, "pending-after-fsync")) {
+      /* Flushed, then stopped: a fresh store and runtime redo the step's
+       * flushes and complete it. */
+      revision = darwin_tenant_retain_pending (&fixture, operation, op,
+              "alpha", revision, op == RB
+              ? "restore-sync-rollback-after-fsync"
+              : "restore-sync-retain-dir-after-fsync");
+      darwin_policy_reopen (&fixture);
+      g_clear_pointer (&fixture.runtime, wyl_fact_graph_runtime_manager_unref);
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_new (&fixture.runtime),
+          ==, WYRELOG_E_OK);
+      revision = darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+              revision, WYRELOG_E_OK);
+    } else if (g_str_equal (mode, "begin-response")) {
+      /* BEGIN is durable but reported as IO: the retry completes the
+       * UNKNOWN attempt. */
+      WylFactArtifactMainTransitionOp next =
+          WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE;
+      const DarwinTenantStepRun run = darwin_tenant_retain_run (op, &next);
+      wyl_policy_store_offline_restore_fail_once (fixture.policy,
+          WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+      WylFactOfflineRestoreJournal committed = { 0 };
+      g_assert_cmpint (run (fixture.policy, fixture.root, fixture.runtime,
+          operation, "alpha", revision, 0, &committed), ==, WYRELOG_E_IO);
+      g_assert_null (committed.operation_uuid);
+      darwin_policy_reopen (&fixture);
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (committed.revision, ==, base + 1);
+      g_assert_cmpint (darwin_journal_graph (&committed, "alpha")->attempt,
+          ==, WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+      revision = committed.revision;
+      wyl_fact_offline_restore_journal_clear (&committed);
+      revision = darwin_tenant_retain_step (&fixture, operation, op, "alpha",
+              revision, WYRELOG_E_OK);
+    } else if (g_str_equal (mode, "complete-response")) {
+      /* The attempt is left UNKNOWN first, so the next commit to fail is
+       * the COMPLETE one; it is durable, and the step does not run
+       * again. */
+      revision = darwin_tenant_retain_pending (&fixture, operation, R,
+              "alpha", revision, "restore-retain-after-begin");
+      wyl_policy_store_offline_restore_fail_once (fixture.policy,
+          WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+      WylFactOfflineRestoreJournal committed = { 0 };
+      g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_retain_run
+            (fixture.policy, fixture.root, fixture.runtime, operation,
+          "alpha", revision, 0, &committed), ==, WYRELOG_E_IO);
+      g_assert_null (committed.operation_uuid);
+      darwin_policy_reopen (&fixture);
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (committed.revision, ==, base + 2);
+      const WylFactOfflineRestoreJournalGraph *alpha =
+          darwin_journal_graph (&committed, "alpha");
+      g_assert_cmpint (alpha->attempt, ==,
+          WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED);
+      g_assert_cmpint (alpha->next_op, ==, RB);
+      revision = committed.revision;
+      wyl_fact_offline_restore_journal_clear (&committed);
+      g_assert_false (g_file_test (alpha_main, G_FILE_TEST_EXISTS));
+      (void) darwin_tenant_retain_step (&fixture, operation, R, "alpha",
+          revision, WYRELOG_E_POLICY);
+    } else {
+      g_assert_not_reached ();
+    }
+#endif
+  }
+  g_assert_cmpuint (revision, ==, base + 2 * steps);
   g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
   remove_tree (bundle_root);
   destination_capture_clear (&capture);
@@ -26619,6 +27264,123 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/commit-step-interim",
       "interim", test_tenant_commit_sync_staged_macos);
+  /* macOS tenant retain and rollback syncs by evidence (#1303 U6-3), one
+   * child component, macos/tenant/retain, for their own suite; each case
+   * skips off macOS. */
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/applied",
+      "commit-retain/applied", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/both-forward",
+      "commit-retain/both-forward", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/both-reverse",
+      "commit-retain/both-reverse", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/sibling-unknown",
+      "commit-retain/sibling-unknown", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/pending-after-begin",
+      "commit-retain/pending-after-begin", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/pending-after-rename",
+      "commit-retain/pending-after-rename", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/pending-lost-rename",
+      "commit-retain/pending-lost-rename", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/rename-fault",
+      "commit-retain/rename-fault", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/dir-fault",
+      "commit-retain/dir-fault", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/begin-response",
+      "commit-retain/begin-response", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/complete-response",
+      "commit-retain/complete-response", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/substituted-main",
+      "commit-retain/substituted-main", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/sibling-substituted-main",
+      "commit-retain/sibling-substituted-main",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/missing-evidence",
+      "commit-retain/missing-evidence", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/rollback-occupied",
+      "commit-retain/rollback-occupied", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/pending-substituted-rollback",
+      "commit-retain/pending-substituted-rollback",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/applied",
+      "commit-sync-rollback/applied", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/interleaved",
+      "commit-sync-rollback/interleaved", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/rollback-closes-retain",
+      "commit-sync-rollback/rollback-closes-retain",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/pending-after-fsync",
+      "commit-sync-rollback/pending-after-fsync",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/fsync-fault",
+      "commit-sync-rollback/fsync-fault", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/dir-fault-unconsumed",
+      "commit-sync-rollback/dir-fault-unconsumed",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/substituted-rollback",
+      "commit-sync-rollback/substituted-rollback",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/symlink-rollback",
+      "commit-sync-rollback/symlink-rollback", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/hard-link-rollback",
+      "commit-sync-rollback/hard-link-rollback",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/bad-mode-rollback",
+      "commit-sync-rollback/bad-mode-rollback",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/sibling-substituted-rollback",
+      "commit-sync-rollback/sibling-substituted-rollback",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/reappeared-main",
+      "commit-sync-rollback/reappeared-main", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/wrong-evidence",
+      "commit-sync-rollback/wrong-evidence", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/pending-substituted-rollback",
+      "commit-sync-rollback/pending-substituted-rollback",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-retain-dir/applied",
+      "commit-sync-retain-dir/applied", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-retain-dir/pending-after-fsync",
+      "commit-sync-retain-dir/pending-after-fsync",
+      test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-retain-dir/fsync-fault",
+      "commit-sync-retain-dir/fsync-fault", test_tenant_commit_retain_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/retain/commit-sync-retain-dir/substituted-rollback",
+      "commit-sync-retain-dir/substituted-rollback",
+      test_tenant_commit_retain_macos);
   /* macOS ports of the graph commit steps; each case skips off macOS. */
   g_test_add_data_func ("/fact-offline-backup-source/macos/commit-sync-staged",
       "applied", test_graph_commit_sync_staged_macos);
