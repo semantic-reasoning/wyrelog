@@ -1623,10 +1623,21 @@ tenant_retain_prove_graph (TenantBindEffect *context,
   };
   g_autoptr (WylFactArtifactInventorySnapshot) snapshot = NULL;
   WylFactArtifactMainTransitionObservation proof = { 0 };
+#ifdef __APPLE__
+  /* The graph is proved at slot by its held evidence; the ACTIVE operation
+   * of this transaction is compared with the one the evidence names. */
+  if (rc == WYRELOG_E_OK
+      && g_strcmp0 (active_uuid, held->darwin_provisioning_uuid) != 0)
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_capture_provisioned (held, &request, slot,
+            &lifecycle, &snapshot, &proof);
+#else
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_posix_capture_provisioned
           (held->provider, active_uuid, &request, slot, &lifecycle,
             &snapshot, &proof);
+#endif
   const WylFactArtifactMainTransitionEntryEvidence *stage =
       &proof.entries[WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_STAGE];
   if (rc == WYRELOG_E_OK
@@ -1720,11 +1731,18 @@ tenant_retain_effect (GBytes *canonical_journal,
       WylFactArtifactMainTransitionEffect sync_effect =
           WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
       WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+#ifdef __APPLE__
+      if (rc == WYRELOG_E_OK)
+        rc = tenant_darwin_execute_provisioned (held, &request, &before,
+                WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED,
+                &sync_effect, &durability);
+#else
       if (rc == WYRELOG_E_OK)
         rc = wyl_fact_artifact_transition_posix_execute_provisioned
               (held->provider, uuid, &request, &before,
                 WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED,
                 &sync_effect, &durability);
+#endif
       if (rc != WYRELOG_E_OK || sync_effect !=
           WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_APPLIED
           || durability.staged_file !=
@@ -1750,11 +1768,18 @@ tenant_retain_effect (GBytes *canonical_journal,
                 &synced, &result);
       WylFactArtifactMainTransitionEffect retain_effect =
           WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
+#ifdef __APPLE__
+      if (rc == WYRELOG_E_OK)
+        rc = tenant_darwin_execute_provisioned (held, &request, &synced,
+                WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN, &retain_effect,
+                &durability);
+#else
       if (rc == WYRELOG_E_OK)
         rc = wyl_fact_artifact_transition_posix_execute_provisioned
               (held->provider, uuid, &request, &synced,
                 WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN,
                 &retain_effect, &durability);
+#endif
       if (rc != WYRELOG_E_OK || retain_effect !=
           WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_APPLIED)
         return rc == WYRELOG_E_OK ? WYRELOG_E_BUSY : rc;
@@ -1777,10 +1802,18 @@ tenant_retain_effect (GBytes *canonical_journal,
     WylFactArtifactMainTransitionEffect sync_effect =
         WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
     WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+#ifdef __APPLE__
+    /* The flush is not authorized: the evidence execute infers the
+     * RETAINED_ROLLBACK slot from the observation just proved. */
+    rc = tenant_darwin_execute_provisioned (held, &request, &retained,
+            WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR,
+            &sync_effect, &durability);
+#else
     rc = wyl_fact_artifact_transition_posix_execute_provisioned
           (held->provider, uuid, &request, &retained,
             WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR,
             &sync_effect, &durability);
+#endif
     if (rc != WYRELOG_E_OK || sync_effect !=
         WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_APPLIED
         || durability.directory_after_retain !=
@@ -1863,10 +1896,16 @@ tenant_sync_rollback_effect (GBytes *canonical_journal,
       WylFactArtifactMainTransitionEffect effect =
           WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
       WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+#ifdef __APPLE__
+      if (rc == WYRELOG_E_OK)
+        rc = tenant_darwin_execute_provisioned (held, &request, &observed,
+                operations[j], &effect, &durability);
+#else
       if (rc == WYRELOG_E_OK)
         rc = wyl_fact_artifact_transition_posix_execute_provisioned
               (held->provider, uuid, &request, &observed, operations[j],
                 &effect, &durability);
+#endif
       WylFactArtifactMainTransitionDurability proven = j == 0
         ? durability.staged_file : j == 1
         ? durability.rollback_file : durability.directory_after_retain;
@@ -3563,10 +3602,14 @@ tenant_commit_step_run
   return WYRELOG_E_POLICY;
 #else
 #ifdef __APPLE__
-  /* #1303 U6-2 interim: only SYNC_STAGED is ported to macOS.  The other
-   * steps' effects still call the name-only provider forms, so they are
-   * refused here, before the root writer lease or any read. */
-  if (operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED) {
+  /* #1303 U6-3 interim: PUBLISH and SYNC_PUBLISH_DIR are not yet ported
+   * to macOS.  Their effects still call the name-only provider forms and
+   * the Linux post-publish shape, so they are refused here, before the
+   * root writer lease or any read. */
+  if (operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED
+      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN
+      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE
+      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR) {
     (void) drain_timeout_us;
     return WYRELOG_E_POLICY;
   }
