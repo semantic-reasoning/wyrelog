@@ -476,9 +476,60 @@ a journal until bind-all opens in #1303 U6-12. The guard pins the gate,
 the Darwin arm and its stale-operation `WYRELOG_E_BUSY`, the Apple-only
 capture helper and evidence read, and the read's order (E_TENANT_BIND_GATE,
 E_TENANT_BIND_ARM, E_TENANT_CAPTURE_HELPER, E_TENANT_PROVENANCE,
-E_TENANT_BIND_PROVENANCE_ORDER). `macos/tenant-bind*` in
+E_TENANT_RUN_PROVENANCE_ORDER). `macos/tenant/bind*` in
 `tests/test-fact-offline-backup-source.c` cover it; each refusal there is
 followed by the same bind succeeding once the damage is undone.
+
+### macOS tenant stage sync
+
+The tenant `SYNC_STAGED` step,
+`wyl_fact_offline_restore_tenant_commit_sync_staged_run`, runs on macOS by
+evidence (#1303 U6-2). Like the bind, it reads every graph's `ACTIVE`
+record and evidence before it quiesces or opens any graph, so a record
+without evidence refuses with `WYRELOG_E_POLICY` and the journal
+byte-identical. Both the `BEGIN` and the `COMPLETE` transaction run
+`tenant_bind_effect`, which re-proves every graph at `READY_MAIN` by its
+own record's evidence. A substituted main is refused there with the
+journal unchanged: in the selected graph before the attempt begins and
+while it is `UNKNOWN`, and in a sibling before it begins. The same loop
+re-proves a sibling while the attempt is `UNKNOWN`, but only the selected
+graph is tested in that state. The selected graph's sync then compares the
+authority's `ACTIVE` operation with the earlier read, answering
+`WYRELOG_E_BUSY` when they differ, and captures, flushes and captures again
+through the Apple-only evidence helpers. The Linux name-only calls stay
+verbatim under `#else`. No test reaches that compare or damages a graph
+between `tenant_bind_effect` and the sync's own captures: the positive
+cases, which would refuse if an arm kept a name-only call, and the guard
+cover those arms.
+
+`tenant_commit_step_run` serves all six tenant steps and is now open on
+macOS, but until #1303 U6-3 and U6-4b port their effects it refuses
+`RETAIN`, `SYNC_ROLLBACK_FILE`, `SYNC_RETAIN_DIR`, `PUBLISH` and
+`SYNC_PUBLISH_DIR` there with `WYRELOG_E_POLICY` as the first statement
+after argument validation, before the root writer lease or any read. The
+effects of those steps compile on macOS but are unreachable there because
+of that refusal. A decided macOS tenant journal is reachable only by a
+direct library caller, because tenant admission still refuses (#1303
+U6-12), and such a caller can leave the journal at `RETAIN` until U6-3
+lands; U6-2 to U6-4b ship together for that reason. The tenant resume
+dispatchers stay closed until #1303 U6-5.
+
+The guard pins the step's gate, the interim refusal and its position, and
+couples the refusal to porting: an admitted step may reach no function that
+still names a name-only provisioned call or a Linux-only tenant or cleanup
+shape outside an `#else` of `#ifdef __APPLE__`, and a refused step must
+still reach one, so the refusal shrinks as each step is ported and goes
+once all six are. The effects each step reaches are derived from its two
+store calls (E_TENANT_STEP_GATE, E_TENANT_STEP_INTERIM,
+E_TENANT_STEP_EFFECTS, E_TENANT_STEP_PORTED, E_TENANT_STEP_INTERIM_STALE).
+It also pins the three Darwin arms of the sync and their stale-operation
+`WYRELOG_E_BUSY` (E_TENANT_SYNC_STAGED_ARM), the Apple-only execute helper
+(E_TENANT_EXECUTE_HELPER), and the evidence read of every tenant run open
+on macOS, before any quiesce, open or transaction
+(E_TENANT_RUN_PROVENANCE_ORDER). `macos/tenant/commit-*` in
+`tests/test-fact-offline-backup-source.c` cover the step, each refusal
+followed by the same step succeeding once the damage is undone, and run in
+their own meson suite, `fact-offline-restore-macos-tenant`.
 
 ## Restore replacement evidence
 

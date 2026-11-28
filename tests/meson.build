@@ -469,7 +469,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/import',
             '-x', '/fact-offline-backup-source/tenant-provisioned-binding',
             '-x', '/fact-offline-backup-source/restore-unseal-recovery',
-            '-x', '/fact-offline-backup-source/daemon-macos-commit'],
+            '-x', '/fact-offline-backup-source/daemon-macos-commit',
+            '-x', '/fact-offline-backup-source/macos/tenant'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
     # seconds in the secure-bridge suite at one wyrelog commit on one Linux
@@ -503,6 +504,18 @@ if get_option('enable_fact_store').allowed() and \
     protocol : 'tap',
     timeout : 300,
   )
+  # The macOS tenant commit steps (#1303 U6): each case begins, stages and
+  # prepares a two-graph tenant restore, which the commit cases also bind
+  # and decide, before its own step, and skips elsewhere.  The main run
+  # above has no time left for them, and each later U6 unit adds more.
+  # 30 cases at #1303 U6-2: 48.3 seconds alone and 95.3 to 98.9 seconds
+  # inside the full run on one Apple M2 Max; its CI duration has not been
+  # measured yet.
+  test('fact-offline-restore-macos-tenant', test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant'],
+    protocol : 'tap',
+    timeout : 300,
+  )
   test('fact-offline-restore-graph-coordinator', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/coordinator'],
     protocol : 'tap',
@@ -513,10 +526,14 @@ if get_option('enable_fact_store').allowed() and \
     protocol : 'tap',
     timeout : 240,
   )
+  # 112.0 seconds on the macos-latest CI runner and 85.9 seconds on
+  # ubuntu-latest before #1303 U6-2; 67.6 seconds alone on one Apple M2 Max,
+  # but over 120 seconds inside the full run there once the macOS tenant
+  # suite above runs beside it.
   test('fact-offline-restore-graph-rollback', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/rollback'],
     protocol : 'tap',
-    timeout : 120,
+    timeout : 300,
   )
   # The Windows secure-bridge row names its suites explicitly and cannot run
   # the whole binary (its POSIX cases have never run there), so the Windows
