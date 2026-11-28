@@ -410,6 +410,18 @@ the shared tenant commit step tenant_commit_step_run (#1303 U6-2):
   and U6-4b port each step and goes once all six are
   (E_TENANT_STEP_INTERIM_STALE).
 
+Tenant held-allocation rule (check_tenant_held_alloc), on the authority
+source: every function defined there that calls ``g_try_new0
+(TenantBindGraph`` calls it exactly once, as the statement
+``held = g_try_new0 (TenantBindGraph, ...);``, followed directly by ``if
+(held == NULL)`` with an ``else``, and its only ``graph_count =``
+assignment, not counting the declaration and ``.graph_count =``
+initializers, sits in that ``else`` arm.  The directory-init and free
+loops of each tenant run walk ``held`` up to ``graph_count``, so a count
+set before the allocation, or outside that arm, has them index a NULL
+``held`` when the allocation fails.  At least one such function must
+exist, and every one that breaks the rule is named (E_TENANT_HELD_ALLOC).
+
 Presence and order are what these rules read; the runtime cases
 macos/tenant/commit-* show the sync works and that the refusal comes before
 the root writer lease.
@@ -1697,6 +1709,7 @@ def check_source(source: str) -> None:
     check_tenant_bind_all_rules(source)
     check_tenant_bind_rules(source)
     check_tenant_step_rules(source)
+    check_tenant_held_alloc(source)
 
 
 def check_finalize_resume_rules(source: str) -> None:
@@ -1962,6 +1975,16 @@ TENANT_LATER_CALLS = TENANT_QUIESCE_CALLS + (TENANT_OPEN_CALL,)
 # The tenant runs open on macOS that read every graph's evidence before
 # they quiesce or open one.  Each later unit that opens a run adds it here.
 TENANT_APPLE_RUNS = (TENANT_BIND_RUN, TENANT_STEP_RUN)
+TENANT_HELD_ALLOC = re.compile(
+    r"(?<![\w])held\s*=\s*g_try_new0\s*\(\s*TenantBindGraph\b")
+TENANT_HELD_ANY_ALLOC = re.compile(
+    r"(?<![\w])g_try_new0\s*\(\s*TenantBindGraph\b")
+TENANT_HELD_NULL_TEST = re.compile(r"\s*if\s*\(\s*held\s*==\s*NULL\s*\)")
+TENANT_COUNT_ASSIGN = re.compile(
+    r"(?<![\w.>])(?:([A-Za-z_]\w*)\s+)?(graph_count)\s*=(?!=)")
+DEFINITION_NAME = re.compile(
+    r"^(?:[A-Za-z_][\w \t*]*\n|[A-Za-z_][\w \t*]*[ \t*])"
+    r"([A-Za-z_]\w*)\s*\(", re.M)
 TENANT_SYNC_STALE_BUSY = (
     "if(rc==WYRELOG_E_OK&&g_strcmp0(uuid,"
     "held->darwin_provisioning_uuid)!=0)rc=WYRELOG_E_BUSY;"
@@ -2354,6 +2377,81 @@ def check_tenant_step_rules(source: str) -> None:
                 f"E_TENANT_STEP_INTERIM_STALE: every effect {op} reaches is"
                 f" ported, but {TENANT_STEP_RUN} still refuses it on macOS"
             )
+
+
+def c_statement_end(text: str, start: int) -> int | None:
+    """The index just past the statement that starts at or after ``start``:
+    a braced block, or text up to its ``;``."""
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if start >= len(text):
+        return None
+    if text[start] != "{":
+        end = text.find(";", start)
+        return None if end < 0 else end + 1
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def held_alloc_holds(body: str) -> bool:
+    """Whether ``body`` allocates ``held`` once, tests it against NULL
+    right after, and assigns ``graph_count`` only in that test's else."""
+    if len(TENANT_HELD_ANY_ALLOC.findall(body)) != 1:
+        return False
+    alloc = TENANT_HELD_ALLOC.search(body)
+    if alloc is None:
+        return False
+    after_alloc = c_statement_end(body, alloc.start())
+    if after_alloc is None:
+        return False
+    test = TENANT_HELD_NULL_TEST.match(body, after_alloc)
+    if test is None:
+        return False
+    then_end = c_statement_end(body, test.end())
+    if then_end is None:
+        return False
+    other = re.compile(r"\s*else\b").match(body, then_end)
+    if other is None:
+        return False
+    else_end = c_statement_end(body, other.end())
+    if else_end is None:
+        return False
+    assigns = [m.start(2) for m in TENANT_COUNT_ASSIGN.finditer(body)
+               if m.group(1) in (None, "else")]
+    return len(assigns) == 1 and other.end() <= assigns[0] < else_end
+
+
+def check_tenant_held_alloc(source: str) -> None:
+    found = []
+    for name in dict.fromkeys(DEFINITION_NAME.findall(source)):
+        if name in C_KEYWORDS:
+            continue
+        try:
+            body = function_body(source, name)
+        except ContractError:
+            continue
+        if TENANT_HELD_ANY_ALLOC.search(body) is not None:
+            found.append((name, body))
+    if not found:
+        raise ContractError(
+            "E_TENANT_HELD_ALLOC: no function calls g_try_new0"
+            " (TenantBindGraph, so the rule has nothing to judge"
+        )
+    broken = [name for name, body in found if not held_alloc_holds(body)]
+    if broken:
+        raise ContractError(
+            "E_TENANT_HELD_ALLOC: " + ", ".join(broken) + " must set"
+            " graph_count only in the else of if (held == NULL) after"
+            " held = g_try_new0 (TenantBindGraph, ...), or an allocation"
+            " failure has the directory loops index a NULL held"
+        )
 
 
 def check_http_source(source: str) -> None:
@@ -4271,10 +4369,11 @@ tenant_bind_provisioned_old_run
             journal.tenant_id, graph_id, &provisioning);
 #endif
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
 #ifdef __APPLE__
   if (rc == WYRELOG_E_OK)
@@ -4625,10 +4724,11 @@ tenant_commit_step_run
     rc = wyl_fact_offline_restore_journal_store_load (policy,
             operation_uuid, &journal);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
 #ifdef __APPLE__
   if (rc == WYRELOG_E_OK)
@@ -5354,6 +5454,19 @@ TENANT_RETAIN_SNEAKY = tenant_sneaky(
     "tenant_retain_effect", "  if (rc == WYRELOG_E_OK && tenant_retain_"
     "checkpoint != NULL)\n")
 
+TENANT_HELD_ALLOC_LINES = (
+    "    held = g_try_new0 (TenantBindGraph, journal.graphs->len);\n"
+    "    if (held == NULL)\n"
+    "      rc = WYRELOG_E_NOMEM;\n"
+    "    else\n"
+    "      graph_count = journal.graphs->len;\n"
+)
+TENANT_HELD_ALLOC_HEAD = (
+    "    graph_count = journal.graphs->len;\n"
+    "    held = g_try_new0 (TenantBindGraph, graph_count);\n"
+    "    if (held == NULL)\n"
+    "      rc = WYRELOG_E_NOMEM;\n"
+)
 TENANT_STEP_CLEAR = (
     "#ifdef __APPLE__\n    tenant_darwin_graph_clear (&held[i]);\n#endif\n"
 )
@@ -6513,9 +6626,9 @@ MUTANTS = (
      "E_TENANT_STEP_INTERIM"),
     ("tenant step: interim after the journal load", TENANT_STEP_RUN,
      lambda text: text.replace(TENANT_INTERIM_BLOCK, "", 1).replace(
-         "  if (rc == WYRELOG_E_OK) {\n    graph_count",
+         "  if (rc == WYRELOG_E_OK) {\n    held = g_try_new0",
          TENANT_INTERIM_BLOCK + "  if (rc == WYRELOG_E_OK) {\n"
-         "    graph_count", 1), "E_TENANT_STEP_INTERIM"),
+         "    held = g_try_new0", 1), "E_TENANT_STEP_INTERIM"),
     ("tenant step: every op admitted, refusal kept", TENANT_STEP_RUN,
      lambda text: tenant_admitted(
          "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR", "PUBLISH",
@@ -6600,6 +6713,36 @@ MUTANTS = (
              "provisioned (held->provider,\n        uuid, &request, &before,"
              " op, &effect, &durability);\n    g_clear_pointer (&snapshot,"),
      "E_TENANT_SYNC_STAGED_ARM"),
+    ("tenant held: count set before the allocation", TENANT_BIND_RUN,
+     replace(TENANT_HELD_ALLOC_LINES, TENANT_HELD_ALLOC_HEAD),
+     "E_TENANT_HELD_ALLOC"),
+    ("tenant held: count set again after the else", TENANT_BIND_RUN,
+     replace(TENANT_HELD_ALLOC_LINES, TENANT_HELD_ALLOC_LINES
+             + "    graph_count = journal.graphs->len;\n"),
+     "E_TENANT_HELD_ALLOC"),
+    ("tenant held: count set unconditionally after the allocation",
+     TENANT_STEP_RUN, replace(TENANT_HELD_ALLOC_LINES, (
+         "    held = g_try_new0 (TenantBindGraph, journal.graphs->len);\n"
+         "    graph_count = journal.graphs->len;\n"
+         "    if (held == NULL)\n"
+         "      rc = WYRELOG_E_NOMEM;\n")), "E_TENANT_HELD_ALLOC"),
+    ("tenant held: else dropped", TENANT_BIND_RUN, replace(
+        "      rc = WYRELOG_E_NOMEM;\n    else\n",
+        "      rc = WYRELOG_E_NOMEM;\n"), "E_TENANT_HELD_ALLOC"),
+    ("tenant held: count set in the NULL arm", TENANT_BIND_RUN, replace(
+        TENANT_HELD_ALLOC_LINES,
+        "    held = g_try_new0 (TenantBindGraph, journal.graphs->len);\n"
+        "    if (held == NULL)\n"
+        "      graph_count = journal.graphs->len;\n"
+        "    else\n"
+        "      rc = WYRELOG_E_NOMEM;\n"), "E_TENANT_HELD_ALLOC"),
+    ("tenant held: test inverted", TENANT_BIND_RUN, replace(
+        "    if (held == NULL)\n      rc = WYRELOG_E_NOMEM;\n    else\n",
+        "    if (held != NULL)\n      rc = WYRELOG_E_NOMEM;\n    else\n"),
+     "E_TENANT_HELD_ALLOC"),
+    ("tenant held: allocation not stored in held", TENANT_BIND_RUN, replace(
+        "    held = g_try_new0 (TenantBindGraph,",
+        "    spare = g_try_new0 (TenantBindGraph,"), "E_TENANT_HELD_ALLOC"),
 )
 
 

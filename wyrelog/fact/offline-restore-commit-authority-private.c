@@ -2329,10 +2329,11 @@ tenant_bind_provisioned_old_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
 #ifdef __APPLE__
   /* Every graph's ACTIVE record and evidence, read before any graph is
@@ -2693,10 +2694,11 @@ wyl_fact_offline_restore_tenant_reserve_replacements_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
@@ -2915,10 +2917,11 @@ wyl_fact_offline_restore_tenant_companion_sync_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
@@ -3064,10 +3067,11 @@ wyl_fact_offline_restore_tenant_select_replacements_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
@@ -3297,10 +3301,11 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
@@ -3462,10 +3467,11 @@ wyl_fact_offline_restore_tenant_promote_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
@@ -3610,10 +3616,11 @@ tenant_commit_step_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
 #ifdef __APPLE__
   /* Every graph's ACTIVE record and evidence, read before any graph is
@@ -3967,10 +3974,11 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete
     rc = tenant_commit_v5_prove_reacquire (policy, lease, &resolver,
             &journal, canonical);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
@@ -4099,10 +4107,11 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
     rc = wyl_policy_store_tenant_restore_reacquire_v7_prove (policy,
             expected);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
@@ -4242,10 +4251,11 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
     rc = wyl_policy_store_tenant_restore_reacquire_v8_prove (policy,
             expected);
   if (rc == WYRELOG_E_OK) {
-    graph_count = journal.graphs->len;
-    held = g_try_new0 (TenantBindGraph, graph_count);
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
     if (held == NULL)
       rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
   }
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
