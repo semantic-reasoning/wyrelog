@@ -511,8 +511,9 @@ if get_option('enable_fact_store').allowed() and \
   # 30 cases at #1303 U6-2: 48.3 seconds alone and 95.3 to 98.9 seconds
   # inside the full run on one Apple M2 Max; 29 at #1303 U6-4b, which
   # dropped the interim mode: 45.3 seconds alone and 112.0 inside the full
-  # run there.  Its CI duration has not been measured yet.  The excluded
-  # macos/tenant/retain and macos/tenant/publish cases show as SKIP here.
+  # run there, and 79.6 seconds on the macos-latest CI runner.  The
+  # excluded macos/tenant/retain and macos/tenant/publish cases show as SKIP
+  # here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -524,8 +525,8 @@ if get_option('enable_fact_store').allowed() and \
   # component of the suite above, which excludes it, so each step's cases
   # stay inside one -r prefix and one TAP plan.  34 cases: 79.2 seconds
   # alone on one Apple M2 Max, and 155.9 seconds inside the full run there
-  # at #1303 U6-4b, where the suite above took 112.0; neither CI duration
-  # has been measured yet.
+  # at #1303 U6-4b, where the suite above took 112.0; 127.1 seconds on the
+  # macos-latest CI runner.
   test('fact-offline-restore-macos-tenant-retain', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant/retain'],
     protocol : 'tap',
@@ -536,7 +537,7 @@ if get_option('enable_fact_store').allowed() and \
   # into two suites, one -r prefix and one TAP plan each, since every case
   # first takes eight steps to bring both graphs to PUBLISH.  PUBLISH, 17
   # cases: 50.4 seconds alone on one Apple M2 Max and 126.7 inside the full
-  # run there; its CI duration has not been measured yet.
+  # run there; 88.3 seconds on the macos-latest CI runner.
   test('fact-offline-restore-macos-tenant-publish',
     test_offline_backup_source,
     args : ['--tap', '-r',
@@ -545,8 +546,8 @@ if get_option('enable_fact_store').allowed() and \
     timeout : 300,
   )
   # SYNC_PUBLISH_DIR, 8 cases: 24.3 seconds alone on one Apple M2 Max and
-  # 66.9 inside the full run there; its CI duration has not been measured
-  # yet.
+  # 66.9 inside the full run there; 46.4 seconds on the macos-latest CI
+  # runner.
   test('fact-offline-restore-macos-tenant-publish-dir',
     test_offline_backup_source,
     args : ['--tap', '-r',
@@ -567,7 +568,8 @@ if get_option('enable_fact_store').allowed() and \
   # 112.0 seconds on the macos-latest CI runner and 85.9 seconds on
   # ubuntu-latest before #1303 U6-2; 67.6 seconds alone on one Apple M2 Max,
   # but over 120 seconds inside the full run there once the macOS tenant
-  # suite above runs beside it.
+  # suite above runs beside it.  At #1303 U6-4b: 108.0 seconds on
+  # macos-latest and 77.8 seconds on ubuntu-latest.
   test('fact-offline-restore-graph-rollback', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/rollback'],
     protocol : 'tap',
