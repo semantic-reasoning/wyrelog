@@ -409,6 +409,34 @@ the shared tenant commit step tenant_commit_step_run (#1303 U6-2):
   execute form directly; its ``#else`` keeps its one name-only execute, and
   the body names neither execute outside the arm
   (E_TENANT_SYNC_ROLLBACK_ARM);
+- tenant_publish_prove_published has exactly three ``#ifdef __APPLE__``
+  arms, none naming a provisioned capture or execute form, a name-only
+  call or a Linux-only shape (TENANT_UNPORTED_CALLS) directly.  The first
+  and third each call
+  wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open exactly
+  once, as the one argument of darwin_post_publish_refusal, with
+  ``held->darwin_provisioning_uuid``, ``&held->darwin_evidence``,
+  ``journal->operation_uuid``, ``&graph->expected_main_identity``,
+  ``&graph->staged_main_identity`` and ``graph->logical_bytes`` as its
+  fourth to ninth arguments and no tenant_darwin_capture_provisioned; the
+  first holds ``if (rc == WYRELOG_E_OK && g_strcmp0 (active_uuid,
+  held->darwin_provisioning_uuid) != 0) rc = WYRELOG_E_BUSY;`` with
+  whitespace removed before that call, so a stale pre-read answers BUSY
+  before any proof; the second calls tenant_darwin_capture_provisioned
+  exactly once at WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK and
+  no shape.  Their ``#else`` arms keep, in order, one Linux tenant
+  post-publish shape, one name-only capture and one Linux tenant shape,
+  and the body names those calls no more often than the arms do
+  (E_TENANT_PUBLISH_PROVE_ARM);
+- tenant_publish_effect has exactly three ``#ifdef __APPLE__`` arms, each
+  calling tenant_darwin_execute_provisioned exactly once on ``&observed``,
+  with ``prerequisites[j]``, OP_PUBLISH and OP_SYNC_PUBLISH_DIR in that
+  order as its fourth argument, and no capture, proof, provisioned capture
+  or execute form or TENANT_UNPORTED_CALLS member directly; each ``#else``
+  keeps its one name-only execute, the body names neither execute outside
+  the arms, and a tenant_retain_prove_graph or
+  tenant_publish_prove_published call precedes each arm after the one
+  before it (E_TENANT_PUBLISH_ARM);
 - the gate's ``#else`` either holds no ``#ifdef __APPLE__`` arm naming
   ``operation``, and then admits every op, or opens, before any other
   line, with exactly one, with no ``#else``, whose arm is exactly ``if
@@ -429,9 +457,12 @@ the shared tenant commit step tenant_commit_step_run (#1303 U6-2):
   execute, the dual witness) appears in it outside the ``#else`` arm of a
   top-level ``#ifdef __APPLE__``; every function of an admitted op's
   closure must be ported (E_TENANT_STEP_PORTED), and a refused op's closure
-  must still hold one that is not, so the interim refusal shrinks as U6-3
-  and U6-4b port each step and goes once all six are
-  (E_TENANT_STEP_INTERIM_STALE).
+  must still hold one that is not, so the interim refusal shrank as U6-3
+  and U6-4b ported each step, and went at U6-4b once all six were
+  (E_TENANT_STEP_INTERIM_STALE).  The real source has no refusal now; the
+  two interim rules stay so that one cannot come back malformed or for a
+  ported step, and are self-tested on TENANT_INTERIM_FIXTURE, the positive
+  fixture with the U6-3 refusal put back.
 
 Tenant held-allocation rule (check_tenant_held_alloc), on the authority
 source: every function defined there that calls ``g_try_new0
@@ -2038,6 +2069,27 @@ TENANT_SYNC_EFFECT = "tenant_sync_staged_effect"
 TENANT_RETAIN_PROVE = "tenant_retain_prove_graph"
 TENANT_RETAIN_EFFECT = "tenant_retain_effect"
 TENANT_ROLLBACK_EFFECT = "tenant_sync_rollback_effect"
+TENANT_PUBLISH_PROVE = "tenant_publish_prove_published"
+TENANT_PUBLISH_EFFECT = "tenant_publish_effect"
+TENANT_LINUX_SHAPE = "wyl_fact_graph_restore_tenant_post_publish_shape_open"
+TENANT_SHAPE_REFUSAL = "darwin_post_publish_refusal"
+# The fourth to ninth arguments of each unreserved shape call: the held
+# ACTIVE operation and its evidence, never the transaction's active_uuid,
+# then the restore operation, the old and new mains and the logical size
+# the journal pins.
+TENANT_SHAPE_HELD = [
+    "held->darwin_provisioning_uuid", "&held->darwin_evidence",
+    "journal->operation_uuid", "&graph->expected_main_identity",
+    "&graph->staged_main_identity", "graph->logical_bytes",
+]
+# The op of each Darwin execute arm of tenant_publish_effect, in order:
+# the prerequisite syncs of a RETAINED graph, PUBLISH and its directory
+# flush.  Each executes on the observation just proved, ``&observed``.
+TENANT_PUBLISH_ARM_OPS = (
+    "prerequisites[j]",
+    "WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH",
+    "WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR",
+)
 # The op of each Darwin execute arm of tenant_retain_effect, in order, and
 # the observation each executes on: the one tenant_retain_prove_graph has
 # just proved before that arm.
@@ -2491,6 +2543,117 @@ def check_tenant_rollback_arm(source: str) -> None:
         )
 
 
+def check_tenant_publish_prove_arm(source: str) -> None:
+    """E_TENANT_PUBLISH_PROVE_ARM: the three Darwin arms of the proof of a
+    published tenant graph."""
+    prove = function_body(source, TENANT_PUBLISH_PROVE)
+    arms = apple_arms(prove)
+    if len(arms) != 3:
+        raise ContractError(
+            f"E_TENANT_PUBLISH_PROVE_ARM: {TENANT_PUBLISH_PROVE} has"
+            f" {len(arms)} #ifdef __APPLE__ arms, expected 3"
+        )
+    banned = ROUTE_FORBIDDEN + FORBIDDEN_CALLS + TENANT_UNPORTED_CALLS
+    for apple, _ in arms:
+        for direct in banned:
+            if count_calls(apple, direct) != 0:
+                raise ContractError(
+                    f"E_TENANT_PUBLISH_PROVE_ARM: a Darwin arm of"
+                    f" {TENANT_PUBLISH_PROVE} calls {direct}"
+                )
+
+    def shaped(apple: str) -> bool:
+        refusal = call_arguments(apple, TENANT_SHAPE_REFUSAL)
+        return (count_calls(apple, UNRESERVED_SHAPE) == 1
+                and count_calls(apple, TENANT_SHAPE_REFUSAL) == 1
+                and len(refusal) == 1
+                and refusal[0].startswith(UNRESERVED_SHAPE + "(")
+                and call_arguments(apple, UNRESERVED_SHAPE)[3:9]
+                == TENANT_SHAPE_HELD
+                and count_calls(apple, TENANT_CAPTURE) == 0)
+    (first, first_else), (second, second_else), (third, third_else) = arms
+    capture = call_arguments(second, TENANT_CAPTURE)
+    if (not shaped(first) or not shaped(third)
+            or count_calls(second, TENANT_CAPTURE) != 1
+            or capture[2:3] != [
+                "WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK"]
+            or count_calls(second, UNRESERVED_SHAPE) != 0):
+        raise ContractError(
+            f"E_TENANT_PUBLISH_PROVE_ARM: {TENANT_PUBLISH_PROVE} must prove"
+            f" by {UNRESERVED_SHAPE} wrapped in {TENANT_SHAPE_REFUSAL}, with"
+            " the held operation and evidence, the restore operation, the"
+            " old and new mains and the logical size, then by"
+            f" {TENANT_CAPTURE} at RETAINED_ROLLBACK, then by the shape"
+            " again, one call in each Darwin arm"
+        )
+    stale = flat(first).find(TENANT_STALE_BUSY)
+    if stale < 0 or flat(first).find(TENANT_SHAPE_REFUSAL + "(") < stale:
+        raise ContractError(
+            f"E_TENANT_PUBLISH_PROVE_ARM: the first Darwin arm of"
+            f" {TENANT_PUBLISH_PROVE} must refuse a stale ACTIVE operation"
+            f" with WYRELOG_E_BUSY before the first shape"
+        )
+    if (count_calls(first_else, TENANT_LINUX_SHAPE) != 1
+            or count_calls(second_else, PLAIN_CALLS[0]) != 1
+            or count_calls(third_else, TENANT_LINUX_SHAPE) != 1
+            or count_calls(prove, TENANT_LINUX_SHAPE) != 2
+            or count_calls(prove, UNRESERVED_SHAPE) != 2
+            or count_calls(prove, PLAIN_CALLS[0]) != 1
+            or count_calls(prove, TENANT_CAPTURE) != 1):
+        raise ContractError(
+            f"E_TENANT_PUBLISH_PROVE_ARM: each #else arm of"
+            f" {TENANT_PUBLISH_PROVE} must keep its one Linux call, the"
+            f" Linux shape, {PLAIN_CALLS[0]} and the Linux shape in that"
+            " order, and no shape or capture may appear outside the arms"
+        )
+
+
+def check_tenant_publish_arms(source: str) -> None:
+    """E_TENANT_PUBLISH_ARM: the three Darwin executes of the PUBLISH and
+    SYNC_PUBLISH_DIR transactions, each after a proof by evidence."""
+    effect = function_body(source, TENANT_PUBLISH_EFFECT)
+    arms = apple_arms(effect)
+    ops = TENANT_PUBLISH_ARM_OPS
+    if len(arms) != len(ops) or any(
+            count_calls(arm, TENANT_EXECUTE) != 1
+            or call_arguments(arm, TENANT_EXECUTE)[2:4] != ["&observed", op]
+            or count_calls(arm, TENANT_CAPTURE) != 0
+            or count_calls(arm, TENANT_RETAIN_PROVE) != 0
+            or count_calls(arm, TENANT_PUBLISH_PROVE) != 0
+            or count_calls(other, EXECUTE_PLAIN_CALLS[0]) != 1
+            or any(count_calls(arm, direct) != 0
+                   for direct in ROUTE_FORBIDDEN + FORBIDDEN_CALLS
+                   + TENANT_UNPORTED_CALLS)
+            for (arm, other), op in zip(arms, ops)):
+        raise ContractError(
+            f"E_TENANT_PUBLISH_ARM: {TENANT_PUBLISH_EFFECT} must have three"
+            f" #ifdef __APPLE__ arms, each calling {TENANT_EXECUTE} once on"
+            f" &observed, with {', '.join(ops)} in that order, and no"
+            " capture, proof or provider form directly, each #else keeping"
+            " its one name-only execute"
+        )
+    if (count_calls(effect, EXECUTE_PLAIN_CALLS[0]) != len(ops)
+            or count_calls(effect, TENANT_EXECUTE) != len(ops)):
+        raise ContractError(
+            f"E_TENANT_PUBLISH_ARM: {TENANT_PUBLISH_EFFECT} names a"
+            " provisioned execute outside its arms"
+        )
+    starts = [match.start() for match in re.finditer(
+        r"^\s*#\s*ifdef\s+__APPLE__\s*$", effect, re.M)]
+    bounds = [0] + starts
+    if len(starts) != len(ops) or any(
+            count_calls(effect[bounds[index]:bounds[index + 1]],
+                        TENANT_RETAIN_PROVE) == 0
+            and count_calls(effect[bounds[index]:bounds[index + 1]],
+                            TENANT_PUBLISH_PROVE) == 0
+            for index in range(len(ops))):
+        raise ContractError(
+            f"E_TENANT_PUBLISH_ARM: each Darwin arm of"
+            f" {TENANT_PUBLISH_EFFECT} must follow a {TENANT_RETAIN_PROVE}"
+            f" or {TENANT_PUBLISH_PROVE} call made after the arm before it"
+        )
+
+
 def check_tenant_step_rules(source: str) -> None:
     body = function_body(source, TENANT_STEP_RUN)
     shared = check_refusing_gate(body, TENANT_STEP_RUN, "E_TENANT_STEP_GATE")
@@ -2506,6 +2669,8 @@ def check_tenant_step_rules(source: str) -> None:
     check_tenant_retain_prove_arm(source)
     check_tenant_retain_arms(source)
     check_tenant_rollback_arm(source)
+    check_tenant_publish_prove_arm(source)
+    check_tenant_publish_arms(source)
 
     all_ops = [op for op, _, _ in TENANT_STEP_OPS]
     interim = [(arm, other) for arm, other in apple_arms(shared)
@@ -5093,12 +5258,62 @@ tenant_sync_rollback_effect (GBytes *canonical_journal,
 
 static wyrelog_error_t
 tenant_publish_prove_published (TenantBindEffect *context,
+    const WylFactOfflineRestoreJournal *journal,
+    const WylFactOfflineRestoreJournalGraph *graph,
     TenantBindGraph *held, const gchar *active_uuid)
 {
   wyrelog_error_t rc = check_runtime (context->runtime, &held->key);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK
+      && g_strcmp0 (active_uuid, held->darwin_provisioning_uuid) != 0)
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+            (context->resolver, &held->directory, context->lease,
+              held->darwin_provisioning_uuid, &held->darwin_evidence,
+              journal->operation_uuid, &graph->expected_main_identity,
+              &graph->staged_main_identity, graph->logical_bytes));
+#else
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_graph_restore_tenant_post_publish_shape_open
-          (context->resolver, &held->directory, context->lease, active_uuid);
+          (context->resolver, &held->directory, context->lease, active_uuid,
+            journal->operation_uuid, &graph->expected_main_identity,
+            &graph->staged_main_identity);
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_transition_posix_capture (held->provider,
+            &lifecycle, &preliminary, &observed);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_capture_provisioned (held, &request,
+            WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK,
+            &lifecycle, &snapshot, &proof);
+#else
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_transition_posix_capture_provisioned
+          (held->provider, active_uuid, &request,
+            WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK,
+            &lifecycle, &snapshot, &proof);
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_main_transition_admit (&request, snapshot,
+            &proof, &result, &transition);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+            (context->resolver, &held->directory, context->lease,
+              held->darwin_provisioning_uuid, &held->darwin_evidence,
+              journal->operation_uuid, &graph->expected_main_identity,
+              &graph->staged_main_identity, graph->logical_bytes));
+#else
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_restore_tenant_post_publish_shape_open
+          (context->resolver, &held->directory, context->lease, active_uuid,
+            journal->operation_uuid, &graph->expected_main_identity,
+            &graph->staged_main_identity);
+#endif
   return rc;
 }
 
@@ -5107,14 +5322,64 @@ tenant_publish_effect (GBytes *canonical_journal,
     const GPtrArray *active_uuids, gpointer user_data)
 {
   TenantPublishEffect *context = user_data;
-  wyrelog_error_t rc = tenant_retain_prove_graph (&context->binding, held,
-          uuid);
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  if (published)
+    rc = tenant_publish_prove_published (&context->binding, &journal,
+            graph, held, uuid);
+  else
+    rc = tenant_retain_prove_graph (&context->binding, held, uuid,
+            WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  if (!published) {
+    for (guint j = 0; j < G_N_ELEMENTS (prerequisites); j++) {
+#ifdef __APPLE__
+      if (rc == WYRELOG_E_OK)
+        rc = tenant_darwin_execute_provisioned (held, &request, &observed,
+                prerequisites[j], &effect, &durability);
+#else
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_artifact_transition_posix_execute_provisioned
+              (held->provider, uuid, &request, &observed,
+                prerequisites[j], &effect, &durability);
+#endif
+      rc = tenant_retain_prove_graph (&context->binding, held, uuid,
+              WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK);
+      if (rc != WYRELOG_E_OK)
+        return rc;
+    }
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_darwin_execute_provisioned (held, &request, &observed,
+              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH, &effect,
+              &durability);
+#else
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_artifact_transition_posix_execute_provisioned
+            (held->provider, uuid, &request, &observed,
+              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH,
+              &effect, &durability);
+#endif
+    rc = tenant_publish_prove_published (&context->binding, &journal,
+            graph, held, uuid);
+    if (rc != WYRELOG_E_OK)
+      return rc;
+  }
+#ifdef __APPLE__
   if (rc == WYRELOG_E_OK)
-    rc = tenant_publish_prove_published (&context->binding, held, uuid);
+    rc = tenant_darwin_execute_provisioned (held, &request, &observed,
+            WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR,
+            &effect, &durability);
+#else
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_posix_execute_provisioned
-          (held->provider, uuid, &request, &before, context->target, &effect,
-            &durability);
+          (held->provider, uuid, &request, &observed,
+            WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR,
+            &effect, &durability);
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_publish_prove_published (&context->binding, &journal,
+            graph, held, uuid);
   if (rc == WYRELOG_E_OK && context->execute) {
     TenantPublishEffect final = *context;
     final.execute = FALSE;
@@ -5139,16 +5404,6 @@ tenant_commit_step_run
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
-#ifdef __APPLE__
-  /* #1303 U6-3 interim: PUBLISH and SYNC_PUBLISH_DIR are not yet ported. */
-  if (operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED
-      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN
-      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE
-      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR) {
-    (void) drain_timeout_us;
-    return WYRELOG_E_POLICY;
-  }
-#endif
   WylFactRootWriterLease *lease = NULL;
   wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
   if (rc == WYRELOG_E_OK)
@@ -5755,9 +6010,33 @@ TENANT_STEP_GATE_LINE = "#if !defined(__linux__) && !defined(__APPLE__)\n"
 TENANT_STEP_REFUSAL = (
     "  (void) drain_timeout_us;\n  return WYRELOG_E_POLICY;\n#else\n"
 )
-TENANT_INTERIM_BLOCK = TENANT_STEP_FIXTURE[
-    TENANT_STEP_FIXTURE.index("#ifdef __APPLE__\n  /* #1303 U6-3"):
-    TENANT_STEP_FIXTURE.index("  WylFactRootWriterLease *lease = NULL;\n")]
+# The interim refusal U6-2 and U6-3 kept at the top of the gate's #else,
+# admitting the four steps ported before #1303 U6-4b.  U6-4b removed it; it
+# survives here only in TENANT_INTERIM_FIXTURE, the positive fixture with
+# the block put back, on which the interim rules are self-tested so that a
+# refusal cannot come back malformed or stale.
+TENANT_INTERIM_BLOCK = (
+    "#ifdef __APPLE__\n"
+    "  /* #1303 U6-3 interim: PUBLISH and SYNC_PUBLISH_DIR are not yet"
+    " ported. */\n"
+    "  if (operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED\n"
+    "      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN\n"
+    "      && operation !="
+    " WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE\n"
+    "      && operation !="
+    " WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR) {\n"
+    "    (void) drain_timeout_us;\n"
+    "    return WYRELOG_E_POLICY;\n"
+    "  }\n"
+    "#endif\n"
+)
+TENANT_INTERIM_ANCHOR = (
+    TENANT_STEP_GATE_LINE + TENANT_STEP_REFUSAL
+)
+assert TENANT_INTERIM_BLOCK not in TENANT_STEP_FIXTURE
+assert TENANT_STEP_FIXTURE.count(TENANT_INTERIM_ANCHOR) == 1
+TENANT_INTERIM_FIXTURE = TENANT_STEP_FIXTURE.replace(
+    TENANT_INTERIM_ANCHOR, TENANT_INTERIM_ANCHOR + TENANT_INTERIM_BLOCK, 1)
 
 
 def tenant_interim_test(*ops: str) -> str:
@@ -5769,7 +6048,7 @@ def tenant_interim_test(*ops: str) -> str:
 TENANT_ADMITTED_OPS = ("SYNC_STAGED", "RETAIN", "SYNC_ROLLBACK_FILE",
                        "SYNC_RETAIN_DIR")
 TENANT_INTERIM_TEST = tenant_interim_test(*TENANT_ADMITTED_OPS)
-assert TENANT_INTERIM_TEST in TENANT_STEP_FIXTURE
+assert TENANT_INTERIM_TEST in TENANT_INTERIM_FIXTURE
 TENANT_PROVE_STALE_LINES = TENANT_STALE_LINES
 TENANT_PROVE_HELPER = (
     "    rc = tenant_darwin_capture_provisioned (held, &request, slot,\n"
@@ -5807,40 +6086,86 @@ TENANT_ROLLBACK_HELPER = (
     " &observed,\n"
     "              operations[j], &effect, &durability);\n"
 )
-TENANT_PUBLISH_EXECUTE = (
+TENANT_PUBLISH_STALE_LINES = TENANT_STALE_LINES
+TENANT_PUBLISH_DARWIN_SHAPE = (
     "  if (rc == WYRELOG_E_OK)\n"
-    "    rc = wyl_fact_artifact_transition_posix_execute_provisioned\n"
-    "          (held->provider, uuid, &request, &before, context->target,"
-    " &effect,\n            &durability);\n"
+    "    rc = darwin_post_publish_refusal\n"
+    "          (wyl_fact_graph_restore_darwin_unreserved_post_publish"
+    "_shape_open\n"
+    "            (context->resolver, &held->directory, context->lease,\n"
+    "              held->darwin_provisioning_uuid, &held->darwin_evidence,\n"
+    "              journal->operation_uuid, &graph->expected_main_identity,\n"
+    "              &graph->staged_main_identity, graph->logical_bytes));\n"
 )
-TENANT_PUBLISH_SHAPE = (
+TENANT_PUBLISH_LINUX_SHAPE = (
     "  if (rc == WYRELOG_E_OK)\n"
     "    rc = wyl_fact_graph_restore_tenant_post_publish_shape_open\n"
     "          (context->resolver, &held->directory, context->lease,"
-    " active_uuid);\n"
+    " active_uuid,\n"
+    "            journal->operation_uuid, &graph->expected_main_identity,\n"
+    "            &graph->staged_main_identity);\n"
+)
+TENANT_PUBLISH_FIRST_ARM = (
+    "#ifdef __APPLE__\n" + TENANT_PUBLISH_STALE_LINES
+    + TENANT_PUBLISH_DARWIN_SHAPE + "#else\n"
+)
+TENANT_PUBLISH_LAST_ARM = (
+    "#ifdef __APPLE__\n" + TENANT_PUBLISH_DARWIN_SHAPE + "#else\n"
+    + TENANT_PUBLISH_LINUX_SHAPE + "#endif\n"
+)
+TENANT_PUBLISH_CAPTURE_HELPER = (
+    "    rc = tenant_darwin_capture_provisioned (held, &request,\n"
+    "            WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK,\n"
+    "            &lifecycle, &snapshot, &proof);\n"
+)
+TENANT_PUBLISH_ADMIT = (
+    "    rc = wyl_fact_artifact_main_transition_admit (&request, snapshot,\n"
+    "            &proof, &result, &transition);\n"
+)
+TENANT_PUBLISH_PREREQ_HELPER = (
+    "        rc = tenant_darwin_execute_provisioned (held, &request,"
+    " &observed,\n"
+    "                prerequisites[j], &effect, &durability);\n"
+)
+TENANT_PUBLISH_RENAME_HELPER = (
+    "      rc = tenant_darwin_execute_provisioned (held, &request,"
+    " &observed,\n"
+    "              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH, &effect,\n"
+    "              &durability);\n"
+)
+TENANT_PUBLISH_DIR_HELPER = (
+    "    rc = tenant_darwin_execute_provisioned (held, &request, &observed,\n"
+    "            WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR,\n"
+    "            &effect, &durability);\n"
+)
+TENANT_PUBLISH_DIR_PLAIN = (
+    "    rc = wyl_fact_artifact_transition_posix_execute_provisioned\n"
+    "          (held->provider, uuid, &request, &observed,\n"
+    "            WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR,\n"
+    "            &effect, &durability);\n"
+)
+TENANT_PUBLISH_REPROOF = (
+    "    rc = tenant_publish_prove_published (&context->binding, &journal,\n"
+    "            graph, held, uuid);\n"
+    "    if (rc != WYRELOG_E_OK)\n      return rc;\n  }\n"
 )
 
 
-def tenant_arm(lines: str, darwin: str) -> str:
-    """``lines`` kept under #else of a new #ifdef __APPLE__ arm whose true
-    arm is ``darwin``."""
-    return "#ifdef __APPLE__\n" + darwin + "#else\n" + lines + "#endif\n"
+def in_function(name: str, transform):
+    """``transform`` applied to the definition of ``name`` alone."""
+    def apply(text: str) -> str:
+        start, _ = function_definition(text, name)
+        body = function_body(text, name)
+        end = text.index(body, start) + len(body)
+        return text[:start] + transform(text[start:end]) + text[end:]
+    return apply
 
 
-def tenant_publish_ported(text: str) -> str:
-    """Apple arms around both calls the publish steps reach that do not
-    prove a one-link Darwin main: a synthetic port, for the coupling."""
-    assert TENANT_PUBLISH_SHAPE in text and TENANT_PUBLISH_EXECUTE in text
-    text = text.replace(TENANT_PUBLISH_SHAPE, tenant_arm(
-        TENANT_PUBLISH_SHAPE,
-        "  if (rc == WYRELOG_E_OK)\n    rc = tenant_darwin_capture_provisioned"
-        " (held, &request, slot,\n            &lifecycle, &snapshot,"
-        " &proof);\n"), 1)
-    return text.replace(TENANT_PUBLISH_EXECUTE, tenant_arm(
-        TENANT_PUBLISH_EXECUTE,
-        "  if (rc == WYRELOG_E_OK)\n    rc = tenant_darwin_execute_"
-        "provisioned (held, &request, &before,\n"
-        "            context->target, &effect, &durability);\n"), 1)
+def tenant_on_interim(transform):
+    """``transform`` applied to TENANT_INTERIM_FIXTURE instead of the
+    positive fixture: the interim rules guard against the refusal's
+    return."""
+    return lambda text: transform(TENANT_INTERIM_FIXTURE)
 
 
 def tenant_interim(*ops: str):
@@ -7066,56 +7391,198 @@ MUTANTS = (
         "  (void) wyl_fact_offline_restore_journal_store_load (policy,"
         " operation_uuid,\n      &early);\n" + TENANT_STEP_GATE_LINE),
      "E_TENANT_STEP_GATE"),
-    ("tenant step: interim deleted", TENANT_STEP_RUN, replace(
-        TENANT_INTERIM_BLOCK, ""), "E_TENANT_STEP_PORTED"),
-    ("tenant step: PUBLISH admitted", TENANT_STEP_RUN, tenant_admitted(
-        "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR", "PUBLISH"),
-     "E_TENANT_STEP_PORTED"),
+    ("tenant step: interim refusing PUBLISH re-added", TENANT_STEP_RUN,
+     tenant_on_interim(lambda text: text), "E_TENANT_STEP_INTERIM_STALE"),
+    ("tenant step: SYNC_PUBLISH_DIR alone refused", TENANT_STEP_RUN,
+     tenant_on_interim(tenant_admitted(
+         "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR", "PUBLISH")),
+     "E_TENANT_STEP_INTERIM_STALE"),
     ("tenant step: SYNC_STAGED dropped from the interim", TENANT_STEP_RUN,
-     tenant_interim("RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR"),
+     tenant_on_interim(tenant_interim(
+         "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR")),
      "E_TENANT_STEP_INTERIM"),
-    ("tenant step: RETAIN listed twice", TENANT_STEP_RUN, tenant_admitted(
-        "RETAIN", "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR"),
+    ("tenant step: RETAIN listed twice", TENANT_STEP_RUN,
+     tenant_on_interim(tenant_admitted(
+         "RETAIN", "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR")),
      "E_TENANT_STEP_INTERIM"),
-    ("tenant step: interim returns OK", TENANT_STEP_RUN, replace(
-        TENANT_INTERIM_TEST + "    (void) drain_timeout_us;\n"
-        "    return WYRELOG_E_POLICY;\n",
-        TENANT_INTERIM_TEST + "    (void) drain_timeout_us;\n"
-        "    return WYRELOG_E_OK;\n"), "E_TENANT_STEP_INTERIM"),
-    ("tenant step: interim after the lease", TENANT_STEP_RUN, lambda text:
-     text.replace(TENANT_INTERIM_BLOCK, "", 1).replace(
+    ("tenant step: interim returns OK", TENANT_STEP_RUN,
+     tenant_on_interim(replace(
+         TENANT_INTERIM_TEST + "    (void) drain_timeout_us;\n"
+         "    return WYRELOG_E_POLICY;\n",
+         TENANT_INTERIM_TEST + "    (void) drain_timeout_us;\n"
+         "    return WYRELOG_E_OK;\n")), "E_TENANT_STEP_INTERIM"),
+    ("tenant step: interim after the lease", TENANT_STEP_RUN,
+     tenant_on_interim(lambda text: text.replace(
+         TENANT_INTERIM_BLOCK, "", 1).replace(
          "  if (rc == WYRELOG_E_OK)\n    rc = wyl_fact_offline_restore_journal"
          "_store_load", TENANT_INTERIM_BLOCK + "  if (rc == WYRELOG_E_OK)\n"
-         "    rc = wyl_fact_offline_restore_journal_store_load", 1),
+         "    rc = wyl_fact_offline_restore_journal_store_load", 1)),
      "E_TENANT_STEP_INTERIM"),
     ("tenant step: interim after the journal load", TENANT_STEP_RUN,
-     lambda text: text.replace(TENANT_INTERIM_BLOCK, "", 1).replace(
+     tenant_on_interim(lambda text: text.replace(
+         TENANT_INTERIM_BLOCK, "", 1).replace(
          "  if (rc == WYRELOG_E_OK) {\n    held = g_try_new0",
          TENANT_INTERIM_BLOCK + "  if (rc == WYRELOG_E_OK) {\n"
-         "    held = g_try_new0", 1), "E_TENANT_STEP_INTERIM"),
+         "    held = g_try_new0", 1)), "E_TENANT_STEP_INTERIM"),
     ("tenant step: every op admitted, refusal kept", TENANT_STEP_RUN,
-     lambda text: tenant_admitted(
+     tenant_on_interim(tenant_admitted(
          "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR", "PUBLISH",
-         "SYNC_PUBLISH_DIR")(tenant_publish_ported(text)),
-     "E_TENANT_STEP_INTERIM"),
+         "SYNC_PUBLISH_DIR")), "E_TENANT_STEP_INTERIM"),
     ("tenant step: RETAIN dropped from the admitted list", TENANT_STEP_RUN,
-     tenant_admitted("SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR"),
-     "E_TENANT_STEP_INTERIM_STALE"),
+     tenant_on_interim(tenant_admitted(
+         "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR", "PUBLISH",
+         "SYNC_PUBLISH_DIR")), "E_TENANT_STEP_INTERIM_STALE"),
     ("tenant step: SYNC_RETAIN_DIR alone dropped", TENANT_STEP_RUN,
-     tenant_admitted("RETAIN", "SYNC_ROLLBACK_FILE"),
+     tenant_on_interim(tenant_admitted(
+         "RETAIN", "SYNC_ROLLBACK_FILE", "PUBLISH", "SYNC_PUBLISH_DIR")),
      "E_TENANT_STEP_INTERIM_STALE"),
-    ("tenant step: PUBLISH ported but still refused", TENANT_STEP_RUN,
-     tenant_publish_ported, "E_TENANT_STEP_INTERIM_STALE"),
-    ("tenant step: PUBLISH admitted with only the Linux shape left",
-     TENANT_STEP_RUN, lambda text: tenant_admitted(
-         "RETAIN", "SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR", "PUBLISH")(
-         text.replace(
-             TENANT_PUBLISH_EXECUTE, tenant_arm(
-                 TENANT_PUBLISH_EXECUTE,
-                 "  if (rc == WYRELOG_E_OK)\n    rc = tenant_darwin_execute_"
-                 "provisioned (held, &request, &before,\n"
-                 "            context->target, &effect, &durability);\n"))),
+    ("tenant step: PUBLISH admitted with an unported non-tenant helper",
+     TENANT_STEP_RUN, tenant_sneaky(
+         TENANT_PUBLISH_EFFECT,
+         "  if (rc == WYRELOG_E_OK && context->execute) {\n"),
      "E_TENANT_STEP_PORTED"),
+    ("tenant publish prove: first shape arm calls the Linux shape",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         TENANT_PUBLISH_FIRST_ARM, "#ifdef __APPLE__\n"
+         + TENANT_PUBLISH_STALE_LINES + TENANT_PUBLISH_LINUX_SHAPE
+         + "#else\n", 1)), "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: last shape arm removed", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_PROVE, replace(
+         TENANT_PUBLISH_LAST_ARM, TENANT_PUBLISH_LINUX_SHAPE, 1)),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: shape passes the transaction's operation",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         "              held->darwin_provisioning_uuid,"
+         " &held->darwin_evidence,\n",
+         "              active_uuid, &held->darwin_evidence,\n", 1)),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: shape with the old and new mains swapped",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         "              journal->operation_uuid,"
+         " &graph->expected_main_identity,\n"
+         "              &graph->staged_main_identity,"
+         " graph->logical_bytes));\n",
+         "              journal->operation_uuid,"
+         " &graph->staged_main_identity,\n"
+         "              &graph->expected_main_identity,"
+         " graph->logical_bytes));\n", 1)),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: shape with a zero logical size", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_PROVE, replace(
+         "&graph->staged_main_identity, graph->logical_bytes));\n",
+         "&graph->staged_main_identity, 0));\n", 1)),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: shape restore UUID is the active operation",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         "              journal->operation_uuid,"
+         " &graph->expected_main_identity,\n"
+         "              &graph->staged_main_identity,"
+         " graph->logical_bytes));\n",
+         "              active_uuid, &graph->expected_main_identity,\n"
+         "              &graph->staged_main_identity,"
+         " graph->logical_bytes));\n",
+         1)), "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: shape without the refusal mapping",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         "    rc = darwin_post_publish_refusal\n"
+         "          (wyl_fact_graph_restore_darwin_unreserved_post_publish"
+         "_shape_open\n",
+         "    rc = (wyl_fact_graph_restore_darwin_unreserved_post_publish"
+         "_shape_open\n", 1)), "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: capture at READY_MAIN", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_PROVE, replace(
+         TENANT_PUBLISH_CAPTURE_HELPER, TENANT_PUBLISH_CAPTURE_HELPER.replace(
+             "RETAINED_ROLLBACK", "READY_MAIN"))),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: stale UUID compare deleted", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_PROVE, replace(
+         TENANT_PUBLISH_STALE_LINES, "", 1)), "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: stale UUID is POLICY", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_PROVE, replace(
+         "    rc = WYRELOG_E_BUSY;\n", "    rc = WYRELOG_E_POLICY;\n", 1)),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: stale UUID compare after the first shape",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, lambda text:
+         text.replace(TENANT_PUBLISH_STALE_LINES, "", 1).replace(
+             "  if (rc == WYRELOG_E_OK)\n" + TENANT_PUBLISH_CAPTURE_HELPER,
+             TENANT_PUBLISH_STALE_LINES + "  if (rc == WYRELOG_E_OK)\n"
+             + TENANT_PUBLISH_CAPTURE_HELPER, 1)),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: capture arm calls the evidence capture"
+     " directly", TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         TENANT_PUBLISH_CAPTURE_HELPER,
+         "    rc = wyl_fact_artifact_transition_posix_capture_provisioned"
+         "_with_evidence\n          (held->provider, active_uuid, evidence,"
+         " &request,\n            WYL_FACT_GRAPH_PROVISIONED_RESTORE_"
+         "RETAINED_ROLLBACK,\n            &lifecycle, &snapshot, &proof);\n")),
+     "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: first #else loses the Linux shape",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         TENANT_PUBLISH_FIRST_ARM + TENANT_PUBLISH_LINUX_SHAPE,
+         TENANT_PUBLISH_FIRST_ARM, 1)), "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish prove: an unwrapped shape outside the arms",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_PROVE, replace(
+         TENANT_PUBLISH_ADMIT, TENANT_PUBLISH_ADMIT
+         + "  (void) wyl_fact_graph_restore_darwin_unreserved_post_publish"
+         "_shape_open\n      (context->resolver, &held->directory,"
+         " context->lease,\n        held->darwin_provisioning_uuid,"
+         " &held->darwin_evidence,\n        journal->operation_uuid,"
+         " &graph->expected_main_identity,\n"
+         "        &graph->staged_main_identity, graph->logical_bytes);\n",
+         1)), "E_TENANT_PUBLISH_PROVE_ARM"),
+    ("tenant publish: PUBLISH and SYNC_PUBLISH_DIR arms swapped",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_EFFECT, lambda text:
+         text.replace(TENANT_PUBLISH_RENAME_HELPER, "@RENAME@", 1).replace(
+             TENANT_PUBLISH_DIR_HELPER, TENANT_PUBLISH_DIR_HELPER.replace(
+                 "OP_SYNC_PUBLISH_DIR", "OP_PUBLISH"), 1).replace(
+             "@RENAME@", TENANT_PUBLISH_RENAME_HELPER.replace(
+                 "OP_PUBLISH", "OP_SYNC_PUBLISH_DIR"), 1)),
+     "E_TENANT_PUBLISH_ARM"),
+    ("tenant publish: prerequisite arm passes a literal op", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_EFFECT, replace(
+         TENANT_PUBLISH_PREREQ_HELPER, TENANT_PUBLISH_PREREQ_HELPER.replace(
+             "prerequisites[j]",
+             "WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED"))),
+     "E_TENANT_PUBLISH_ARM"),
+    ("tenant publish: PUBLISH arm executes on an unproved observation",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_EFFECT, replace(
+         TENANT_PUBLISH_RENAME_HELPER, TENANT_PUBLISH_RENAME_HELPER.replace(
+             "&request, &observed,", "&request, &before,"))),
+     "E_TENANT_PUBLISH_ARM"),
+    ("tenant publish: an arm calls the name-only execute", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_EFFECT, replace(
+         TENANT_PUBLISH_RENAME_HELPER,
+         "      rc = wyl_fact_artifact_transition_posix_execute_provisioned"
+         " (held->provider,\n              uuid, &request, &observed,"
+         " WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH,\n"
+         "              &effect, &durability);\n")),
+     "E_TENANT_PUBLISH_ARM"),
+    ("tenant publish: an arm calls the evidence execute directly",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_EFFECT, replace(
+         TENANT_PUBLISH_DIR_HELPER,
+         "    rc = wyl_fact_artifact_transition_posix_execute_provisioned"
+         "_with_evidence (held->provider,\n            uuid, evidence,"
+         " &request, &observed,\n"
+         "            WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR,\n"
+         "            &effect, &durability);\n")),
+     "E_TENANT_PUBLISH_ARM"),
+    ("tenant publish: directory flush arm dropped", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_EFFECT, replace(
+         "#ifdef __APPLE__\n  if (rc == WYRELOG_E_OK)\n"
+         + TENANT_PUBLISH_DIR_HELPER + "#else\n  if (rc == WYRELOG_E_OK)\n"
+         + TENANT_PUBLISH_DIR_PLAIN + "#endif\n",
+         "  if (rc == WYRELOG_E_OK)\n" + TENANT_PUBLISH_DIR_PLAIN, 1)),
+     "E_TENANT_PUBLISH_ARM"),
+    ("tenant publish: proof before the directory flush deleted",
+     TENANT_STEP_RUN, in_function(TENANT_PUBLISH_EFFECT, replace(
+         TENANT_PUBLISH_REPROOF, "  }\n", 1)), "E_TENANT_PUBLISH_ARM"),
+    ("tenant publish: name-only execute outside the arms", TENANT_STEP_RUN,
+     in_function(TENANT_PUBLISH_EFFECT, replace(
+         TENANT_PUBLISH_REPROOF, TENANT_PUBLISH_REPROOF
+         + "  (void) wyl_fact_artifact_transition_posix_execute_provisioned"
+         " (held->provider,\n      uuid, &request, &observed,"
+         " context->target, &effect,\n      &durability);\n", 1)),
+     "E_TENANT_PUBLISH_ARM"),
     ("tenant step: RETAIN effect callback swapped", TENANT_STEP_RUN, replace(
         "              WYL_POLICY_TENANT_RESTORE_RETAIN_COMPLETE,\n"
         "              tenant_retain_effect,",
@@ -7805,8 +8272,9 @@ def self_test() -> None:
         raise ContractError(f"self-test mutant survived: {label}")
     # The stale twin: RETAIN ported but for a non-tenant helper that still
     # names the name-only execute is not stale, so refusing it passes.
-    sneaky = tenant_admitted("SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR")(
-        TENANT_RETAIN_SNEAKY(POSITIVE[TENANT_STEP_RUN]))
+    sneaky = tenant_admitted("SYNC_ROLLBACK_FILE", "SYNC_RETAIN_DIR",
+                             "PUBLISH", "SYNC_PUBLISH_DIR")(
+        TENANT_RETAIN_SNEAKY(TENANT_INTERIM_FIXTURE))
     check_source("".join(sneaky if name == TENANT_STEP_RUN else text
                          for name, text in POSITIVE.items()))
     # Forward declarations ahead of the definitions are skipped: the real

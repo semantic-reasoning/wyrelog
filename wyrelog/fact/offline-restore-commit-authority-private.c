@@ -680,6 +680,8 @@ tenant_darwin_execute_provisioned (const TenantBindGraph *held,
              &held->darwin_evidence, request, authorized, op, out_effect,
              out_durability);
 }
+
+static wyrelog_error_t darwin_post_publish_refusal (wyrelog_error_t rc);
 #endif
 
 static wyrelog_error_t
@@ -1974,11 +1976,28 @@ tenant_publish_prove_published (TenantBindEffect *context,
             context->resolver);
   if (rc == WYRELOG_E_OK)
     rc = check_runtime (context->runtime, &held->key);
+#ifdef __APPLE__
+  /* The published namespace is proved by the held evidence, with no
+   * replacement reserved yet; the ACTIVE operation of this transaction is
+   * compared with the one the evidence names before any proof, so a stale
+   * pre-read answers BUSY, not a mapped refusal. */
+  if (rc == WYRELOG_E_OK
+      && g_strcmp0 (active_uuid, held->darwin_provisioning_uuid) != 0)
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+              (context->resolver, &held->directory, context->lease,
+            held->darwin_provisioning_uuid, &held->darwin_evidence,
+            journal->operation_uuid, &graph->expected_main_identity,
+            &graph->staged_main_identity, graph->logical_bytes));
+#else
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_graph_restore_tenant_post_publish_shape_open
           (context->resolver, &held->directory, context->lease, active_uuid,
             journal->operation_uuid, &graph->expected_main_identity,
             &graph->staged_main_identity);
+#endif
   WylFactArtifactTransitionPosixLifecycle lifecycle = {
     .sealed = TRUE, .main_binding_live = FALSE,
   };
@@ -1997,11 +2016,18 @@ tenant_publish_prove_published (TenantBindEffect *context,
   };
   g_autoptr (WylFactArtifactInventorySnapshot) snapshot = NULL;
   WylFactArtifactMainTransitionObservation proof = { 0 };
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_capture_provisioned (held, &request,
+            WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK,
+            &lifecycle, &snapshot, &proof);
+#else
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_posix_capture_provisioned
           (held->provider, active_uuid, &request,
             WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK,
             &lifecycle, &snapshot, &proof);
+#endif
   const WylFactArtifactMainTransitionEntryEvidence *main =
       &proof.entries[WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_MAIN];
   const WylFactArtifactMainTransitionEntryEvidence *stage =
@@ -2024,11 +2050,21 @@ tenant_publish_prove_published (TenantBindEffect *context,
       || result.next_op !=
       WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR))
     rc = WYRELOG_E_POLICY;
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+              (context->resolver, &held->directory, context->lease,
+            held->darwin_provisioning_uuid, &held->darwin_evidence,
+            journal->operation_uuid, &graph->expected_main_identity,
+            &graph->staged_main_identity, graph->logical_bytes));
+#else
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_graph_restore_tenant_post_publish_shape_open
           (context->resolver, &held->directory, context->lease, active_uuid,
             journal->operation_uuid, &graph->expected_main_identity,
             &graph->staged_main_identity);
+#endif
   if (rc == WYRELOG_E_OK) {
     *out_request = request;
     *out_observation = proof;
@@ -2130,10 +2166,16 @@ tenant_publish_effect (GBytes *canonical_journal,
         WylFactArtifactMainTransitionEffect effect =
             WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
         WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+#ifdef __APPLE__
+        if (rc == WYRELOG_E_OK)
+          rc = tenant_darwin_execute_provisioned (held, &request, &observed,
+                  prerequisites[j], &effect, &durability);
+#else
         if (rc == WYRELOG_E_OK)
           rc = wyl_fact_artifact_transition_posix_execute_provisioned
                 (held->provider, uuid, &request, &observed,
                   prerequisites[j], &effect, &durability);
+#endif
         WylFactArtifactMainTransitionDurability proven = j == 0
           ? durability.staged_file : j == 1
           ? durability.rollback_file : durability.directory_after_retain;
@@ -2167,11 +2209,19 @@ tenant_publish_effect (GBytes *canonical_journal,
       WylFactArtifactMainTransitionEffect effect =
           WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
       WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+#ifdef __APPLE__
+      /* A no-replace rename: renameatx_np with RENAME_EXCL on Darwin. */
+      if (rc == WYRELOG_E_OK)
+        rc = tenant_darwin_execute_provisioned (held, &request, &observed,
+                WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH, &effect,
+                &durability);
+#else
       if (rc == WYRELOG_E_OK)
         rc = wyl_fact_artifact_transition_posix_execute_provisioned
               (held->provider, uuid, &request, &observed,
                 WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH,
                 &effect, &durability);
+#endif
       if (rc != WYRELOG_E_OK || effect !=
           WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_APPLIED)
         return rc == WYRELOG_E_OK ? WYRELOG_E_BUSY : rc;
@@ -2211,11 +2261,18 @@ tenant_publish_effect (GBytes *canonical_journal,
     WylFactArtifactMainTransitionEffect effect =
         WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
     WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_darwin_execute_provisioned (held, &request, &observed,
+              WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR,
+              &effect, &durability);
+#else
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_artifact_transition_posix_execute_provisioned
             (held->provider, uuid, &request, &observed,
               WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR,
               &effect, &durability);
+#endif
     if (rc != WYRELOG_E_OK || effect !=
         WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_APPLIED
         || durability.directory_after_publish !=
@@ -3601,19 +3658,6 @@ tenant_commit_step_run
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
-#ifdef __APPLE__
-  /* #1303 U6-3 interim: PUBLISH and SYNC_PUBLISH_DIR are not yet ported
-   * to macOS.  Their effects still call the name-only provider forms and
-   * the Linux post-publish shape, so they are refused here, before the
-   * root writer lease or any read. */
-  if (operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED
-      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN
-      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE
-      && operation != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR) {
-    (void) drain_timeout_us;
-    return WYRELOG_E_POLICY;
-  }
-#endif
   WylFactRootWriterLease *lease = NULL;
   WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
   g_auto (WylFactOfflineRestoreJournal) journal = { 0 };

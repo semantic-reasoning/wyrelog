@@ -509,11 +509,14 @@ if get_option('enable_fact_store').allowed() and \
   # and decide, before its own step, and skips elsewhere.  The main run
   # above has no time left for them, and each later U6 unit adds more.
   # 30 cases at #1303 U6-2: 48.3 seconds alone and 95.3 to 98.9 seconds
-  # inside the full run on one Apple M2 Max; its CI duration has not been
-  # measured yet.  The excluded macos/tenant/retain cases show as SKIP here.
+  # inside the full run on one Apple M2 Max; 29 at #1303 U6-4b, which
+  # dropped the interim mode: 45.3 seconds alone and 112.0 inside the full
+  # run there.  Its CI duration has not been measured yet.  The excluded
+  # macos/tenant/retain and macos/tenant/publish cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
-            '-x', '/fact-offline-backup-source/macos/tenant/retain'],
+            '-x', '/fact-offline-backup-source/macos/tenant/retain',
+            '-x', '/fact-offline-backup-source/macos/tenant/publish'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -525,6 +528,29 @@ if get_option('enable_fact_store').allowed() and \
   # measured yet.
   test('fact-offline-restore-macos-tenant-retain', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant/retain'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant PUBLISH and SYNC_PUBLISH_DIR (#1303 U6-4b), one child
+  # component of the first suite above, which excludes it, split by step
+  # into two suites, one -r prefix and one TAP plan each, since every case
+  # first takes eight steps to bring both graphs to PUBLISH.  PUBLISH, 17
+  # cases: 50.4 seconds alone on one Apple M2 Max and 126.7 inside the full
+  # run there; its CI duration has not been measured yet.
+  test('fact-offline-restore-macos-tenant-publish',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/publish/rename'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # SYNC_PUBLISH_DIR, 8 cases: 24.3 seconds alone on one Apple M2 Max and
+  # 66.9 inside the full run there; its CI duration has not been measured
+  # yet.
+  test('fact-offline-restore-macos-tenant-publish-dir',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/publish/dir'],
     protocol : 'tap',
     timeout : 300,
   )
