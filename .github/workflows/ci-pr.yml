@@ -383,6 +383,8 @@ jobs:
             fact-offline-restore-daemon-macos-commit \
             fact-offline-restore-macos-tenant \
             fact-offline-restore-macos-tenant-retain \
+            fact-offline-restore-macos-tenant-publish \
+            fact-offline-restore-macos-tenant-publish-dir \
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \
