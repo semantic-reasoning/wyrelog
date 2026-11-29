@@ -486,7 +486,38 @@ wyrelog/fact/offline-restore-prepare-private.c with c_code_only:
   ``#if defined(__APPLE__) || defined(G_OS_WIN32)`` as its platform gate
   until tenant commit is ported (#1303 U6) (E_TENANT_ADMIT_GATE).
 
-The four files are read separately, each with E_UNREADABLE on failure, and
+Unreserved shape rules (check_locator_source), on
+wyrelog/fact/graph-locator-private.c with c_code_only (#1303 U6-4a).  The
+graph post-publish shape and the tenant's unreserved one are two entries
+over one static core, darwin_post_publish_namespace, so the unreserved
+entry cannot become a forked, weaker copy of the closed inventory:
+
+- the core and both entries are defined directly inside the true arm of an
+  ``#ifdef __APPLE__``;
+- each entry calls the core exactly once and none of
+  darwin_post_publish_inventory, darwin_post_publish_authority, the
+  RETAINED_ROLLBACK witness opener, its revalidate or
+  provisioning_stage_name_from_operation itself;
+- the graph entry opens with ``if (replacement_uuid == NULL) return
+  WYRELOG_E_INVALID;`` and passes ``replacement_uuid`` as the core's
+  seventh argument; the unreserved entry passes a literal ``NULL`` there
+  and never names replacement_uuid;
+- the core calls darwin_post_publish_inventory exactly once, with
+  ``names.rollback`` as its second argument and ``TRUE`` (rollback present)
+  as its last, darwin_post_publish_authority exactly twice, the witness
+  opener exactly once with the RETAINED_ROLLBACK slot and its revalidate
+  exactly once; it derives the replacement's
+  legacy name only under ``if (rc == WYRELOG_E_OK && replacement_uuid !=
+  NULL)``, keeps the ``g_strcmp0 (old_legacy, new_legacy) == 0`` refusal,
+  and assigns its last WYRELOG_E_INVALID before its first
+  darwin_post_publish_authority call, so every argument refusal precedes
+  any filesystem access.
+
+Every rule there fails with E_DARWIN_UNRESERVED_SHAPE.  Which proof refuses
+which name is shown at runtime by
+/fact/macos-object-identity/restore-darwin-unreserved-post-publish-shape.
+
+The five files are read separately, each with E_UNREADABLE on failure, and
 the authority rules run first.
 
 function_body finds a definition whose return type is on the line before
@@ -500,7 +531,9 @@ fail with its own error code.  The commit handler and admission fixtures are
 the real text after #1303 U5-16, trimmed; a literal with ``//``, an
 unbalanced brace and ``__APPLE__`` in the handler's shared arm still passes,
 and each of those rule sets fails on the other's fixture with
-E_HTTP_COMMIT_ANCHOR or E_NO_FUNCTION.  The resume fixtures are the real
+E_HTTP_COMMIT_ANCHOR or E_NO_FUNCTION.  The locator fixture is the real
+core and both entries after #1303 U6-4a, and its rules fail with
+E_NO_FUNCTION on the admission fixture.  The resume fixtures are the real
 bodies;
 each rule set fails with E_NO_FUNCTION on the other file's fixtures, so
 neither passes vacuously, and both spellings of the refusing arm's cast
@@ -1845,6 +1878,17 @@ def check_resume_source(source: str) -> None:
 
 HTTP_SOURCE = "wyrelog/daemon/http.c"
 PREPARE_SOURCE = "wyrelog/fact/offline-restore-prepare-private.c"
+LOCATOR_SOURCE = "wyrelog/fact/graph-locator-private.c"
+SHAPE_CORE = "darwin_post_publish_namespace"
+GRAPH_SHAPE = "wyl_fact_graph_restore_darwin_post_publish_shape_open"
+UNRESERVED_SHAPE = (
+    "wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open"
+)
+SHAPE_INVENTORY = "darwin_post_publish_inventory"
+SHAPE_AUTHORITY = "darwin_post_publish_authority"
+SHAPE_WITNESS = "wyl_fact_graph_provisioned_restore_witness_open_with_evidence"
+SHAPE_LEGACY = "provisioning_stage_name_from_operation"
+SHAPE_REVALIDATE = "wyl_fact_graph_provisioned_restore_witness_revalidate"
 TENANT_BIND_ALL_RUN = (
     "wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run"
 )
@@ -2701,6 +2745,80 @@ def check_prepare_source(source: str) -> None:
         )
 
 
+def check_locator_source(source: str) -> None:
+    source = c_code_only(source)
+    code = "E_DARWIN_UNRESERVED_SHAPE"
+    bodies = {name: check_apple_only(source, name, code)
+              for name in (SHAPE_CORE, GRAPH_SHAPE, UNRESERVED_SHAPE)}
+    for name in (GRAPH_SHAPE, UNRESERVED_SHAPE):
+        body = bodies[name]
+        if count_calls(body, SHAPE_CORE) != 1:
+            raise ContractError(
+                f"{code}: {name} must call {SHAPE_CORE} exactly once"
+            )
+        for forked in (SHAPE_INVENTORY, SHAPE_WITNESS, SHAPE_LEGACY,
+                       SHAPE_AUTHORITY, SHAPE_REVALIDATE):
+            if count_calls(body, forked) != 0:
+                raise ContractError(
+                    f"{code}: {name} calls {forked} itself instead of"
+                    f" through {SHAPE_CORE}"
+                )
+    graph = bodies[GRAPH_SHAPE]
+    if (not flat(graph).startswith(
+            "{if(replacement_uuid==NULL)returnWYRELOG_E_INVALID;")
+            or call_arguments(graph, SHAPE_CORE)[6:7]
+            != ["replacement_uuid"]):
+        raise ContractError(
+            f"{code}: {GRAPH_SHAPE} must refuse a NULL replacement_uuid"
+            f" with WYRELOG_E_INVALID first and pass replacement_uuid to"
+            f" {SHAPE_CORE}"
+        )
+    unreserved = bodies[UNRESERVED_SHAPE]
+    if (call_arguments(unreserved, SHAPE_CORE)[6:7] != ["NULL"]
+            or re.search(r"\breplacement_uuid\b", unreserved)):
+        raise ContractError(
+            f"{code}: {UNRESERVED_SHAPE} must pass a literal NULL"
+            f" replacement to {SHAPE_CORE} and name no replacement_uuid"
+        )
+    core = bodies[SHAPE_CORE]
+    text = flat(core)
+    inventory = call_arguments(core, SHAPE_INVENTORY)
+    if (count_calls(core, SHAPE_INVENTORY) != 1
+            or inventory[1:2] != ["names.rollback"]
+            or inventory[-1:] != ["TRUE"]):
+        raise ContractError(
+            f"{code}: {SHAPE_CORE} must call {SHAPE_INVENTORY} exactly once"
+            " with names.rollback and the rollback present (TRUE)"
+        )
+    if (count_calls(core, SHAPE_AUTHORITY) != 2
+            or count_calls(core, SHAPE_REVALIDATE) != 1):
+        raise ContractError(
+            f"{code}: {SHAPE_CORE} must call {SHAPE_AUTHORITY} exactly twice"
+            f" and {SHAPE_REVALIDATE} exactly once"
+        )
+    if (count_calls(core, SHAPE_WITNESS) != 1
+            or call_arguments(core, SHAPE_WITNESS)[5:6]
+            != ["WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK"]):
+        raise ContractError(
+            f"{code}: {SHAPE_CORE} must open the RETAINED_ROLLBACK witness"
+            " exactly once"
+        )
+    if (count_calls(core, SHAPE_LEGACY) != 2
+            or "if(rc==WYRELOG_E_OK&&replacement_uuid!=NULL)rc="
+            + SHAPE_LEGACY + "(replacement_uuid," not in text
+            or "g_strcmp0(old_legacy,new_legacy)==0" not in text):
+        raise ContractError(
+            f"{code}: {SHAPE_CORE} must derive the replacement's legacy name"
+            " only when one is given and refuse it equal to the old one"
+        )
+    authority = text.find(SHAPE_AUTHORITY + "(")
+    if authority < 0 or text.rfind("WYRELOG_E_INVALID") > authority:
+        raise ContractError(
+            f"{code}: {SHAPE_CORE} must refuse every bad argument with"
+            f" WYRELOG_E_INVALID before its first {SHAPE_AUTHORITY}"
+        )
+
+
 def read_source(root: Path, name: str) -> str:
     try:
         return (root / name).read_text(encoding="utf-8")
@@ -2713,10 +2831,12 @@ def check_tree(root: Path) -> None:
     resume = read_source(root, RESUME_SOURCE)
     http = read_source(root, HTTP_SOURCE)
     prepare = read_source(root, PREPARE_SOURCE)
+    locator = read_source(root, LOCATOR_SOURCE)
     check_source(authority)
     check_resume_source(resume)
     check_http_source(http)
     check_prepare_source(prepare)
+    check_locator_source(locator)
 
 
 BIND_FIXTURE = """\
@@ -4451,6 +4571,107 @@ wyl_fact_offline_restore_graph_commit_admit_run
   return rc;
 #endif
 }
+"""
+
+
+# The real core and both entries after #1303 U6-4a, inside their Apple arm.
+LOCATOR_FIXTURE = """\
+#ifndef G_OS_WIN32
+#ifdef __APPLE__
+/* The post-publication namespace proof both public shapes share.  A NULL
+ * replacement_uuid means none is reserved yet: new_legacy stays NULL, so
+ * the legacy-name comparison cannot match, and the closed inventory still
+ * refuses every `provision-*.sqlite` name.  Every INVALID check precedes
+ * the first filesystem access. */
+static wyrelog_error_t
+darwin_post_publish_namespace (WylFactGraphResolver *resolver,
+    WylFactGraphDirectory *directory, WylFactRootWriterLease *lease,
+    const gchar *old_provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *old_evidence,
+    const gchar *restore_uuid, const gchar *replacement_uuid,
+    const WylFactArtifactInventoryIdentity *expected_old_main,
+    const WylFactArtifactInventoryIdentity *expected_new_main,
+    guint64 logical_bytes)
+{
+  if (resolver == NULL || directory == NULL || lease == NULL
+      || old_evidence == NULL || expected_old_main == NULL
+      || expected_new_main == NULL)
+    return WYRELOG_E_INVALID;
+  g_autofree gchar *old_legacy = NULL;
+  g_autofree gchar *new_legacy = NULL;
+  WylFactArtifactTransitionNames names = { 0 };
+  wyrelog_error_t rc = provisioning_stage_name_from_operation
+        (old_provisioning_uuid, &old_legacy);
+  if (rc == WYRELOG_E_OK && replacement_uuid != NULL)
+    rc = provisioning_stage_name_from_operation (replacement_uuid,
+            &new_legacy);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_transition_names_derive (restore_uuid, &names);
+  if (rc == WYRELOG_E_OK
+      && (g_strcmp0 (old_legacy, new_legacy) == 0
+      || !restore_inventory_identity_valid (expected_old_main)
+      || !restore_inventory_identity_valid (expected_new_main)
+      || expected_old_main->domain == 0 || expected_old_main->object == 0
+      || expected_new_main->domain == 0 || expected_new_main->object == 0
+      || wyl_fact_artifact_inventory_identity_equal (expected_old_main,
+      expected_new_main)))
+    rc = WYRELOG_E_INVALID;
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_authority (resolver, directory, lease);
+  /* The witness refuses a present old legacy name and accepts an absent
+   * `facts.duckdb`; the inventory requires the new main. */
+  g_autoptr (WylFactGraphProvisionedRestoreWitness) witness = NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_provisioned_restore_witness_open_with_evidence
+          (directory, old_provisioning_uuid, old_evidence, restore_uuid,
+            expected_old_main,
+            WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK, &witness);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_inventory (directory, names.rollback,
+            expected_old_main, expected_new_main, logical_bytes, TRUE);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_authority (resolver, directory, lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_provisioned_restore_witness_revalidate (witness,
+            directory);
+  wyl_fact_artifact_transition_names_clear (&names);
+  return rc;
+}
+
+wyrelog_error_t
+wyl_fact_graph_restore_darwin_post_publish_shape_open
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *old_provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *old_evidence,
+    const gchar *restore_uuid, const gchar *replacement_uuid,
+    const WylFactArtifactInventoryIdentity *expected_old_main,
+    const WylFactArtifactInventoryIdentity *expected_new_main,
+    guint64 logical_bytes)
+{
+  if (replacement_uuid == NULL)
+    return WYRELOG_E_INVALID;
+  return darwin_post_publish_namespace (resolver, directory, lease,
+             old_provisioning_uuid, old_evidence, restore_uuid,
+             replacement_uuid, expected_old_main, expected_new_main,
+             logical_bytes);
+}
+
+wyrelog_error_t
+wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *old_provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *old_evidence,
+    const gchar *restore_uuid,
+    const WylFactArtifactInventoryIdentity *expected_old_main,
+    const WylFactArtifactInventoryIdentity *expected_new_main,
+    guint64 logical_bytes)
+{
+  return darwin_post_publish_namespace (resolver, directory, lease,
+             old_provisioning_uuid, old_evidence, restore_uuid, NULL,
+             expected_old_main, expected_new_main, logical_bytes);
+}
+#endif
+#endif
 """
 
 # The real tenant bind-all run, trimmed after its gate.
@@ -7437,6 +7658,118 @@ PREPARE_MUTANTS = (
 )
 
 
+LOCATOR_UNRESERVED_CALL = """\
+  return darwin_post_publish_namespace (resolver, directory, lease,
+             old_provisioning_uuid, old_evidence, restore_uuid, NULL,
+             expected_old_main, expected_new_main, logical_bytes);
+"""
+LOCATOR_GRAPH_CALL = """\
+  return darwin_post_publish_namespace (resolver, directory, lease,
+             old_provisioning_uuid, old_evidence, restore_uuid,
+             replacement_uuid, expected_old_main, expected_new_main,
+             logical_bytes);
+"""
+LOCATOR_FORKED_INVENTORY = """\
+  return darwin_post_publish_inventory (directory, restore_uuid,
+             expected_old_main, expected_new_main, logical_bytes, FALSE);
+"""
+LOCATOR_GRAPH_REFUSAL = """\
+  if (replacement_uuid == NULL)
+    return WYRELOG_E_INVALID;
+"""
+LOCATOR_INVENTORY_LAST = "expected_new_main, logical_bytes, TRUE);"
+LOCATOR_GUARDED_DERIVE = (
+    "  if (rc == WYRELOG_E_OK && replacement_uuid != NULL)\n"
+)
+LOCATOR_FIRST_AUTHORITY = (
+    "    rc = darwin_post_publish_authority (resolver, directory, lease);\n"
+)
+LOCATOR_UNRESERVED_DEFINITION = (
+    "wyrelog_error_t\n"
+    "wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open\n"
+)
+
+
+def locator_core_replace(old: str, new: str):
+    """Replace ``old`` once inside the core's definition only, so a mutant
+    applies the same way to the fixture and to the whole locator file."""
+    def transform(text: str) -> str:
+        start = text.index("darwin_post_publish_namespace (WylFactGraph")
+        end = text.index("\n}\n", start)
+        return text[:start] + text[start:end].replace(old, new, 1) + text[end:]
+    return transform
+
+
+LOCATOR_MUTANTS = (
+    ("unreserved: forked inventory with FALSE", replace(
+        LOCATOR_UNRESERVED_CALL, LOCATOR_FORKED_INVENTORY, 1),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("unreserved: inventory beside the core", replace(
+        LOCATOR_UNRESERVED_CALL, "  (void) darwin_post_publish_inventory"
+        " (directory, restore_uuid,\n      expected_old_main,"
+        " expected_new_main, logical_bytes, FALSE);\n"
+        + LOCATOR_UNRESERVED_CALL, 1), "E_DARWIN_UNRESERVED_SHAPE"),
+    ("unreserved: old UUID as the replacement", replace(
+        "restore_uuid, NULL,\n", "restore_uuid, old_provisioning_uuid,\n",
+        1), "E_DARWIN_UNRESERVED_SHAPE"),
+    ("unreserved: defined outside the Apple arm", replace(
+        LOCATOR_UNRESERVED_DEFINITION, "#else\n"
+        + LOCATOR_UNRESERVED_DEFINITION, 1), "E_DARWIN_UNRESERVED_SHAPE"),
+    ("graph: NULL replacement refusal dropped", replace(
+        LOCATOR_GRAPH_REFUSAL, "", 1), "E_DARWIN_UNRESERVED_SHAPE"),
+    ("graph: NULL passed to the core", replace(
+        LOCATOR_GRAPH_CALL, LOCATOR_GRAPH_CALL.replace(
+            "             replacement_uuid, expected_old_main,",
+            "             NULL, expected_old_main,", 1), 1),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("graph: through the unreserved entry", replace(
+        LOCATOR_GRAPH_CALL, "  return"
+        " wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open\n"
+        "           (resolver, directory, lease, old_provisioning_uuid,\n"
+        "             old_evidence, restore_uuid, expected_old_main,\n"
+        "             expected_new_main, logical_bytes);\n", 1),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: inventory without the rollback", replace(
+        LOCATOR_INVENTORY_LAST, "expected_new_main, logical_bytes, FALSE);",
+        1), "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: witness at READY_MAIN", replace(
+        "WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK, &witness",
+        "WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &witness", 1),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: replacement derived unguarded", replace(
+        LOCATOR_GUARDED_DERIVE, "  if (rc == WYRELOG_E_OK)\n", 1),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: legacy comparison dropped", replace(
+        "      && (g_strcmp0 (old_legacy, new_legacy) == 0\n      || ",
+        "      && (", 1), "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: witness revalidate dropped", locator_core_replace(
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_graph_provisioned_restore_witness_revalidate"
+        " (witness,\n            directory);\n", ""),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: second authority dropped", locator_core_replace(
+        "  if (rc == WYRELOG_E_OK)\n" + LOCATOR_FIRST_AUTHORITY
+        + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_graph_provisioned_restore_witness_revalidate",
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_graph_provisioned_restore_witness_revalidate"),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: inventory given the stage name", replace(
+        "darwin_post_publish_inventory (directory, names.rollback,",
+        "darwin_post_publish_inventory (directory, names.stage,", 1),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("unreserved: authority before the core", replace(
+        LOCATOR_UNRESERVED_CALL, "  if (darwin_post_publish_authority"
+        " (resolver, directory, lease)\n      != WYRELOG_E_OK)\n"
+        "    return WYRELOG_E_POLICY;\n" + LOCATOR_UNRESERVED_CALL, 1),
+     "E_DARWIN_UNRESERVED_SHAPE"),
+    ("core: INVALID after the authority", replace(
+        LOCATOR_FIRST_AUTHORITY, LOCATOR_FIRST_AUTHORITY
+        + "  if (rc == WYRELOG_E_OK && logical_bytes == 0)\n"
+        "    rc = WYRELOG_E_INVALID;\n", 1), "E_DARWIN_UNRESERVED_SHAPE"),
+)
+
+
 def expect_failure(label: str, expected: str, check, source: str) -> None:
     try:
         check(source)
@@ -7636,6 +7969,15 @@ def self_test() -> None:
                    check_http_source, PREPARE_FIXTURE)
     expect_failure("admit rules on the http source", "E_NO_FUNCTION",
                    check_prepare_source, HTTP_COMMIT_FIXTURE)
+    # The unreserved shape (#1303 U6-4a), from LOCATOR_SOURCE.
+    check_locator_source(LOCATOR_FIXTURE)
+    for label, transform, expected in LOCATOR_MUTANTS:
+        mutated = transform(LOCATOR_FIXTURE)
+        if mutated == LOCATOR_FIXTURE:
+            raise ContractError(f"self-test mutant did not apply: {label}")
+        expect_failure(label, expected, check_locator_source, mutated)
+    expect_failure("locator rules on the admit source", "E_NO_FUNCTION",
+                   check_locator_source, PREPARE_FIXTURE)
 
 
 def main(argv: list[str]) -> int:

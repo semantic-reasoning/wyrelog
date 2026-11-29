@@ -1859,12 +1859,22 @@ test_restore_replacement_evidence_compare_race (void)
  * pins by line, so that site does not move. */
 #include "fact/root-writer-lease-private.h"
 
+/* The two entry points over one post-publication namespace proof: the
+ * graph one, with a reserved replacement, and the unreserved one, which a
+ * tenant restore uses before any replacement exists (#1303 U6-4a). */
+typedef enum
+{
+  SHAPE_ENTRY_GRAPH,
+  SHAPE_ENTRY_UNRESERVED,
+} ShapeEntry;
+
 typedef struct
 {
   ReplacementFixture fixture;
   WylFactRootWriterLease *lease;
   gchar *graph_path;
   gchar *outside;
+  ShapeEntry entry;
 } ShapeFixture;
 
 static void
@@ -1878,6 +1888,7 @@ shape_fixture_init (ShapeFixture *s)
         (&s->fixture.graph);
   g_assert_nonnull (s->graph_path);
   s->outside = g_build_filename (s->fixture.root, "parked-outside", NULL);
+  s->entry = SHAPE_ENTRY_GRAPH;
 }
 
 static void
@@ -1896,6 +1907,11 @@ shape_open_with (ShapeFixture *s, WylFactRootWriterLease *lease,
     const WylFactArtifactInventoryIdentity *staged, guint64 logical_bytes)
 {
   ReplacementFixture *f = &s->fixture;
+  /* The unreserved entry takes no replacement and ignores this one. */
+  if (s->entry == SHAPE_ENTRY_UNRESERVED)
+    return wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+             (&f->resolver, &f->graph, lease, operation_uuid, old_evidence,
+               witness_restore_uuid, old_main, staged, logical_bytes);
   return wyl_fact_graph_restore_darwin_post_publish_shape_open
            (&f->resolver, &f->graph, lease, operation_uuid, old_evidence,
              witness_restore_uuid, replacement, old_main, staged,
@@ -1954,58 +1970,72 @@ assert_shape_refuses_name (ShapeFixture *s, const gchar *name)
   assert_shape (s, WYRELOG_E_OK);
 }
 
+/* The namespace proof both entries share, run through s->entry. */
 static void
-test_restore_darwin_post_publish_shape (void)
+shape_suite (ShapeFixture *s)
 {
-  ShapeFixture s;
-  shape_fixture_init (&s);
-  ReplacementFixture *f = &s.fixture;
-  assert_shape (&s, WYRELOG_E_OK);
-  assert_shape (&s, WYRELOG_E_OK);
+  ReplacementFixture *f = &s->fixture;
+  assert_shape (s, WYRELOG_E_OK);
+  assert_shape (s, WYRELOG_E_OK);
 
   /* Argument shape. */
   WylFactArtifactInventoryIdentity bad = f->staged;
-  g_assert_cmpint (shape_open_with (&s, NULL, &f->old_evidence,
+  g_assert_cmpint (shape_open_with (s, NULL, &f->old_evidence,
       replacement_uuid, &f->old_main, &f->staged, f->logical_bytes), ==,
       WYRELOG_E_INVALID);
-  g_assert_cmpint (shape_open_with (&s, s.lease, NULL, replacement_uuid,
+  g_assert_cmpint (shape_open_with (s, s->lease, NULL, replacement_uuid,
       &f->old_main, &f->staged, f->logical_bytes), ==, WYRELOG_E_INVALID);
-  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+  g_assert_cmpint (shape_open_with (s, s->lease, &f->old_evidence,
       replacement_uuid, &f->old_main, &f->old_main, f->logical_bytes), ==,
       WYRELOG_E_INVALID);
-  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
-      operation_uuid, &f->old_main, &f->staged, f->logical_bytes), ==,
+  /* Only the graph entry takes a replacement: absent, the old operation's
+   * own or non-canonical. */
+  if (s->entry == SHAPE_ENTRY_GRAPH) {
+    g_assert_cmpint (shape_open_with (s, s->lease, &f->old_evidence, NULL,
+        &f->old_main, &f->staged, f->logical_bytes), ==, WYRELOG_E_INVALID);
+    g_assert_cmpint (shape_open_with (s, s->lease, &f->old_evidence,
+        operation_uuid, &f->old_main, &f->staged, f->logical_bytes), ==,
+        WYRELOG_E_INVALID);
+    g_assert_cmpint (shape_open_with (s, s->lease, &f->old_evidence,
+        "01890f47-3c4b-4cc2-b8c4-dc0c0c07054a", &f->old_main, &f->staged,
+        f->logical_bytes), ==, WYRELOG_E_INVALID);
+  }
+  /* No restore UUID, so no stage or rollback name to derive. */
+  g_assert_cmpint (s->entry == SHAPE_ENTRY_UNRESERVED
+      ? wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+        (&f->resolver, &f->graph, s->lease, operation_uuid, &f->old_evidence,
+      NULL, &f->old_main, &f->staged, f->logical_bytes)
+      : wyl_fact_graph_restore_darwin_post_publish_shape_open (&f->resolver,
+      &f->graph, s->lease, operation_uuid, &f->old_evidence, NULL,
+      replacement_uuid, &f->old_main, &f->staged, f->logical_bytes), ==,
       WYRELOG_E_INVALID);
-  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
-      "01890f47-3c4b-4cc2-b8c4-dc0c0c07054a", &f->old_main, &f->staged,
-      f->logical_bytes), ==, WYRELOG_E_INVALID);
   bad.object = 0;
-  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+  g_assert_cmpint (shape_open_with (s, s->lease, &f->old_evidence,
       replacement_uuid, &f->old_main, &bad, f->logical_bytes), ==,
       WYRELOG_E_INVALID);
 
   /* At most the lock besides the two mains, one-link 0600 and owned. */
-  shape_write (&s, "facts.duckdb.lock", "", 0, 0600);
-  assert_shape (&s, WYRELOG_E_OK);
+  shape_write (s, "facts.duckdb.lock", "", 0, 0600);
+  assert_shape (s, WYRELOG_E_OK);
   g_assert_cmpint (fchmodat (f->graph.graph_fd, "facts.duckdb.lock", 0644,
       AT_SYMLINK_NOFOLLOW), ==, 0);
-  assert_shape (&s, WYRELOG_E_POLICY);
+  assert_shape (s, WYRELOG_E_POLICY);
   g_assert_cmpint (fchmodat (f->graph.graph_fd, "facts.duckdb.lock", 0600,
       AT_SYMLINK_NOFOLLOW), ==, 0);
-  assert_shape (&s, WYRELOG_E_OK);
+  assert_shape (s, WYRELOG_E_OK);
   /* A second link to the lock outside the directory: only the inventory
    * sees that one. */
   g_assert_cmpint (linkat (f->graph.graph_fd, "facts.duckdb.lock", AT_FDCWD,
-      s.outside, 0), ==, 0);
-  assert_shape (&s, WYRELOG_E_POLICY);
-  g_assert_cmpint (g_unlink (s.outside), ==, 0);
-  assert_shape (&s, WYRELOG_E_OK);
+      s->outside, 0), ==, 0);
+  assert_shape (s, WYRELOG_E_POLICY);
+  g_assert_cmpint (g_unlink (s->outside), ==, 0);
+  assert_shape (s, WYRELOG_E_OK);
   replacement_unlink (f, "facts.duckdb.lock");
   g_assert_cmpint (linkat (f->graph.graph_fd, "facts.duckdb",
       f->graph.graph_fd, "facts.duckdb.lock", 0), ==, 0);
-  assert_shape (&s, WYRELOG_E_POLICY);
+  assert_shape (s, WYRELOG_E_POLICY);
   replacement_unlink (f, "facts.duckdb.lock");
-  assert_shape (&s, WYRELOG_E_OK);
+  assert_shape (s, WYRELOG_E_OK);
 
   /* Every other name: a sidecar, the restore stage and both provisioning
    * legacy names. */
@@ -2013,46 +2043,46 @@ test_restore_darwin_post_publish_shape (void)
           witness_restore_uuid);
   g_autofree gchar *old_legacy = g_strdup_printf ("provision-%s.sqlite",
           operation_uuid);
-  assert_shape_refuses_name (&s, "facts.duckdb.wal");
-  assert_shape_refuses_name (&s, stage);
-  assert_shape_refuses_name (&s, f->legacy);
-  assert_shape_refuses_name (&s, old_legacy);
+  assert_shape_refuses_name (s, "facts.duckdb.wal");
+  assert_shape_refuses_name (s, stage);
+  assert_shape_refuses_name (s, f->legacy);
+  assert_shape_refuses_name (s, old_legacy);
 
   /* The new main: absent, or a same-bytes object on a new inode. */
-  shape_park (&s, "facts.duckdb");
-  assert_shape (&s, WYRELOG_E_POLICY);
+  shape_park (s, "facts.duckdb");
+  assert_shape (s, WYRELOG_E_POLICY);
   (void) replacement_write_file (f, "facts.duckdb");
-  assert_shape (&s, WYRELOG_E_POLICY);
+  assert_shape (s, WYRELOG_E_POLICY);
   replacement_unlink (f, "facts.duckdb");
-  shape_unpark (&s, "facts.duckdb");
-  assert_shape (&s, WYRELOG_E_OK);
+  shape_unpark (s, "facts.duckdb");
+  assert_shape (s, WYRELOG_E_OK);
 
   /* The old main: a same-bytes object at the rollback name, or absent.
    * The witness reports the absence as such; the commit authority maps it
    * to a refusal. */
-  shape_park (&s, f->rollback);
-  shape_write (&s, f->rollback, "provisioned", 11, 0600);
-  assert_shape (&s, WYRELOG_E_POLICY);
+  shape_park (s, f->rollback);
+  shape_write (s, f->rollback, "provisioned", 11, 0600);
+  assert_shape (s, WYRELOG_E_POLICY);
   replacement_unlink (f, f->rollback);
-  assert_shape (&s, WYRELOG_E_NOT_FOUND);
-  shape_unpark (&s, f->rollback);
-  assert_shape (&s, WYRELOG_E_OK);
+  assert_shape (s, WYRELOG_E_NOT_FOUND);
+  shape_unpark (s, f->rollback);
+  assert_shape (s, WYRELOG_E_OK);
 
   /* Pins: old evidence naming another volume, the new main's device and
    * its logical size. */
   WylFactGraphDarwinOperationEvidence flipped = f->old_evidence;
   flipped.bytes[24] ^= 0xffu;
-  g_assert_cmpint (shape_open_with (&s, s.lease, &flipped, replacement_uuid,
+  g_assert_cmpint (shape_open_with (s, s->lease, &flipped, replacement_uuid,
       &f->old_main, &f->staged, f->logical_bytes), ==, WYRELOG_E_POLICY);
   WylFactArtifactInventoryIdentity shifted = f->staged;
   shifted.domain ^= 1;
-  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+  g_assert_cmpint (shape_open_with (s, s->lease, &f->old_evidence,
       replacement_uuid, &f->old_main, &shifted, f->logical_bytes), ==,
       WYRELOG_E_POLICY);
-  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+  g_assert_cmpint (shape_open_with (s, s->lease, &f->old_evidence,
       replacement_uuid, &f->old_main, &f->staged, f->logical_bytes + 1), ==,
       WYRELOG_E_POLICY);
-  assert_shape (&s, WYRELOG_E_OK);
+  assert_shape (s, WYRELOG_E_OK);
 
   /* Read-only throughout: the mains kept their objects and bytes. */
   struct stat status;
@@ -2065,6 +2095,88 @@ test_restore_darwin_post_publish_shape (void)
   WylFactGraphDarwinOperationEvidence evidence = { 0 };
   g_assert_cmpint (replacement_capture (f, &f->staged, f->logical_bytes,
       f->checksum, &evidence), ==, WYRELOG_E_OK);
+}
+
+static void
+test_restore_darwin_post_publish_shape (void)
+{
+  ShapeFixture s;
+  shape_fixture_init (&s);
+  shape_suite (&s);
+  shape_fixture_clear (&s);
+}
+
+/* The RETAINED_ROLLBACK witness on its own, as the shape opens it, to tell
+ * which of the shape's two proofs refuses a name. */
+static wyrelog_error_t
+shape_witness_open (ShapeFixture *s)
+{
+  ReplacementFixture *f = &s->fixture;
+  WylFactGraphProvisionedRestoreWitness *witness = NULL;
+  wyrelog_error_t rc =
+      wyl_fact_graph_provisioned_restore_witness_open_with_evidence
+        (&f->graph, operation_uuid, &f->old_evidence, witness_restore_uuid,
+          &f->old_main, WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK,
+          &witness);
+  if (witness != NULL)
+    wyl_fact_graph_provisioned_restore_witness_free (witness);
+  return rc;
+}
+
+/* A legacy name and which proof refuses it: the witness alone, or the
+ * closed inventory after the witness has accepted the namespace. */
+static void
+assert_shape_refuses_legacy (ShapeFixture *s, const gchar *name,
+    gboolean witness_refuses)
+{
+  g_test_message ("legacy name %s", name);
+  shape_write (s, name, "x", 1, 0600);
+  g_assert_cmpint (shape_witness_open (s), ==,
+      witness_refuses ? WYRELOG_E_POLICY : WYRELOG_E_OK);
+  assert_shape (s, WYRELOG_E_POLICY);
+  replacement_unlink (&s->fixture, name);
+  g_assert_cmpint (shape_witness_open (s), ==, WYRELOG_E_OK);
+  assert_shape (s, WYRELOG_E_OK);
+}
+
+/* The tenant form (#1303 U6-4a): the same namespace proof before any
+ * replacement is reserved, so every provision-*.sqlite name is foreign. */
+static void
+test_restore_darwin_unreserved_post_publish_shape (void)
+{
+  ShapeFixture s;
+  shape_fixture_init (&s);
+  s.entry = SHAPE_ENTRY_UNRESERVED;
+  ReplacementFixture *f = &s.fixture;
+  shape_suite (&s);
+
+  /* The old operation's legacy name is the witness's refusal; any other
+   * provision-*.sqlite, the would-be replacement's among them, is the
+   * inventory's. */
+  g_autofree gchar *old_legacy = g_strdup_printf ("provision-%s.sqlite",
+          operation_uuid);
+  /* A canonical UUID no fixture provisions or reserves. */
+  static const gchar foreign[] =
+      "provision-01890f47-3c4b-7cc2-b8c4-dc0c0c07054e.sqlite";
+  assert_shape_refuses_legacy (&s, old_legacy, TRUE);
+  assert_shape_refuses_legacy (&s, foreign, FALSE);
+  assert_shape_refuses_legacy (&s, f->legacy, FALSE);
+
+  /* The old provisioning UUID still derives the witness's legacy name:
+   * absent or non-canonical is INVALID.  That every INVALID precedes the
+   * first filesystem access is the guard's ordering rule
+   * (E_DARWIN_UNRESERVED_SHAPE in tests/test-darwin-restore-bind-wiring.py),
+   * not something these calls can observe. */
+  static const gchar *bad_old[] = {
+    NULL, "01890F47-3C4B-7CC2-B8C4-DC0C0C070544", "not-a-uuid",
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (bad_old); i++)
+    g_assert_cmpint
+      (wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+          (&f->resolver, &f->graph, s.lease, bad_old[i], &f->old_evidence,
+        witness_restore_uuid, &f->old_main, &f->staged, f->logical_bytes),
+        ==, WYRELOG_E_INVALID);
+  assert_shape (&s, WYRELOG_E_OK);
   shape_fixture_clear (&s);
 }
 
@@ -2637,6 +2749,9 @@ main (int argc, char **argv)
   g_test_add_func (
     "/fact/macos-object-identity/restore-darwin-post-publish-shape",
     test_restore_darwin_post_publish_shape);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-unreserved-post-publish-shape",
+    test_restore_darwin_unreserved_post_publish_shape);
   g_test_add_func (
     "/fact/macos-object-identity/restore-darwin-selected-cleanup-shape",
     test_restore_darwin_selected_cleanup_shape);
