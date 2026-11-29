@@ -666,6 +666,22 @@ discriminator Linux takes from its companion link. Every locator refusal
 after `SYNC_PUBLISH_DIR`, absence and busy included, is a policy refusal:
 an operator wedge, never a retry.
 
+A tenant restore has to prove the same published namespace before any
+replacement exists: a v5 tenant journal reaches `PUBLISHED` and
+`PUBLISHED_DURABLE` with no replacement UUID, which only reservation assigns.
+`wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open` (#1303
+U6-4a) runs the graph shape's own core, `darwin_post_publish_namespace`,
+without one. The replacement UUID was never part of the proof: the graph
+shape uses it only to refuse a replacement equal to the old operation, and
+the closed inventory admits `facts.duckdb`, the rollback name and the lock
+and nothing else, so every `provision-*.sqlite` name is refused whatever its
+UUID. With no replacement the restore witness refuses the old operation's
+legacy name and the inventory every other one. The graph entry still refuses
+a missing replacement UUID, so its callers' argument check is unchanged, and
+the guard rule `E_DARWIN_UNRESERVED_SHAPE` keeps both entries on that one
+core, so the unreserved entry cannot become a weaker copy of the inventory.
+No commit step calls it yet.
+
 The macOS selection step takes a `companion_synced` replacement row to
 `selected_pending_cleanup`. Under the root writer lease and quiescence it
 refuses a row without evidence before it reads the old evidence, the

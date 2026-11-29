@@ -528,6 +528,26 @@ wyrelog_error_t wyl_fact_graph_restore_darwin_post_publish_shape_open
     const WylFactArtifactInventoryIdentity *expected_old_main,
     const WylFactArtifactInventoryIdentity *expected_new_main,
     guint64 logical_bytes);
+/* The same namespace proof before any replacement is reserved, for a tenant
+ * restore at PUBLISHED or PUBLISHED_DURABLE (ADR 0006, "Restore replacement
+ * evidence").  `facts.duckdb` is expected_new_main by device and inode with
+ * logical_bytes as its size; the rollback name is expected_old_main, proved
+ * by the old ACTIVE record's evidence through the RETAINED_ROLLBACK witness;
+ * at most `facts.duckdb.lock` besides them, and nothing else.  With no
+ * replacement there is no legacy name to admit: the witness refuses the old
+ * operation's, the closed inventory every other `provision-*.sqlite` name
+ * and the restore stage.  Read-only; no witness or descriptor escapes.
+ * POLICY, NOT_FOUND, BUSY and INVALID are refusals for the caller to map;
+ * IO and NOMEM pass through. */
+wyrelog_error_t
+wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *old_provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *old_evidence,
+    const gchar *restore_uuid,
+    const WylFactArtifactInventoryIdentity *expected_old_main,
+    const WylFactArtifactInventoryIdentity *expected_new_main,
+    guint64 logical_bytes);
 #endif
 /* Post-publication read-only proof. The old ACTIVE companion and rollback
  * still bind the old inode; the replacement companion and new main bind a

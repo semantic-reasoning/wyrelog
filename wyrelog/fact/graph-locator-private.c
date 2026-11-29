@@ -3090,10 +3090,15 @@ darwin_post_publish_inventory (WylFactGraphDirectory *directory,
   return rc;
 }
 
-wyrelog_error_t
-wyl_fact_graph_restore_darwin_post_publish_shape_open
-  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
-    WylFactRootWriterLease *lease, const gchar *old_provisioning_uuid,
+/* The post-publication namespace proof both public shapes share.  A NULL
+ * replacement_uuid means none is reserved yet: new_legacy stays NULL, so
+ * the legacy-name comparison cannot match, and the closed inventory still
+ * refuses every `provision-*.sqlite` name.  Every INVALID check precedes
+ * the first filesystem access. */
+static wyrelog_error_t
+darwin_post_publish_namespace (WylFactGraphResolver *resolver,
+    WylFactGraphDirectory *directory, WylFactRootWriterLease *lease,
+    const gchar *old_provisioning_uuid,
     const WylFactGraphDarwinOperationEvidence *old_evidence,
     const gchar *restore_uuid, const gchar *replacement_uuid,
     const WylFactArtifactInventoryIdentity *expected_old_main,
@@ -3109,7 +3114,7 @@ wyl_fact_graph_restore_darwin_post_publish_shape_open
   WylFactArtifactTransitionNames names = { 0 };
   wyrelog_error_t rc = provisioning_stage_name_from_operation
         (old_provisioning_uuid, &old_legacy);
-  if (rc == WYRELOG_E_OK)
+  if (rc == WYRELOG_E_OK && replacement_uuid != NULL)
     rc = provisioning_stage_name_from_operation (replacement_uuid,
             &new_legacy);
   if (rc == WYRELOG_E_OK)
@@ -3143,6 +3148,39 @@ wyl_fact_graph_restore_darwin_post_publish_shape_open
             directory);
   wyl_fact_artifact_transition_names_clear (&names);
   return rc;
+}
+
+wyrelog_error_t
+wyl_fact_graph_restore_darwin_post_publish_shape_open
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *old_provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *old_evidence,
+    const gchar *restore_uuid, const gchar *replacement_uuid,
+    const WylFactArtifactInventoryIdentity *expected_old_main,
+    const WylFactArtifactInventoryIdentity *expected_new_main,
+    guint64 logical_bytes)
+{
+  if (replacement_uuid == NULL)
+    return WYRELOG_E_INVALID;
+  return darwin_post_publish_namespace (resolver, directory, lease,
+             old_provisioning_uuid, old_evidence, restore_uuid,
+             replacement_uuid, expected_old_main, expected_new_main,
+             logical_bytes);
+}
+
+wyrelog_error_t
+wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *old_provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *old_evidence,
+    const gchar *restore_uuid,
+    const WylFactArtifactInventoryIdentity *expected_old_main,
+    const WylFactArtifactInventoryIdentity *expected_new_main,
+    guint64 logical_bytes)
+{
+  return darwin_post_publish_namespace (resolver, directory, lease,
+             old_provisioning_uuid, old_evidence, restore_uuid, NULL,
+             expected_old_main, expected_new_main, logical_bytes);
 }
 
 wyrelog_error_t
