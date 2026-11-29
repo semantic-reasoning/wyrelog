@@ -523,9 +523,9 @@ if get_option('enable_fact_store').allowed() and \
   # The macOS tenant RETAIN and rollback-side syncs (#1303 U6-3), one child
   # component of the suite above, which excludes it, so each step's cases
   # stay inside one -r prefix and one TAP plan.  34 cases: 79.2 seconds
-  # alone on one Apple M2 Max, and 135.6 seconds inside the full run there
-  # at 33, where the suite above took 103.2; neither CI duration has been
-  # measured yet.
+  # alone on one Apple M2 Max, and 155.9 seconds inside the full run there
+  # at #1303 U6-4b, where the suite above took 112.0; neither CI duration
+  # has been measured yet.
   test('fact-offline-restore-macos-tenant-retain', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant/retain'],
     protocol : 'tap',

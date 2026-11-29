@@ -579,9 +579,13 @@ at `RETAIN` can never retain. Only a direct library caller can reach it;
 the windows are pre-existing and platform-neutral, and #1577 tracks the
 wedge. It persists through every later step: a graph publishes only after
 its own rollback-file sync, so a sibling still at `RETAIN` stays wedged
-once another graph has published. #1577's fix, which has
-`SYNC_ROLLBACK_FILE` wait until every sibling has reached phase 2, closes
-it at every step.
+once another graph has published. The same asymmetry wedges a sibling
+still at `SYNC_ROLLBACK_FILE` once another graph has run
+`SYNC_RETAIN_DIR`, and one still at `SYNC_RETAIN_DIR` once another has
+run `PUBLISH`, so having `SYNC_ROLLBACK_FILE` wait until every sibling
+has reached phase 2 is not enough. #1577 records the rule that closes
+every case: a step may run only once every sibling has reached that
+step's phase, the order the dispatchers already take.
 
 At U6-3 `tenant_commit_step_run` refused on macOS only `PUBLISH` and
 `SYNC_PUBLISH_DIR`, whose effects still reached a name-only execute and the
