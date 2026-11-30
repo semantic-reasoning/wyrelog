@@ -1182,6 +1182,60 @@ physical_graph_charge (wyl_policy_store_t *store, const gchar *graph_id)
 }
 #endif
 
+/* A tenant restore's replacement rows fence graph creation for that tenant
+ * (#1569); the route answers the retryable 503 a graph seal uses for BUSY,
+ * not 500.  The row is planted with its owner guard and foreign keys off,
+ * then removed, and both guards are re-created from their saved SQL. */
+static void
+check_graph_create_tenant_restore_fence (WylHandle *handle,
+    SoupSession *session, const gchar *base_url, const gchar *token)
+{
+  wyl_policy_store_t *store = wyl_handle_get_policy_store (handle);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  tsv_post (session, base_url, token, "/graphs/create",
+      "tenant=__wr_default&graph=fence_seed&" FACT_GUARD, "", 0, 200,
+      "\"created\":true");
+  g_autofree gchar *guards = NULL;
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (db,
+      "SELECT group_concat(sql || ';','') FROM sqlite_master WHERE name IN("
+      "'fact_tenant_restore_replacement_insert_guard',"
+      "'fact_tenant_restore_replacement_delete_guard');", -1, &stmt, NULL),
+      ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  guards = g_strdup ((const gchar *) sqlite3_column_text (stmt, 0));
+  sqlite3_finalize (stmt);
+  g_assert_nonnull (guards);
+  g_assert_cmpint (sqlite3_exec (db,
+      "PRAGMA foreign_keys=OFF;"
+      "DROP TRIGGER fact_tenant_restore_replacement_insert_guard;"
+      "INSERT INTO fact_tenant_restore_replacements("
+      "restore_operation_uuid,tenant_id,graph_id,replacement_uuid,"
+      "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,created_at,updated_at) VALUES("
+      "'00000000-0000-7000-8000-000000000201','__wr_default','fence_seed',"
+      "'00000000-0000-7000-8000-000000000202',"
+      "'00000000-0000-7000-8000-000000000203',"
+      "'00000000-0000-7000-8000-000000000204',1,1,1,0,1,"
+      "'provision-00000000-0000-7000-8000-000000000202.sqlite',"
+      "'verified',unixepoch(),unixepoch());"
+      "PRAGMA foreign_keys=ON;", NULL, NULL, NULL), ==, SQLITE_OK);
+  tsv_post (session, base_url, token, "/graphs/create",
+      "tenant=__wr_default&graph=fence_late&" FACT_GUARD, "", 0, 503,
+      "\"graph_mutation_unavailable\"");
+  g_assert_cmpint (sqlite3_exec (db,
+      "DROP TRIGGER fact_tenant_restore_replacement_delete_guard;"
+      "DELETE FROM fact_tenant_restore_replacements;", NULL, NULL, NULL),
+      ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_exec (db, guards, NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  tsv_post (session, base_url, token, "/graphs/create",
+      "tenant=__wr_default&graph=fence_late&" FACT_GUARD, "", 0, 200,
+      "\"created\":true");
+}
+
 static void
 check_tsv_fidelity (WylHandle *handle, SoupSession *session, const gchar *base_url,
     const gchar *token, const gchar *root)
@@ -2960,6 +3014,8 @@ check_fact_http_contract (WylHandle *handle, SoupServer *server,
   g_autofree gchar *body = NULL;
   gint rc = 0;
   check_tsv_fidelity (handle, session, base_url, admin_token, fact_root);
+  check_graph_create_tenant_restore_fence (handle, session, base_url,
+      admin_token);
   check_schema_status (session, base_url, admin_token, deny_token);
 
   g_autofree gchar *graphs_query = g_strdup_printf ("tenant=%s&%s",

@@ -21665,6 +21665,32 @@ fact_graph_existing_resume_compatible (wyl_policy_store_t *store,
   return rc;
 }
 
+/* A tenant restore holds fact_tenant_restore_replacements rows from its
+ * selection until its terminal receipt deletes them.  Its published proof
+ * counts the tenant's graphs against the journal, and so does the store's
+ * own reopen, so a graph created in that window would wedge both (#1569).
+ * Before promotion the tenant is sealed and creation already refuses; graph
+ * scope terminalizes inside its promotion, so only this table is read. */
+static wyrelog_error_t
+fact_graph_create_tenant_restore_fence (wyl_policy_store_t *store,
+    const gchar *tenant_id)
+{
+  sqlite3_stmt *stmt = NULL;
+  wyrelog_error_t rc = prepare_stmt (store->db,
+          "SELECT EXISTS(SELECT 1 FROM main.fact_tenant_restore_replacements "
+          "WHERE tenant_id=?1);", &stmt);
+  if (rc == WYRELOG_E_OK)
+    rc = bind_text (stmt, 1, tenant_id);
+  if (rc == WYRELOG_E_OK) {
+    if (sqlite3_step (stmt) != SQLITE_ROW)
+      rc = WYRELOG_E_IO;
+    else if (sqlite3_column_int (stmt, 0) != 0)
+      rc = WYRELOG_E_BUSY;
+  }
+  sqlite3_finalize (stmt);
+  return rc;
+}
+
 static wyrelog_error_t
 policy_store_create_fact_graph_internal (wyl_policy_store_t *store,
     const wyl_policy_fact_graph_create_options_t *opts,
@@ -21698,6 +21724,9 @@ policy_store_create_fact_graph_internal (wyl_policy_store_t *store,
     return rc;
   if (!tenant_active)
     return WYRELOG_E_POLICY;
+  rc = fact_graph_create_tenant_restore_fence (store, opts->tenant_id);
+  if (rc != WYRELOG_E_OK)
+    return rc;
 
   g_autofree gchar *storage_path = NULL;
   g_autofree gchar *storage_uri = NULL;
@@ -25658,6 +25687,9 @@ policy_store_create_fact_graph_provisioning_internal (wyl_policy_store_t *store,
     return rc;
   if (!tenant_active)
     return WYRELOG_E_POLICY;
+  rc = fact_graph_create_tenant_restore_fence (store, opts->tenant_id);
+  if (rc != WYRELOG_E_OK)
+    return rc;
 
   gboolean graph_exists = FALSE;
   gboolean graph_sealed = FALSE;
