@@ -1525,17 +1525,24 @@ wyl_fact_graph_runtime_manager_set_forget_state
 }
 
 static wyrelog_error_t
-set_admission (WylFactGraphRuntimeManager *manager,
+set_admission_full (WylFactGraphRuntimeManager *manager,
     const WylFactGraphKey *key, WylFactGraphAdmission admission,
+    gboolean mint_closed, gboolean *out_minted,
     WylFactGraphAdmission *out_previous_admission,
     guint64 *out_admission_generation)
 {
   WylFactGraphRuntimeEntry *entry = NULL;
-  /* mint_as = NULL for the same reason set_forget_state uses it: this acts on
-   * a graph the runtime already holds and must never fabricate one.  A key
-   * the runtime has never seen is NOT_FOUND, not a closed graph -- closing
-   * something that does not exist would report a barrier nothing enforces. */
-  wyrelog_error_t rc = manager_lookup_entry (manager, key, NULL, &entry);
+  /* Without mint_closed this acts on a graph the runtime already holds and
+   * must never fabricate one, for the same reason set_forget_state does: a
+   * key the runtime has never seen is NOT_FOUND, not a closed graph, and
+   * closing something that does not exist would report a barrier nothing
+   * enforces.  The single exception is the seal's close (#1569): there the
+   * minted CLOSED entry is the barrier, because refresh never overrides an
+   * existing entry's admission, so it refuses a later build from a policy
+   * snapshot taken before the seal. */
+  static const WylFactGraphAdmission closed = WYL_FACT_GRAPH_ADMISSION_CLOSED;
+  wyrelog_error_t rc = manager_lookup_entry_full (manager, key,
+          mint_closed ? &closed : NULL, &entry, out_minted);
   if (rc != WYRELOG_E_OK)
     return rc;
   runtime_state_lock (entry);
@@ -1588,6 +1595,27 @@ set_admission (WylFactGraphRuntimeManager *manager,
   runtime_state_unlock (entry);
   runtime_entry_unref (entry);
   return rc;
+}
+
+static wyrelog_error_t
+set_admission (WylFactGraphRuntimeManager *manager,
+    const WylFactGraphKey *key, WylFactGraphAdmission admission,
+    WylFactGraphAdmission *out_previous_admission,
+    guint64 *out_admission_generation)
+{
+  return set_admission_full (manager, key, admission, FALSE, NULL,
+             out_previous_admission, out_admission_generation);
+}
+
+wyrelog_error_t
+wyl_fact_graph_runtime_manager_close_admission_or_mint
+  (WylFactGraphRuntimeManager *manager, const WylFactGraphKey *key,
+    gboolean *out_minted)
+{
+  if (out_minted != NULL)
+    *out_minted = FALSE;
+  return set_admission_full (manager, key, WYL_FACT_GRAPH_ADMISSION_CLOSED,
+             TRUE, out_minted, NULL, NULL);
 }
 
 wyrelog_error_t

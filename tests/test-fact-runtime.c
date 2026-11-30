@@ -1051,6 +1051,85 @@ test_restore_quiescence_mints_closed_without_engine (void)
   wyl_fact_graph_key_clear (&key);
 }
 
+/* A seal that finds no runtime entry closes admission by minting one
+ * CLOSED (#1569), so a later refresh built from a stale unsealed snapshot
+ * finds the closed entry and is refused instead of minting an OPEN one.
+ * Plain close_admission keeps its contract: it never fabricates an entry. */
+static void
+test_close_admission_or_mint (void)
+{
+  g_autoptr (WylFactGraphRuntimeManager) manager = new_manager ();
+  WylFactGraphKey key = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "sealed"),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_close_admission (manager,
+      &key), ==, WYRELOG_E_NOT_FOUND);
+  WylFactGraphRuntimeStatus status = { 0 };
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (manager, &key,
+      &status), ==, WYRELOG_E_NOT_FOUND);
+
+  gboolean minted = FALSE;
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_close_admission_or_mint
+        (manager, &key, &minted), ==, WYRELOG_E_OK);
+  g_assert_true (minted);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (manager, &key,
+      &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_EMPTY);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+  g_assert_false (status.queryable);
+  g_assert_cmpuint (status.operation_generation, ==, 0);
+  g_assert_cmpuint (status.engine_generation, ==, 0);
+  wyl_fact_graph_runtime_status_clear (&status);
+
+  /* The minted entry bars a later plain refresh. */
+  BuildSpec spec = { .marker = 401 };
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_refresh (manager, &key,
+      build_marker_engine, &spec, NULL), ==, WYRELOG_E_BUSY);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (manager, &key,
+      &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+  g_assert_false (status.queryable);
+  wyl_fact_graph_runtime_status_clear (&status);
+
+  /* A second call finds the entry and mints nothing. */
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_close_admission_or_mint
+        (manager, &key, &minted), ==, WYRELOG_E_OK);
+  g_assert_false (minted);
+
+  /* The restore mechanism still accepts the minted entry. */
+  WylFactGraphQuiescenceToken *token = NULL;
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_quiesce_missing_closed
+        (manager, &key, 0, &token), ==, WYRELOG_E_OK);
+  wyl_fact_graph_quiescence_token_release (token);
+
+  /* On an existing OPEN entry it is a plain close. */
+  WylFactGraphKey open = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&open, "tenant-a", "open"),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_refresh (manager, &open,
+      build_marker_engine, &spec, NULL), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_close_admission_or_mint
+        (manager, &open, &minted), ==, WYRELOG_E_OK);
+  g_assert_false (minted);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (manager, &open,
+      &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_READY);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+  wyl_fact_graph_runtime_status_clear (&status);
+
+  wyl_fact_graph_runtime_manager_shutdown (manager);
+  WylFactGraphKey late = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&late, "tenant-a", "late"),
+      ==, WYRELOG_E_OK);
+  minted = TRUE;
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_close_admission_or_mint
+        (manager, &late, &minted), ==, WYRELOG_E_BUSY);
+  g_assert_false (minted);
+  wyl_fact_graph_key_clear (&late);
+  wyl_fact_graph_key_clear (&open);
+  wyl_fact_graph_key_clear (&key);
+}
+
 typedef struct
 {
   WylFactGraphSnapshot *snapshot;
@@ -3496,6 +3575,8 @@ main (int argc, char **argv)
       test_quiescence_refuses_inflight_publication);
   g_test_add_func ("/fact-runtime/restore-quiescence-mints-closed",
       test_restore_quiescence_mints_closed_without_engine);
+  g_test_add_func ("/fact-runtime/close-admission-or-mint",
+      test_close_admission_or_mint);
   g_test_add_func ("/fact-runtime/drain-waits-for-admitted-engine-call",
       test_drain_waits_for_admitted_engine_call);
   g_test_add_func ("/fact-runtime/drain-refusals-and-shutdown-wake",
