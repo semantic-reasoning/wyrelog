@@ -195,7 +195,7 @@ the restore unable to finish. Run `resume` to completion, then create the
 graph. A tenant seal is refused as busy for the same window, until
 `resume` completes.
 
-A graph you seal while the restore is `COMMITTING` stays sealed: `resume`
+A graph you seal after promotion stays sealed: `resume`
 finishes over it without unsealing it, records it as `sealed` in the
 terminal history, and leaves its runtime closed until you unseal it or the
 daemon restarts. Unseal it when you are ready (#1569).
