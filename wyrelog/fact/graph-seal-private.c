@@ -145,15 +145,28 @@ wyl_fact_graph_seal (wyl_policy_store_t *policy,
     return WYRELOG_E_NOT_FOUND;
   }
 
-  /* S2.  Deny new work.  NOT_FOUND is not a failure: the runtime holds no
-   * entry, so nothing can be admitted through it and the durable bit alone
-   * carries the barrier until the next boot materializes one. */
-  rc = wyl_fact_graph_runtime_manager_close_admission (manager, &key);
-  gboolean barrier = rc == WYRELOG_E_OK;
-  if (rc != WYRELOG_E_OK && rc != WYRELOG_E_NOT_FOUND) {
+  /* S2.  Deny new work.  When the runtime holds no entry the close mints
+   * one CLOSED (#1569).  The durable bit alone is not a barrier: a refresh
+   * builds from the policy it read before this seal and nothing re-reads the
+   * seal at publication, so a refresh that reached the runtime after S2
+   * used to mint an OPEN entry on a durably sealed graph.  Refresh never
+   * overrides an existing entry's admission, so the minted entry refuses it.
+   *
+   * BUSY with an entry minted means another owner -- a restore quiescence
+   * or a publication -- claimed the fresh entry between the mint and the
+   * close.  That owner expects it CLOSED and manages its admission, so the
+   * entry is left as it is and the seal answers BUSY without reopening.
+   * Argued, not proved: only a second thread reaches this window. */
+  rc = wyl_fact_graph_runtime_manager_close_admission_or_mint (manager, &key,
+          NULL);
+  if (rc != WYRELOG_E_OK) {
     wyl_fact_graph_key_clear (&key);
     return rc;
   }
+  /* S2 now always leaves an entry it closed, so S3 drains it and S5 evicts
+   * it, minted or not; an evicted entry stays CLOSED in the map, which is
+   * what keeps refusing a later refresh. */
+  gboolean barrier = TRUE;
 
   /* S3.  Wait for work admitted before the close.  A timeout aborts and
    * reopens, so the caller may retry from the top; the drain's filled status

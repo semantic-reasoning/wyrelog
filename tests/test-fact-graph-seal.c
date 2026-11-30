@@ -1240,6 +1240,31 @@ seal_fixture_init (SealFixture *fixture, const gchar *template_name)
   g_assert_cmpuint (summary.graphs_loaded, ==, 1);
 }
 
+/* An authority-classified sealable graph the runtime has never held: no
+ * boot replay has run and no mutation has refreshed it (#1569).  It is
+ * classified because boot replay is what would classify a legacy graph,
+ * and an unclassified one cannot be unsealed. */
+static void
+seal_fixture_init_without_entry (SealFixture *fixture,
+    const gchar *template_name)
+{
+  g_autoptr (GError) error = NULL;
+  fixture->root = wyl_test_make_secure_fact_root (template_name, &error);
+  g_assert_nonnull (fixture->root);
+  g_autofree gchar *policy_path = g_build_filename (fixture->root,
+          "policy.db", NULL);
+  g_assert_cmpint (wyl_policy_store_open (policy_path, &fixture->policy), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (fixture->policy), ==,
+      WYRELOG_E_OK);
+  create_authority_graph_with_schema (fixture->policy, fixture->root,
+      "tenant-a", "orders");
+  materialize_graph_engine (fixture->policy, fixture->root, "tenant-a",
+      "orders");
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_new (&fixture->manager), ==,
+      WYRELOG_E_OK);
+}
+
 static void
 seal_fixture_clear (SealFixture *fixture)
 {
@@ -3158,6 +3183,280 @@ test_unseal_rejects_post_validation_canonical_metadata (gconstpointer data)
 
 #endif
 
+/* #1569: a refresh holds the graph's policy as it read it, and nothing
+ * re-reads the seal when the engine is published.  So a refresh that read
+ * the graph unsealed and reached the runtime after S2 used to mint an OPEN
+ * entry on a durably sealed graph whenever S2 had found no entry to close.
+ * The seal now mints a CLOSED entry at S2, and refresh never overrides an
+ * existing entry's admission. */
+typedef struct
+{
+  wyl_policy_store_t *policy;
+  const gchar *root;
+  WylFactGraphRuntimeManager *manager;
+  const wyl_policy_fact_graph_info_t *stale;
+  guint fired;
+  wyrelog_error_t refresh_rc;
+} SealWindowRefresh;
+
+static wyrelog_error_t
+seal_window_refresh (const gchar *phase, gpointer user_data)
+{
+  SealWindowRefresh *window = user_data;
+  if (g_strcmp0 (phase, WYL_FACT_GRAPH_SEAL_PHASE_DURABLE_WRITE) != 0)
+    return WYRELOG_E_OK;
+  window->fired++;
+  WylFactGraphRuntimeStatus status = { 0 };
+  window->refresh_rc = wyl_fact_replay_refresh_graph (window->policy,
+          window->root, window->stale, window->manager, &status);
+  wyl_fact_graph_runtime_status_clear (&status);
+  return WYRELOG_E_OK;
+}
+
+static void
+assert_graph_closed (WylFactGraphRuntimeManager *manager)
+{
+  WylFactGraphKey key = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "orders"),
+      ==, WYRELOG_E_OK);
+  WylFactGraphRuntimeStatus status = { 0 };
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (manager, &key,
+      &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+  g_assert_false (status.queryable);
+  wyl_fact_graph_runtime_status_clear (&status);
+  wyl_fact_graph_key_clear (&key);
+}
+
+static void
+test_seal_without_entry_bars_a_later_refresh (void)
+{
+  SealFixture fixture = { 0 };
+  seal_fixture_init_without_entry (&fixture, "wyl-graph-seal-noentry-XXXXXX");
+  GraphPathProbe path = { "tenant-a", "orders", NULL };
+  g_assert_cmpint (wyl_policy_store_foreach_fact_graph (fixture.policy,
+      "tenant-a", capture_graph_path_cb, &path), ==, WYRELOG_E_OK);
+  g_assert_nonnull (path.storage_path);
+  wyl_policy_fact_graph_info_t stale = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+    .storage_path = path.storage_path,
+    .schema_version = 1,
+  };
+
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+  };
+  WylFactGraphSealOutcome outcome = { 0 };
+  g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &info,
+      fixture.manager, -1, &outcome), ==, WYRELOG_E_OK);
+  g_assert_true (outcome.sealed_committed);
+  g_assert_true (outcome.runtime_barrier_established);
+  /* S5 evicts the minted entry like any other: CLOSED and EVICTED, so it
+   * stays out of status listings and still bars a refresh. */
+  g_assert_true (outcome.engine_evicted);
+  g_assert_cmpint (outcome.status.state, ==, WYL_FACT_GRAPH_RUNTIME_EVICTED);
+  wyl_fact_graph_seal_outcome_clear (&outcome);
+  assert_graph_closed (fixture.manager);
+
+  /* The refresh read the graph before the seal and arrives after it. */
+  WylFactGraphRuntimeStatus status = { 0 };
+  g_assert_cmpint (wyl_fact_replay_refresh_graph (fixture.policy,
+      fixture.root, &stale, fixture.manager, &status), ==, WYRELOG_E_BUSY);
+  wyl_fact_graph_runtime_status_clear (&status);
+  assert_graph_closed (fixture.manager);
+
+  /* A second seal finds the graph sealed and keeps it closed. */
+  g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &info,
+      fixture.manager, -1, &outcome), ==, WYRELOG_E_OK);
+  wyl_fact_graph_seal_outcome_clear (&outcome);
+  assert_graph_closed (fixture.manager);
+  g_free (path.storage_path);
+  seal_fixture_clear (&fixture);
+}
+
+static void
+test_seal_bars_a_refresh_inside_its_window (void)
+{
+  SealFixture fixture = { 0 };
+  seal_fixture_init_without_entry (&fixture, "wyl-graph-seal-window-XXXXXX");
+  GraphPathProbe path = { "tenant-a", "orders", NULL };
+  g_assert_cmpint (wyl_policy_store_foreach_fact_graph (fixture.policy,
+      "tenant-a", capture_graph_path_cb, &path), ==, WYRELOG_E_OK);
+  wyl_policy_fact_graph_info_t stale = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+    .storage_path = path.storage_path,
+    .schema_version = 1,
+  };
+  SealWindowRefresh window = {
+    .policy = fixture.policy,
+    .root = fixture.root,
+    .manager = fixture.manager,
+    .stale = &stale,
+    .refresh_rc = WYRELOG_E_INTERNAL,
+  };
+  wyl_fact_graph_seal_set_test_hook (seal_window_refresh, &window);
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+  };
+  WylFactGraphSealOutcome outcome = { 0 };
+  g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &info,
+      fixture.manager, -1, &outcome), ==, WYRELOG_E_OK);
+  wyl_fact_graph_seal_set_test_hook (NULL, NULL);
+  g_assert_cmpuint (window.fired, ==, 1);
+  g_assert_cmpint (window.refresh_rc, ==, WYRELOG_E_BUSY);
+  g_assert_true (outcome.sealed_committed);
+  wyl_fact_graph_seal_outcome_clear (&outcome);
+  assert_graph_closed (fixture.manager);
+  g_free (path.storage_path);
+  seal_fixture_clear (&fixture);
+}
+
+/* A write that never committed rolls back the entry the seal minted: it is
+ * reopened, OPEN and EMPTY, exactly what a later refresh would have
+ * minted.  admission OPEN is the zero value, so the get_status assert is
+ * what proves the entry exists. */
+static void
+test_seal_ambiguous_write_rolls_back_without_entry (void)
+{
+  SealFixture fixture = { 0 };
+  seal_fixture_init_without_entry (&fixture,
+      "wyl-graph-seal-noentry-ambig-XXXXXX");
+  SealPhaseFault fault = {
+    .fail_write = TRUE,
+    .fail_probe = FALSE,
+  };
+  wyl_fact_graph_seal_set_test_hook (seal_phase_fault, &fault);
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+  };
+  WylFactGraphSealOutcome outcome = { 0 };
+  g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &info,
+      fixture.manager, -1, &outcome), ==, WYRELOG_E_IO);
+  wyl_fact_graph_seal_set_test_hook (NULL, NULL);
+  g_assert_cmpuint (fault.write_seen, ==, 1);
+  g_assert_cmpuint (fault.probe_seen, ==, 1);
+  g_assert_false (outcome.sealed_committed);
+  g_assert_false (outcome.runtime_barrier_established);
+  g_assert_cmpint (outcome.status.admission, ==,
+      WYL_FACT_GRAPH_ADMISSION_OPEN);
+  wyl_fact_graph_seal_outcome_clear (&outcome);
+  WylFactGraphKey key = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "orders"),
+      ==, WYRELOG_E_OK);
+  WylFactGraphRuntimeStatus status = { 0 };
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+        (fixture.manager, &key, &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_EMPTY);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+  wyl_fact_graph_runtime_status_clear (&status);
+  wyl_fact_graph_key_clear (&key);
+  SealedBitProbe probe = {"tenant-a", "orders", FALSE, TRUE};
+  g_assert_cmpint (wyl_policy_store_foreach_fact_graph (fixture.policy,
+      "tenant-a", capture_sealed_bit_cb, &probe), ==, WYRELOG_E_OK);
+  g_assert_true (probe.found);
+  g_assert_false (probe.sealed);
+  seal_fixture_clear (&fixture);
+}
+
+/* A graph still provisioning cannot be sealed: S4's write answers POLICY,
+ * the re-read finds it unsealed, and the entry S2 minted is reopened, OPEN
+ * and EMPTY, as a later refresh would have minted it. */
+static void
+test_seal_refused_on_provisioning_graph_without_entry (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *root = wyl_test_make_secure_fact_root
+        ("wyl-graph-seal-provisioning-XXXXXX", &error);
+  g_assert_nonnull (root);
+  g_autoptr (wyl_policy_store_t) policy = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &policy), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (policy), ==,
+      WYRELOG_E_OK);
+  gboolean created = FALSE;
+  register_test_human (policy, "tenant-owner");
+  g_assert_cmpint (wyl_policy_store_create_tenant (policy, "tenant-a",
+      "tenant-owner", &created), ==, WYRELOG_E_OK);
+  const wyl_policy_fact_graph_column_t columns[] = {
+    {"order_id", "symbol"},
+  };
+  const wyl_policy_fact_graph_relation_t relations[] = {
+    {"orders-rel", columns, G_N_ELEMENTS (columns)},
+  };
+  const wyl_policy_fact_graph_create_options_t opts = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+    .fact_root = root,
+    .schema_version = 1,
+    .owner_scope = "tenant-a",
+    .relations = relations,
+    .n_relations = G_N_ELEMENTS (relations),
+  };
+  gchar op_uuid[WYL_ID_STRING_BUF] = { 0 };
+  g_assert_cmpint (wyl_policy_store_create_fact_graph_provisioning (policy,
+      &opts, NULL, op_uuid), ==, WYRELOG_E_OK);
+  g_autoptr (WylFactGraphRuntimeManager) manager = NULL;
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_new (&manager), ==,
+      WYRELOG_E_OK);
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+  };
+  WylFactGraphSealOutcome outcome = { 0 };
+  g_assert_cmpint (wyl_fact_graph_seal (policy, &info, manager, -1,
+      &outcome), ==, WYRELOG_E_POLICY);
+  g_assert_false (outcome.sealed_committed);
+  g_assert_false (outcome.runtime_barrier_established);
+  wyl_fact_graph_seal_outcome_clear (&outcome);
+  WylFactGraphKey key = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "orders"),
+      ==, WYRELOG_E_OK);
+  WylFactGraphRuntimeStatus status = { 0 };
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (manager, &key,
+      &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_EMPTY);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+  wyl_fact_graph_runtime_status_clear (&status);
+  wyl_fact_graph_key_clear (&key);
+  remove_tree (root);
+}
+
+/* The operator's unseal of a graph whose seal minted its entry rebuilds and
+ * reopens it like any other sealed graph. */
+static void
+test_unseal_after_seal_without_entry (void)
+{
+  SealFixture fixture = { 0 };
+  seal_fixture_init_without_entry (&fixture,
+      "wyl-graph-seal-noentry-unseal-XXXXXX");
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a",
+    .graph_id = "orders",
+  };
+  WylFactGraphSealOutcome sealed = { 0 };
+  g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &info,
+      fixture.manager, -1, &sealed), ==, WYRELOG_E_OK);
+  wyl_fact_graph_seal_outcome_clear (&sealed);
+  assert_graph_closed (fixture.manager);
+  WylFactGraphUnsealOutcome unsealed = { 0 };
+  g_assert_cmpint (wyl_fact_graph_unseal_for_test (fixture.policy,
+      fixture.root, &info, fixture.manager, -1, &unsealed), ==,
+      WYRELOG_E_OK);
+  g_assert_true (unsealed.durable_unseal_applied);
+  g_assert_true (unsealed.engine_published);
+  g_assert_true (unsealed.runtime_admission_open);
+  g_assert_cmpint (unsealed.status.state, ==, WYL_FACT_GRAPH_RUNTIME_READY);
+  g_assert_cmpint (unsealed.status.admission, ==,
+      WYL_FACT_GRAPH_ADMISSION_OPEN);
+  g_assert_true (unsealed.status.queryable);
+  wyl_fact_graph_unseal_outcome_clear (&unsealed);
+  seal_fixture_clear (&fixture);
+}
+
 /* S4's ambiguous durable write, sub-case one: the write fails and the
  * compensating re-read succeeds, reporting the graph unsealed.
  *
@@ -3224,12 +3523,10 @@ test_seal_ambiguous_write_rolls_back_when_the_reread_says_unsealed (void)
  * Two mutations of these lines survive both cases, and saying so is the point
  * of listing the ones that do not:
  *
- *   - dropping `&& barrier` from the reopen guard.  Both fixtures replay the
- *     graph first, so S2 always establishes a barrier and the term is never
- *     the deciding one.  A fixture without an entry would make it FALSE, but
- *     reopening a graph that was never closed is a no-op, so the reported
- *     values would not move either.  The term guards a pointless call rather
- *     than a wrong report.
+ *   - dropping `&& barrier` from the reopen guard.  S2 always establishes a
+ *     barrier -- since #1569 it mints a CLOSED entry when the runtime holds
+ *     none -- so `barrier` is constant TRUE and the term is never the
+ *     deciding one.
  *   - deriving the barrier from the intent (`= !reopened`) instead of from
  *     the admission observed afterwards.  The two agree whenever the reopen
  *     takes effect, and the only way to make an intended reopen fail is to
@@ -3721,6 +4018,16 @@ main (int argc, char **argv)
       test_boot_admission_write_does_not_clobber_the_forget_verdict);
   g_test_add_func ("/fact-graph-seal/ambiguous-write-rolls-back",
       test_seal_ambiguous_write_rolls_back_when_the_reread_says_unsealed);
+  g_test_add_func ("/fact-graph-seal/seal-without-entry-bars-later-refresh",
+      test_seal_without_entry_bars_a_later_refresh);
+  g_test_add_func ("/fact-graph-seal/seal-bars-refresh-inside-window",
+      test_seal_bars_a_refresh_inside_its_window);
+  g_test_add_func ("/fact-graph-seal/ambiguous-write-rolls-back-without-entry",
+      test_seal_ambiguous_write_rolls_back_without_entry);
+  g_test_add_func ("/fact-graph-seal/unseal-after-seal-without-entry",
+      test_unseal_after_seal_without_entry);
+  g_test_add_func ("/fact-graph-seal/seal-refused-provisioning-without-entry",
+      test_seal_refused_on_provisioning_graph_without_entry);
   g_test_add_func ("/fact-graph-seal/ambiguous-write-stands",
       test_seal_ambiguous_write_stands_when_the_reread_fails);
   g_test_add_func ("/fact-graph-seal/seal-establishes-barrier",

@@ -19,10 +19,15 @@ typedef struct
    * cannot be retried from the top, because the graph is already sealed and
    * the compensating reopen is no longer safe. */
   gboolean sealed_committed;
-  /* TRUE if the graph is closed on return.  FALSE means it is admitting:
-   * either the runtime held no entry for the key -- nothing could be admitted
-   * through it, so the durable bit alone carries the barrier until the next
-   * boot -- or an abort rolled the close back. */
+  /* TRUE if the graph is closed on return.  FALSE with a filled status
+   * means an abort rolled the close back and the graph is admitting; FALSE
+   * with a zeroed outcome is covered by the contract on wyl_fact_graph_seal
+   * below.  S2 mints a CLOSED entry when the runtime holds none (#1569), so
+   * a sealed graph is always closed: a refresh built from policy read before
+   * the seal finds that entry and is refused.  When S4's write is known not
+   * to have committed, the minted entry is reopened, OPEN and EMPTY, exactly
+   * what a later refresh would have minted; when its outcome is unknown, it
+   * stays CLOSED until the next boot. */
   gboolean runtime_barrier_established;
   gboolean engine_evicted;
   WylFactGraphRuntimeStatus status;
@@ -68,13 +73,16 @@ typedef struct
  * out_outcome is zeroed on entry and filled on the returns where the runtime
  * state changed: a drain abort, an ambiguous durable write, and success.  The
  * early argument and lookup failures leave it zeroed, which is accurate --
- * nothing was touched.  The field that matters on a failure is
- * runtime_barrier_established: FALSE with a zeroed status means the graph was
- * never closed.  The ambiguous-write return reports the barrier only when it
- * could not re-read the durable state: the close stands there until a restart
- * or a re-replay.  When the re-read succeeds and says the write never landed,
- * the close is rolled back and the field reports FALSE with the graph
- * admitting again. */
+ * nothing was touched -- with one exception: S2 can mint a CLOSED entry and
+ * then answer BUSY because another owner, a restore quiescence or a
+ * publication, claimed it first (#1569).  That entry stays CLOSED under its
+ * owner and the outcome stays zeroed.  Otherwise the field that matters on a
+ * failure is runtime_barrier_established: FALSE with a zeroed status means
+ * the graph was never closed.  The ambiguous-write return reports the
+ * barrier only when it could not re-read the durable state: the close stands
+ * there until a restart or a re-replay.  When the re-read succeeds and says
+ * the write never landed, the close is rolled back and the field reports
+ * FALSE with the graph admitting again. */
 wyrelog_error_t wyl_fact_graph_seal (wyl_policy_store_t * policy,
     const wyl_policy_fact_graph_info_t * graph_info,
     WylFactGraphRuntimeManager * manager, gint64 drain_timeout_us,
