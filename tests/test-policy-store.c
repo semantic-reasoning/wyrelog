@@ -1799,6 +1799,111 @@ check_restore_selected_predecessor_migration (void)
   return 0;
 }
 
+/* A tenant restore keeps its replacement rows from selection until its
+ * terminal receipt, and the published proof counts the tenant's graphs
+ * against the journal (#1569).  A graph created in that window would wedge
+ * the restore and the store's own reopen, so both create paths refuse it
+ * with BUSY while any such row names the tenant.  The row is planted with
+ * its owner guard and foreign keys off: the fence reads only the tenant. */
+static gint
+check_store_refuses_graph_create_during_tenant_restore (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *root = wyl_test_make_secure_fact_root
+        ("wyl-facts-XXXXXX", &error);
+  if (root == NULL)
+    return 9900;
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  gboolean created = FALSE;
+  if (wyl_policy_store_open (NULL, &store) != WYRELOG_E_OK
+      || wyl_policy_store_create_schema (store) != WYRELOG_E_OK)
+    return 9901;
+  register_test_human (store, "tenant-owner");
+  if (wyl_policy_store_create_tenant (store, "tenant-a", "tenant-owner",
+      &created) != WYRELOG_E_OK || !created
+      || wyl_policy_store_create_tenant (store, "tenant-b", "tenant-owner",
+      &created) != WYRELOG_E_OK || !created)
+    return 9902;
+  const wyl_policy_fact_graph_column_t columns[] = {
+    {"subject", "symbol"},
+    {"object", "symbol"},
+  };
+  const wyl_policy_fact_graph_relation_t relations[] = {
+    {"site.edge", columns, G_N_ELEMENTS (columns)},
+  };
+  const wyl_policy_fact_graph_query_t queries[] = {
+    {"site.edge.visible", "site.edge", "wr.fact.read", 1000},
+  };
+  wyl_policy_fact_graph_create_options_t opts =
+      make_fact_graph_options ("tenant-a", "graph-main", root, relations,
+          G_N_ELEMENTS (relations), queries, G_N_ELEMENTS (queries));
+  if (wyl_policy_store_create_fact_graph (store, &opts, NULL)
+      != WYRELOG_E_OK)
+    return 9903;
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  if (sqlite3_exec (db,
+      "PRAGMA foreign_keys=OFF;"
+      "DROP TRIGGER fact_tenant_restore_replacement_insert_guard;"
+      "INSERT INTO fact_tenant_restore_replacements("
+      "restore_operation_uuid,tenant_id,graph_id,replacement_uuid,"
+      "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,created_at,updated_at) SELECT "
+      "'00000000-0000-7000-8000-000000000101',tenant_id,graph_id,"
+      "'00000000-0000-7000-8000-000000000102',"
+      "'00000000-0000-7000-8000-000000000103',"
+      "'00000000-0000-7000-8000-000000000104',1,1,1,0,1,"
+      "'provision-00000000-0000-7000-8000-000000000102.sqlite',"
+      "'verified',unixepoch(),unixepoch() FROM fact_graphs "
+      "WHERE tenant_id='tenant-a' AND graph_id='graph-main';"
+      "PRAGMA foreign_keys=ON;", NULL, NULL, NULL) != SQLITE_OK)
+    return 9904;
+  gint rows = 0;
+  if (count_rows (store,
+      "SELECT COUNT(*) FROM fact_tenant_restore_replacements;", &rows) != 0
+      || rows != 1)
+    return 9905;
+
+  opts = make_fact_graph_options ("tenant-a", "graph-late", root, relations,
+          G_N_ELEMENTS (relations), queries, G_N_ELEMENTS (queries));
+  if (wyl_policy_store_create_fact_graph (store, &opts, NULL)
+      != WYRELOG_E_BUSY)
+    return 9906;
+  gchar op_uuid[WYL_ID_STRING_BUF] = { 0 };
+  if (wyl_policy_store_create_fact_graph_provisioning (store, &opts, NULL,
+      op_uuid) != WYRELOG_E_BUSY)
+    return 9907;
+  if (count_rows (store,
+      "SELECT COUNT(*) FROM fact_graphs WHERE tenant_id='tenant-a';",
+      &rows) != 0 || rows != 1)
+    return 9908;
+  if (count_rows (store, "SELECT COUNT(*) FROM fact_graph_provisioning "
+      "WHERE tenant_id='tenant-a' AND graph_id='graph-late';", &rows) != 0
+      || rows != 0)
+    return 9909;
+
+  /* Another tenant is not fenced. */
+  opts = make_fact_graph_options ("tenant-b", "graph-late", root, relations,
+          G_N_ELEMENTS (relations), queries, G_N_ELEMENTS (queries));
+  if (wyl_policy_store_create_fact_graph (store, &opts, NULL)
+      != WYRELOG_E_OK)
+    return 9910;
+
+  /* Once the rows are gone the tenant accepts the graph again. */
+  if (sqlite3_exec (db,
+      "DROP TRIGGER fact_tenant_restore_replacement_delete_guard;"
+      "DELETE FROM fact_tenant_restore_replacements;", NULL, NULL, NULL)
+      != SQLITE_OK)
+    return 9911;
+  opts = make_fact_graph_options ("tenant-a", "graph-late", root, relations,
+          G_N_ELEMENTS (relations), queries, G_N_ELEMENTS (queries));
+  if (wyl_policy_store_create_fact_graph (store, &opts, NULL)
+      != WYRELOG_E_OK)
+    return 9912;
+  return 0;
+}
+
 static gint
 check_store_manages_fact_graph_registry (void)
 {
@@ -8284,6 +8389,8 @@ main (void)
   if ((rc = check_store_manages_tenant_registry ()) != 0)
     return wyl_test_normalize_exit_status (rc);
   if ((rc = check_store_manages_fact_graph_registry ()) != 0)
+    return wyl_test_normalize_exit_status (rc);
+  if ((rc = check_store_refuses_graph_create_during_tenant_restore ()) != 0)
     return wyl_test_normalize_exit_status (rc);
   if ((rc = check_store_provisions_fact_graph ()) != 0)
     return wyl_test_normalize_exit_status (rc);

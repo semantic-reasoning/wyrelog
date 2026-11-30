@@ -14884,6 +14884,13 @@ graph_create_handler (SoupServer *server, SoupServerMessage *msg,
     set_json_error (msg, 404, "tenant_invalid");
     return;
   }
+  /* BUSY is retryable: a tenant restore between promotion and its receipt
+   * fences creation of the tenant's graphs (#1569), and a provisioning
+   * recovery answers BUSY while its operation is still resumable. */
+  if (rc == WYRELOG_E_BUSY) {
+    set_json_error (msg, 503, "graph_mutation_unavailable");
+    return;
+  }
   if (rc != WYRELOG_E_OK) {
     set_json_error (msg, 500, "graph_mutation_failed");
     return;

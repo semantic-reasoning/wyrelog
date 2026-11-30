@@ -185,6 +185,15 @@ wyctl --daemon-url "$DAEMON_URL" fact restore resume \
   --guard-loc-class "$GUARD_LOC_CLASS" --guard-risk "$GUARD_RISK"
 ```
 
+While a tenant restore is `COMMITTING`, `POST /graphs/create` for that
+tenant is refused. Until promotion the tenant is still sealed, and the
+route answers HTTP `409` (`graph_exists`), as for any sealed tenant. From
+promotion until the terminal receipt it answers HTTP `503` with
+`graph_mutation_unavailable`: the restore's publication proof counts the
+tenant's graphs against its journal, so a graph created then would leave
+the restore unable to finish. Run `resume` to completion, then create the
+graph.
+
 If a mutation response is lost, malformed or mismatched, keep the original UUID and inspect status before retrying. Never create a new UUID for an uncertain operation. If BEGIN may not have reached the daemon, run status with `--retry-begin` and the original bundle tuple. The CLI offers a retry `begin` only when status returns `failure_code=restore_not_found`; an `UNKNOWN` state by itself is not sufficient:
 
 ```sh
