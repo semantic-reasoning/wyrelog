@@ -1725,6 +1725,529 @@ tenant_promotion_update_guard_migration (void)
       WYRELOG_E_POLICY);
 }
 
+/* A published (v8) tenant restore planted directly in policy (#1569), so
+ * the store predicate is covered on every platform.  Tenant D=31/R=32 is
+ * ACTIVE at 33/32 with sealed_generation 1 and no claim.  alpha (D=11/R=12)
+ * and zeta (D=21/R=22) are ACTIVE at D+1/R, each backed by its ACTIVE
+ * attempt-0 replacement provisioning row and a verified replacement row;
+ * the old provisioning rows are absent.  Every trigger on a planted table is
+ * dropped for the plant and reinstalled from its own stored text. */
+#define PUBLISHED_OLD_ZETA "018f22d0-7b6d-7a5b-8c31-123456789ac3"
+#define PUBLISHED_NEW_ALPHA "018f22d0-7b6d-7a5b-8c31-123456789ac4"
+#define PUBLISHED_NEW_ZETA "018f22d0-7b6d-7a5b-8c31-123456789ac5"
+#define PUBLISHED_FOREIGN "018f22d0-7b6d-7a5b-8c31-123456789ac6"
+#define PUBLISHED_STORE_ALPHA "018f22d0-7b6d-7a5b-8c31-1234567890a1"
+#define PUBLISHED_STORE_ZETA "018f22d0-7b6d-7a5b-8c31-1234567890a2"
+
+static void
+exec_unguarded (sqlite3 *db, const gchar *sql)
+{
+  g_autoptr (GPtrArray) names = g_ptr_array_new_with_free_func (g_free);
+  g_autoptr (GPtrArray) bodies = g_ptr_array_new_with_free_func (g_free);
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_exec (db, "BEGIN IMMEDIATE;", NULL, NULL,
+      NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_prepare_v2 (db,
+      "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND "
+      "tbl_name IN ('tenants','fact_graphs','fact_graph_provisioning',"
+      "'fact_offline_restore_journals','fact_offline_restore_tenant_claims',"
+      "'fact_tenant_restore_replacements');", -1, &stmt, NULL), ==,
+      SQLITE_OK);
+  int step;
+  while ((step = sqlite3_step (stmt)) == SQLITE_ROW) {
+    g_ptr_array_add (names,
+        g_strdup ((const gchar *) sqlite3_column_text (stmt, 0)));
+    g_ptr_array_add (bodies,
+        g_strdup ((const gchar *) sqlite3_column_text (stmt, 1)));
+  }
+  g_assert_cmpint (step, ==, SQLITE_DONE);
+  sqlite3_finalize (stmt);
+  for (guint i = 0; i < names->len; i++) {
+    gchar *drop = sqlite3_mprintf ("DROP TRIGGER \"%w\";",
+            (const gchar *) g_ptr_array_index (names, i));
+    g_assert_cmpint (sqlite3_exec (db, drop, NULL, NULL, NULL), ==,
+        SQLITE_OK);
+    sqlite3_free (drop);
+  }
+  if (sqlite3_exec (db, sql, NULL, NULL, NULL) != SQLITE_OK)
+    g_error ("unguarded plant: %s", sqlite3_errmsg (db));
+  for (guint i = 0; i < bodies->len; i++)
+    g_assert_cmpint (sqlite3_exec (db, g_ptr_array_index (bodies, i), NULL,
+        NULL, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_exec (db, "COMMIT;", NULL, NULL, NULL), ==,
+      SQLITE_OK);
+}
+
+static gchar *
+published_schema_digest (wyl_policy_store_t *store, const gchar *graph_id)
+{
+  WylPolicyFactBackupSnapshot *snapshot = NULL;
+  g_assert_cmpint (wyl_policy_store_read_fact_graph_backup_snapshot (store,
+      "tenant-a", graph_id, &snapshot), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (snapshot->graphs->len, ==, 1);
+  const WylPolicyFactBackupGraphSnapshot *graph =
+      g_ptr_array_index (snapshot->graphs, 0);
+  gchar *digest = g_strdup (graph->active_schema_digest);
+  wyl_policy_fact_backup_snapshot_free (snapshot);
+  g_assert_nonnull (digest);
+  return digest;
+}
+
+static void
+published_tenant_journal (wyl_policy_store_t *store,
+    WylFactOfflineRestoreJournal *journal)
+{
+  g_autofree gchar *alpha_digest = published_schema_digest (store, "alpha");
+  g_autofree gchar *zeta_digest = published_schema_digest (store, "zeta");
+  WylFactOfflineBackupManifest manifest = { 0 };
+  g_assert_cmpint (wyl_fact_offline_backup_manifest_init
+        (&manifest, "tenant-a", 7), ==, WYRELOG_E_OK);
+  WylFactOfflineBackupArtifact alpha = {
+    .graph_id = "alpha", .store_uuid = PUBLISHED_STORE_ALPHA,
+    .format_version = 1, .path_encoding_version = 1,
+    .schema_digest = alpha_digest, .logical_bytes = 10,
+    .physical_bytes = 4096, .checksum = "sha256:alpha",
+  };
+  WylFactOfflineBackupArtifact zeta = {
+    .graph_id = "zeta", .store_uuid = PUBLISHED_STORE_ZETA,
+    .format_version = 1, .path_encoding_version = 1,
+    .schema_digest = zeta_digest, .logical_bytes = 20,
+    .physical_bytes = 8192, .checksum = "sha256:zeta",
+  };
+  g_assert_cmpint (wyl_fact_offline_backup_manifest_add
+        (&manifest, &alpha), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_backup_manifest_add
+        (&manifest, &zeta), ==, WYRELOG_E_OK);
+  g_autoptr (GBytes) manifest_blob = NULL;
+  g_assert_cmpint (wyl_fact_offline_backup_manifest_encode
+        (&manifest, &manifest_blob), ==, WYRELOG_E_OK);
+  wyl_fact_offline_backup_manifest_clear (&manifest);
+
+  g_autoptr (GPtrArray) targets = g_ptr_array_new_with_free_func
+        ((GDestroyNotify) wyl_fact_offline_restore_target_graph_free);
+  for (guint i = 0; i < 2; i++) {
+    WylFactOfflineRestoreTargetGraph *target = g_new0
+          (WylFactOfflineRestoreTargetGraph, 1);
+    target->graph_id = g_strdup (i == 0 ? "alpha" : "zeta");
+    target->lifecycle_generation = i == 0 ? 11 : 21;
+    target->reconciliation_generation = i == 0 ? 12 : 22;
+    target->expected_main_identity.domain = 1;
+    target->expected_main_identity.object = 101 + i;
+    g_ptr_array_add (targets, target);
+  }
+  g_assert_cmpint (wyl_fact_offline_restore_journal_init (journal,
+      manifest_blob, OP_A, WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT, NULL, 31,
+      32, targets, WYL_FACT_OFFLINE_RESTORE_CONFIRMATION_EXPLICIT,
+      WYL_FACT_OFFLINE_RESTORE_MANIFEST_AUTHENTICATED), ==, WYRELOG_E_OK);
+  for (guint i = 0; i < 2; i++) {
+    const gchar *id = i == 0 ? "alpha" : "zeta";
+    WylFactArtifactInventoryIdentity staged = {
+      .domain = 1, .object = 201 + i, .object_width = 0,
+    };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
+          (journal, id, &staged), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_mark_preflight
+          (journal, id), ==, WYRELOG_E_OK);
+  }
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_tenant_provisioned_old
+        (journal, "alpha", OLD_PROVISION), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_tenant_provisioned_old
+        (journal, "zeta", PUBLISHED_OLD_ZETA), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decide (journal,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT), ==, WYRELOG_E_OK);
+  for (guint i = 0; i < 2; i++) {
+    WylFactOfflineRestoreJournalGraph *graph = g_ptr_array_index
+          (journal->graphs, i);
+    graph->transition_state =
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED_DURABLE;
+    graph->next_op = WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE;
+    graph->attempt = WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED;
+  }
+  WylFactOfflineRestoreTenantReplacementBinding bindings_data[] = {
+    { "alpha", PUBLISHED_NEW_ALPHA },
+    { "zeta", PUBLISHED_NEW_ZETA },
+  };
+  g_autoptr (GPtrArray) bindings = g_ptr_array_new ();
+  g_ptr_array_add (bindings, &bindings_data[0]);
+  g_ptr_array_add (bindings, &bindings_data[1]);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_tenant_replacements
+        (journal, bindings), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_mark_tenant_replacements_selected
+        (journal), ==, WYRELOG_E_OK);
+  for (guint i = 0; i < 2; i++) {
+    const gchar *id = i == 0 ? "alpha" : "zeta";
+    g_assert_cmpint (wyl_fact_offline_restore_journal_begin_tenant_selected_finalize
+          (journal, id), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_complete_tenant_selected_finalize
+          (journal, id), ==, WYRELOG_E_OK);
+  }
+  g_assert_cmpint (wyl_fact_offline_restore_journal_mark_tenant_selected_published
+        (journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal->version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION);
+  g_assert_cmpuint (journal->revision, >, 6);
+}
+
+static void
+published_tenant_fixture (wyl_policy_store_t **out_store,
+    WylPolicyOfflineRestoreRecord **out_record)
+{
+  wyl_policy_store_t *store = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  gboolean created = FALSE;
+  register_test_human (store, "tenant-owner");
+  g_assert_cmpint (wyl_policy_store_create_tenant
+        (store, "tenant-a", "tenant-owner", &created), ==, WYRELOG_E_OK);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  exec_unguarded (db,
+      "UPDATE tenants SET lifecycle_state='active',sealed=0,"
+      "lifecycle_generation=33,reconciliation_generation=32,"
+      "sealed_generation=1 WHERE tenant_id='tenant-a';"
+      "INSERT INTO fact_graphs(tenant_id,graph_id,storage_uri,storage_path,"
+      "schema_version,owner_scope,sealed,lifecycle_state,store_uuid,"
+      "format_version,path_encoding_version,lifecycle_generation,"
+      "reconciliation_generation,materialization_state,created_at,"
+      "updated_at) VALUES('tenant-a','alpha','wyl-fact://alpha','alpha',1,"
+      "'tenant-a',0,'active','" PUBLISHED_STORE_ALPHA "',1,1,12,12,"
+      "'materialized',unixepoch(),unixepoch()),('tenant-a','zeta',"
+      "'wyl-fact://zeta','zeta',1,'tenant-a',0,'active','"
+      PUBLISHED_STORE_ZETA "',1,1,22,22,'materialized',unixepoch(),"
+      "unixepoch());");
+
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  published_tenant_journal (store, &journal);
+  g_autoptr (GBytes) blob = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &blob), ==, WYRELOG_E_OK);
+  g_autofree gchar *blob_hex = NULL;
+  {
+    gsize length = 0;
+    const guint8 *bytes = g_bytes_get_data (blob, &length);
+    GString *hex = g_string_sized_new (length * 2);
+    for (gsize i = 0; i < length; i++)
+      g_string_append_printf (hex, "%02x", bytes[i]);
+    blob_hex = g_string_free (hex, FALSE);
+  }
+  g_autofree gchar *manifest_hex = NULL;
+  {
+    GString *hex = g_string_sized_new (64);
+    for (gsize i = 0; i < 32; i++)
+      g_string_append_printf (hex, "%02x", journal.manifest_sha256[i]);
+    manifest_hex = g_string_free (hex, FALSE);
+  }
+  gchar *plant = sqlite3_mprintf
+        ("INSERT INTO fact_offline_restore_journals(operation_uuid,"
+          "tenant_id,scope,selected_graph_id,revision,manifest_sha256,"
+          "graph_count,journal_blob,created_at,updated_at) VALUES("
+          "'%q','tenant-a','tenant',NULL,%lld,x'%q',2,x'%q',unixepoch(),"
+          "unixepoch());"
+          "INSERT INTO fact_graph_provisioning(op_uuid,tenant_id,graph_id,"
+          "store_uuid,stage_basename,expected_lifecycle_generation,"
+          "expected_reconciliation_generation,phase,attempt,created_at,"
+          "updated_at) VALUES('%q','tenant-a','alpha','%q',"
+          "'provision-%q.sqlite',11,12,'active',0,unixepoch(),unixepoch()),"
+          "('%q','tenant-a','zeta','%q','provision-%q.sqlite',21,22,"
+          "'active',0,unixepoch(),unixepoch());"
+          "INSERT INTO fact_tenant_restore_replacements("
+          "restore_operation_uuid,tenant_id,graph_id,replacement_uuid,"
+          "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+          "tenant_reconciliation_generation,graph_lifecycle_generation,"
+          "graph_reconciliation_generation,journal_revision,"
+          "companion_basename,phase,created_at,updated_at) VALUES"
+          "('%q','tenant-a','alpha','%q','%q','%q',31,32,11,12,%lld,"
+          "'provision-%q.sqlite','verified',unixepoch(),unixepoch()),"
+          "('%q','tenant-a','zeta','%q','%q','%q',31,32,21,22,%lld,"
+          "'provision-%q.sqlite','verified',unixepoch(),unixepoch());",
+          OP_A, (long long) journal.revision, manifest_hex, blob_hex,
+          PUBLISHED_NEW_ALPHA, PUBLISHED_STORE_ALPHA, PUBLISHED_NEW_ALPHA,
+          PUBLISHED_NEW_ZETA, PUBLISHED_STORE_ZETA, PUBLISHED_NEW_ZETA,
+          OP_A, PUBLISHED_NEW_ALPHA, OLD_PROVISION, PUBLISHED_STORE_ALPHA,
+          (long long) journal.revision - 6, PUBLISHED_NEW_ALPHA,
+          OP_A, PUBLISHED_NEW_ZETA, PUBLISHED_OLD_ZETA, PUBLISHED_STORE_ZETA,
+          (long long) journal.revision - 6, PUBLISHED_NEW_ZETA);
+  exec_unguarded (db, plant);
+  sqlite3_free (plant);
+  g_assert_cmpint (wyl_policy_store_offline_restore_load (store, OP_A,
+      out_record), ==, WYRELOG_E_OK);
+  *out_store = store;
+}
+
+static gchar *
+published_history_state (wyl_policy_store_t *store, const gchar *graph_id)
+{
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (store),
+      "SELECT terminal_lifecycle_state FROM "
+      "fact_offline_restore_terminal_history WHERE operation_uuid=?1 "
+      "AND graph_id=?2;", -1, &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (stmt, 1, OP_A, -1, SQLITE_STATIC), ==,
+      SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (stmt, 2, graph_id, -1,
+      SQLITE_STATIC), ==, SQLITE_OK);
+  gchar *state = NULL;
+  if (sqlite3_step (stmt) == SQLITE_ROW)
+    state = g_strdup ((const gchar *) sqlite3_column_text (stmt, 0));
+  sqlite3_finalize (stmt);
+  return state;
+}
+
+typedef struct
+{
+  /* Legal steps on alpha through the store's own lifecycle API, triggers
+   * live: s = seal, u = unseal, d = ACTIVE/SEALED -> DEGRADED, r =
+   * reconcile DEGRADED -> ACTIVE. */
+  const gchar *steps;
+  /* alpha's "state/generation/reconciliation" once the steps have run. */
+  const gchar *alpha_after;
+  /* A state no legal step reaches, written with the guards dropped. */
+  const gchar *tamper;
+  wyrelog_error_t prove_rc;
+  gboolean check_terminalize;
+  wyrelog_error_t terminalize_rc;
+  const gchar *alpha_history;
+} PublishedTenantCase;
+
+/* Forward lifecycle movement after publication is accepted (D = 11, R = 12
+ * for alpha); states no legal path reaches, and any tenant or provisioning
+ * drift, stay POLICY.  zeta is left unmoved and must record 'active'. */
+static const PublishedTenantCase published_unmoved = {
+  .alpha_after = "active/12/12", .prove_rc = WYRELOG_E_OK,
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_OK,
+  .alpha_history = "active",
+};
+static const PublishedTenantCase published_sealed = {
+  .steps = "s", .alpha_after = "sealed/13/12", .prove_rc = WYRELOG_E_OK,
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_OK,
+  .alpha_history = "sealed",
+};
+static const PublishedTenantCase published_seal_unseal = {
+  .steps = "su", .alpha_after = "active/14/12", .prove_rc = WYRELOG_E_OK,
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_OK,
+  .alpha_history = "active",
+};
+static const PublishedTenantCase published_degraded = {
+  .steps = "d", .alpha_after = "degraded/13/12", .prove_rc = WYRELOG_E_OK,
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_OK,
+  .alpha_history = "degraded",
+};
+static const PublishedTenantCase published_sealed_degraded = {
+  .steps = "sd", .alpha_after = "degraded/14/12", .prove_rc = WYRELOG_E_OK,
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_OK,
+  .alpha_history = "degraded",
+};
+static const PublishedTenantCase published_reconciled = {
+  .steps = "dr", .alpha_after = "active/14/13", .prove_rc = WYRELOG_E_OK,
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_OK,
+  .alpha_history = "active",
+};
+static const PublishedTenantCase published_reconciled_sealed = {
+  .steps = "drs", .alpha_after = "sealed/15/13", .prove_rc = WYRELOG_E_OK,
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_OK,
+  .alpha_history = "sealed",
+};
+
+#define PUBLISHED_TAMPER(sql) \
+  .tamper = (sql), .prove_rc = WYRELOG_E_POLICY, \
+  .check_terminalize = TRUE, .terminalize_rc = WYRELOG_E_POLICY
+static const PublishedTenantCase published_tamper_active_d2 = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_generation=13 "
+      "WHERE graph_id='alpha';"),
+};
+/* Parity without a reconciliation: SEALED needs k odd, ACTIVE k even. */
+static const PublishedTenantCase published_tamper_sealed_d3 = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_state='sealed',"
+      "sealed=1,lifecycle_generation=14 WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_active_d4 = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_generation=15 "
+      "WHERE graph_id='alpha';"),
+};
+/* One reconciliation leaves DEGRADED no sooner than k = 3. */
+static const PublishedTenantCase published_tamper_degraded_d3_reconciled = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_state='degraded',"
+      "last_error_class='internal',lifecycle_generation=14,"
+      "reconciliation_generation=13 WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_generation = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_generation=11 "
+      "WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_sealed_flag = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_state='sealed',"
+      "sealed=0,lifecycle_generation=13 WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_degraded_sealed_flag = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_state='degraded',"
+      "sealed=1,last_error_class='internal',lifecycle_generation=13 "
+      "WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_reconciliation = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET reconciliation_generation=13 "
+      "WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_reconciliation_bound = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_generation=14,"
+      "reconciliation_generation=14 WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_foreign_provisioning = {
+  PUBLISHED_TAMPER ("UPDATE fact_graph_provisioning SET op_uuid='"
+      PUBLISHED_FOREIGN "',stage_basename='provision-" PUBLISHED_FOREIGN
+      ".sqlite' WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_provisioning_attempt = {
+  PUBLISHED_TAMPER ("UPDATE fact_graph_provisioning SET attempt=1 "
+      "WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_provisioning_store = {
+  PUBLISHED_TAMPER ("UPDATE fact_graph_provisioning SET store_uuid='"
+      PUBLISHED_STORE_ZETA "' WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase published_tamper_provisioning_generation = {
+  PUBLISHED_TAMPER ("UPDATE fact_graph_provisioning SET "
+      "expected_lifecycle_generation=10 WHERE graph_id='alpha';"),
+};
+static const PublishedTenantCase
+    published_tamper_provisioning_reconciliation = {
+  PUBLISHED_TAMPER ("UPDATE fact_graph_provisioning SET "
+      "expected_reconciliation_generation=11 WHERE graph_id='alpha';"),
+};
+/* The predecessor's provisioning row reappears.  It cannot share alpha's
+ * (tenant, graph) key, so it is planted under another tenant's graph. */
+static const PublishedTenantCase published_tamper_old_provisioning = {
+  PUBLISHED_TAMPER ("INSERT INTO tenants(tenant_id,sealed,lifecycle_state,"
+      "lifecycle_generation,sealed_generation,reconciliation_generation,"
+      "created_at,updated_at,owner_subject_id) VALUES('tenant-b',0,"
+      "'active',1,0,1,unixepoch(),unixepoch(),'tenant-owner');"
+      "INSERT INTO fact_graphs(tenant_id,graph_id,storage_uri,"
+      "storage_path,schema_version,owner_scope,created_at,updated_at) "
+      "VALUES('tenant-b','other','wyl-fact://other','other',1,'tenant-b',"
+      "unixepoch(),unixepoch());"
+      "INSERT INTO fact_graph_provisioning(op_uuid,tenant_id,graph_id,"
+      "store_uuid,stage_basename,expected_lifecycle_generation,"
+      "expected_reconciliation_generation,phase,attempt,created_at,"
+      "updated_at) VALUES('" OLD_PROVISION "','tenant-b','other','"
+      PUBLISHED_STORE_ALPHA "','provision-" OLD_PROVISION ".sqlite',1,0,"
+      "'active',0,unixepoch(),unixepoch());"),
+};
+/* The prove refuses a restore claim.  Terminalize deletes the claim as part
+ * of its own work, so its outcome is not asserted here. */
+static const PublishedTenantCase published_tamper_claim = {
+  .tamper = "INSERT INTO fact_offline_restore_tenant_claims(tenant_id,"
+      "operation_uuid) VALUES('tenant-a','" OP_A "');",
+  .prove_rc = WYRELOG_E_POLICY,
+};
+/* Only the prove re-reads the tenant.  Terminalize is not asserted: it does
+ * not re-check the tenant today, and this test must not pin that gap as a
+ * contract. */
+static const PublishedTenantCase published_tamper_tenant_moved = {
+  .tamper = "UPDATE tenants SET lifecycle_state='sealing',"
+      "lifecycle_generation=34 WHERE tenant_id='tenant-a';",
+  .prove_rc = WYRELOG_E_POLICY,
+};
+
+static void
+published_tenant_steps (wyl_policy_store_t *store, const gchar *steps)
+{
+  WylPolicyGraphLifecycleState state = WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE;
+  guint64 generation = 12;
+  guint64 reconciliation = 12;
+  for (const gchar *step = steps; step != NULL && *step != '\0'; step++) {
+    WylPolicyAuthorityMutationResult result =
+        WYL_POLICY_AUTHORITY_MUTATION_STALE;
+    switch (*step) {
+      case 's':
+        g_assert_cmpint (wyl_policy_store_seal_fact_graph (store, "tenant-a",
+            "alpha"), ==, WYRELOG_E_OK);
+        state = WYL_POLICY_GRAPH_LIFECYCLE_SEALED;
+        result = WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+        break;
+      case 'u':
+        g_assert_cmpint (wyl_policy_store_unseal_fact_graph_with_result
+              (store, "tenant-a", "alpha", &result), ==, WYRELOG_E_OK);
+        state = WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE;
+        break;
+      case 'd':
+        g_assert_cmpint (wyl_policy_store_transition_graph_authority (store,
+            "tenant-a", "alpha", state, WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED,
+            WYL_POLICY_GRAPH_ERROR_INTERNAL, generation, reconciliation,
+            &result), ==, WYRELOG_E_OK);
+        state = WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;
+        break;
+      case 'r':
+        g_assert_cmpint (wyl_policy_store_reconcile_graph_authority (store,
+            "tenant-a", "alpha", generation, reconciliation, &result), ==,
+            WYRELOG_E_OK);
+        state = WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE;
+        reconciliation++;
+        break;
+      default:
+        g_assert_not_reached ();
+    }
+    g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
+    generation++;
+  }
+}
+
+static gchar *
+published_alpha_authority (wyl_policy_store_t *store)
+{
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (store),
+      "SELECT lifecycle_state||'/'||lifecycle_generation||'/'||"
+      "reconciliation_generation FROM fact_graphs WHERE "
+      "tenant_id='tenant-a' AND graph_id='alpha';", -1, &stmt, NULL), ==,
+      SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  gchar *value = g_strdup ((const gchar *) sqlite3_column_text (stmt, 0));
+  sqlite3_finalize (stmt);
+  return value;
+}
+
+static void
+tenant_published_forward_movement (gconstpointer data)
+{
+  const PublishedTenantCase *test_case = data;
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  published_tenant_steps (store, test_case->steps);
+  if (test_case->alpha_after != NULL) {
+    g_autofree gchar *alpha = published_alpha_authority (store);
+    g_assert_cmpstr (alpha, ==, test_case->alpha_after);
+  }
+  if (test_case->tamper != NULL)
+    exec_unguarded (wyl_policy_store_get_db (store), test_case->tamper);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_reacquire_v8_prove
+        (store, record), ==, test_case->prove_rc);
+  if (!test_case->check_terminalize) {
+    wyl_policy_offline_restore_record_free (record);
+    return;
+  }
+  g_assert_cmpint (wyl_policy_store_offline_restore_commit_terminalize
+        (store, record), ==, test_case->terminalize_rc);
+  if (test_case->terminalize_rc == WYRELOG_E_OK) {
+    g_autofree gchar *alpha = published_history_state (store, "alpha");
+    g_autofree gchar *zeta = published_history_state (store, "zeta");
+    g_assert_cmpstr (alpha, ==, test_case->alpha_history);
+    g_assert_cmpstr (zeta, ==, "active");
+    g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==,
+        1);
+    g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==,
+        0);
+    g_assert_cmpint (row_count (store, "fact_tenant_restore_replacements"),
+        ==, 0);
+  } else {
+    g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==,
+        0);
+    g_assert_cmpint (row_count (store,
+        "fact_offline_restore_terminal_history"), ==, 0);
+    g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==,
+        1);
+  }
+  wyl_policy_offline_restore_record_free (record);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1759,6 +2282,49 @@ main (int argc, char **argv)
       offline_restore_receipt_graph_count_migration);
   g_test_add_func ("/fact/offline-restore-journal-store/receipt-graph-count-migration-rollback",
       offline_restore_receipt_graph_count_migration_rolls_back);
+  static const struct
+  {
+    const gchar *name;
+    const PublishedTenantCase *test_case;
+  } published_cases[] = {
+    { "unmoved", &published_unmoved },
+    { "sealed", &published_sealed },
+    { "seal-unseal", &published_seal_unseal },
+    { "degraded", &published_degraded },
+    { "sealed-degraded", &published_sealed_degraded },
+    { "reconciled", &published_reconciled },
+    { "reconciled-sealed", &published_reconciled_sealed },
+    { "tamper-active-d2", &published_tamper_active_d2 },
+    { "tamper-sealed-d3", &published_tamper_sealed_d3 },
+    { "tamper-active-d4", &published_tamper_active_d4 },
+    { "tamper-degraded-d3-reconciled",
+      &published_tamper_degraded_d3_reconciled },
+    { "tamper-generation", &published_tamper_generation },
+    { "tamper-sealed-flag", &published_tamper_sealed_flag },
+    { "tamper-degraded-sealed-flag", &published_tamper_degraded_sealed_flag },
+    { "tamper-reconciliation", &published_tamper_reconciliation },
+    { "tamper-reconciliation-bound",
+      &published_tamper_reconciliation_bound },
+    { "tamper-foreign-provisioning",
+      &published_tamper_foreign_provisioning },
+    { "tamper-provisioning-attempt",
+      &published_tamper_provisioning_attempt },
+    { "tamper-provisioning-store", &published_tamper_provisioning_store },
+    { "tamper-provisioning-generation",
+      &published_tamper_provisioning_generation },
+    { "tamper-provisioning-reconciliation",
+      &published_tamper_provisioning_reconciliation },
+    { "tamper-old-provisioning", &published_tamper_old_provisioning },
+    { "tamper-claim", &published_tamper_claim },
+    { "tamper-tenant-moved", &published_tamper_tenant_moved },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (published_cases); i++) {
+    g_autofree gchar *path = g_strconcat
+          ("/fact/offline-restore-journal-store/tenant-published/",
+            published_cases[i].name, NULL);
+    g_test_add_data_func (path, published_cases[i].test_case,
+        tenant_published_forward_movement);
+  }
 #ifndef G_OS_WIN32
   g_test_add_func ("/fact/offline-restore-journal-store/encrypted-abrupt-exit",
       encrypted_abrupt_exit);

@@ -4404,12 +4404,22 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
   g_free (held);
   wyl_fact_graph_resolver_clear (&resolver);
   g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-unseal",
+            finalize_checkpoint_data);
+#endif
   for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);
     rc = restore_unseal_graph (policy, fact_root, runtime, journal.tenant_id,
             graph->graph_id, drain_timeout_us);
   }
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-terminalize",
+            finalize_checkpoint_data);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_offline_restore_commit_terminalize (policy,
             expected);

@@ -265,6 +265,13 @@ test_runtime_and_template_fingerprints (void)
   assert_embedded_nul_identifiers_rejected (templated);
   assert_service_tables_empty (runtime);
   assert_service_tables_empty (templated);
+  /* A store built from the template opens through the runtime migration
+   * chain, including the restore terminal history's lifecycle column
+   * (#1569), and stays a fixed point on the next open. */
+  g_assert_cmpint (wyl_policy_store_create_schema (templated), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (templated), ==,
+      WYRELOG_E_OK);
 }
 
 static void
