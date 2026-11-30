@@ -1099,22 +1099,22 @@ describes (#1569). On macOS a seal that lands between the published
 proof's authority check and its unseal is refused the same way, so the
 proof's `POLICY` also means "sealed inside the fence". A tenant restore
 that meets a sealed graph in its unseal loop keeps that seal and
-terminalizes over it, as the next paragraph describes. Before any fence, `restore_unseal_graph`
-accepts a runtime that is `READY`, `OPEN` and queryable, so that a retry
-after a lost response finds the handoff already published; since #1569 it
-accepts it only on a graph whose authority is `ACTIVE` without
-`sealed_compatibility`, the darwin published proof's predicate. A graph
-sealed while its runtime still admits falls through to the sequencer,
-which closes, drains and evicts that runtime before the recovery fence
-refuses it with `POLICY`; the same holds for any other non-`ACTIVE`
-lifecycle, matching the fence's own rule. The best-effort reopen calls
-after promotion may therefore evict such a runtime. A tenant tail that
-meets a graph sealed in policy alone closes that graph's runtime and
-skips it, where it used to accept the runtime and fail only at
-terminalize. `tests/test-darwin-restore-bind-wiring.py` pins
-the call (E_RESTORE_UNSEAL_RECOVERY) and the policy read before the early
-accept (E_RESTORE_UNSEAL_EARLY_ACCEPT); `tests/test-fact-graph-seal.c` pins
-the refusal; `tests/test-fact-offline-backup-source.c` pins both tails
+terminalizes over it, as the next paragraph describes. Before any fence,
+`restore_unseal_graph` accepts a runtime that is `READY`, `OPEN` and
+queryable, so that a retry after a lost response finds the handoff already
+published; since #1569 it accepts it only on a graph whose authority is
+`ACTIVE` without `sealed_compatibility`, the darwin published proof's
+predicate. A graph sealed while its runtime still admits falls through to
+the sequencer, which closes, drains and evicts that runtime before the
+recovery fence refuses it with `POLICY`; the same holds for any other
+non-`ACTIVE` lifecycle, matching the fence's own rule. The best-effort
+reopen calls after promotion may therefore evict such a runtime. A tenant
+tail that meets a graph sealed in policy alone closes that graph's runtime
+and skips it, where it used to accept the runtime and fail only at
+terminalize. `tests/test-darwin-restore-bind-wiring.py` pins the call
+(E_RESTORE_UNSEAL_RECOVERY) and the policy read before the early accept
+(E_RESTORE_UNSEAL_EARLY_ACCEPT); `tests/test-fact-graph-seal.c` pins the
+refusal; `tests/test-fact-offline-backup-source.c` pins both tails
 (`restore-unseal-recovery/published-receipt-sealed-open` and
 `tenant-published-sealed-open`).
 

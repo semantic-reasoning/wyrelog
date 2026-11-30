@@ -30,8 +30,9 @@ wyrelog_error_t wyl_fact_store_open_provisioned_graph_observed
     wyl_fact_store_t ** out_store);
 /* The same open for an ACTIVE or SEALED graph that drives no provisioning
  * recovery and reconciles no physical quota.  It still charges and settles
- * the durable concurrent-open reservation.  The offline restore uses it to
- * open and close a restored graph only so its WAL is checkpointed (#1569). */
+ * the durable concurrent-open reservation, so a full concurrent-open quota
+ * answers POLICY.  The offline restore uses it to open and close a restored
+ * graph only so its WAL is checkpointed (#1569). */
 wyrelog_error_t wyl_fact_store_open_provisioned_graph_no_recovery
   (wyl_policy_store_t * policy_store, const gchar * fact_root,
     const gchar * tenant_id, const gchar * graph_id, gboolean writable,

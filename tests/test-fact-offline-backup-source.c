@@ -8666,6 +8666,10 @@ tenant_v8_prepare (SessionFixture *f, const gchar *mode, guint64 revision,
         f->fixture.root, &info, f->fixture.runtime, -1, &outcome), ==,
         WYRELOG_E_OK);
     wyl_fact_graph_unseal_outcome_clear (&outcome);
+    /* The unseal must leave the WAL for the tail to absorb, or this case
+     * would pass without exercising the absorb. */
+    if (expect->check_wal)
+      g_assert_true (tenant_v8_wal_exists (f, "alpha"));
     published[0] += 2;
   } else if (g_str_equal (mode, "published-wal-no-engine")) {
     tenant_v8_write_wal (f, "alpha");
