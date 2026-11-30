@@ -155,7 +155,7 @@
   },
   {
     "path": "tests/test-fact-offline-restore-journal-store.c",
-    "line": 137,
+    "line": 160,
     "api": "_Exit",
     "expression": "abrupt_mutation_child (store_path, key_path, mutation)",
     "platform": "posix-normalized-wrapper"

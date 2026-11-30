@@ -61,6 +61,13 @@ upgrade because its journal and terminal history were already removed, so no
 durable source remains from which to reconstruct its original count. Committed
 receipts are backfilled from terminal history, and graph-scope aborted receipts
 have a count of one.
+Terminal history also records each restored graph's lifecycle when its
+restore terminalized (`active`, `sealed` or `degraded`); responses do not
+expose it. Rows written before that column existed read `active`, which is
+what terminalization required of every graph then. Both migrations are
+one-way: an older daemon refuses to open a policy store that has been
+upgraded, so going back means restoring a policy-store backup taken before
+the upgrade.
 
 Responses contain only the scope, destination identifiers, operation UUID,
 revision, graph count, publication eligibility, stable state, and an optional

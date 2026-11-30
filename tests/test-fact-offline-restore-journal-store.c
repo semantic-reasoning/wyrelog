@@ -29,6 +29,29 @@ static void init_journal (WylFactOfflineRestoreJournal *journal,
     const gchar *operation_uuid);
 static void clone_journal (const WylFactOfflineRestoreJournal *source,
     WylFactOfflineRestoreJournal *destination);
+static gint row_count (wyl_policy_store_t *store, const gchar *table);
+
+/* Terminal history as it was before #1569 added terminal_lifecycle_state,
+ * with its no-update guard; each test adds its own no-delete guard. */
+#define LEGACY_TERMINAL_HISTORY_SQL \
+  "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history (" \
+  "operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,scope TEXT NOT NULL " \
+  "CHECK(scope IN ('tenant','graph')) ," \
+  "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL," \
+  "old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL," \
+  "tenant_lifecycle_generation INTEGER NOT NULL," \
+  "tenant_reconciliation_generation INTEGER NOT NULL," \
+  "graph_lifecycle_generation INTEGER NOT NULL," \
+  "graph_reconciliation_generation INTEGER NOT NULL," \
+  "journal_revision INTEGER NOT NULL,companion_basename TEXT NOT NULL," \
+  "phase TEXT NOT NULL,attempt INTEGER NOT NULL,created_at INTEGER NOT NULL," \
+  "updated_at INTEGER NOT NULL,PRIMARY KEY(operation_uuid,graph_id)," \
+  "FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid) " \
+  "DEFERRABLE INITIALLY DEFERRED);" \
+  "CREATE TRIGGER IF NOT EXISTS fact_offline_restore_terminal_history_no_update " \
+  "BEFORE UPDATE ON fact_offline_restore_terminal_history BEGIN " \
+  "SELECT RAISE(ABORT,'restore terminal history is immutable'); END;"
+
 
 static gboolean
 write_policy_key (const gchar *path)
@@ -279,7 +302,12 @@ offline_restore_receipt_graph_count_migration (void)
       "('legacy-graph-abort','tenant-a','graph','alpha',zeroblob(32),1,'aborted',100);"
       "INSERT INTO fact_offline_restore_receipts VALUES"
       "('legacy-commit','tenant-a','tenant',NULL,zeroblob(32),2,'committed',101);"
-      "INSERT INTO fact_offline_restore_terminal_history VALUES"
+      "INSERT INTO fact_offline_restore_terminal_history(operation_uuid,"
+      "tenant_id,scope,graph_id,replacement_uuid,old_provisioning_uuid,"
+      "store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,attempt,created_at,updated_at) VALUES"
       "('legacy-commit','tenant-a','tenant','alpha','replacement','old',"
       "'store',1,1,1,1,2,'alpha.db','verified',0,100,101);";
   g_assert_cmpint (sqlite3_exec (db, legacy_schema, NULL, NULL, NULL), ==,
@@ -311,6 +339,118 @@ offline_restore_receipt_graph_count_migration (void)
   wyl_policy_offline_restore_receipt_free (receipt);
   g_clear_pointer (&store, wyl_policy_store_close);
   remove_test_directory (directory);
+}
+
+/* Terminal history gained terminal_lifecycle_state (#1569): the graph's
+ * lifecycle when its restore terminalized.  Every row written before the
+ * column existed was written by a terminalize that required the graph to
+ * be active and unsealed, so the migration's default 'active' is true for
+ * all of them and no backfill is needed. */
+static void
+offline_restore_terminal_history_lifecycle_migration (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *directory = g_dir_make_tmp
+        ("wyl-restore-history-lifecycle-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (directory);
+  g_autofree gchar *store_path = g_build_filename (directory,
+          "policy.store", NULL);
+  g_autofree gchar *key_path = g_build_filename (directory,
+          "policy.key", NULL);
+  g_assert_true (write_policy_key (key_path));
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  g_assert_cmpint (open_encrypted_store (store_path, key_path, &store), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  g_assert_cmpint (row_count (store,
+      "pragma_table_info('fact_offline_restore_terminal_history') "
+      "WHERE name='terminal_lifecycle_state'"), ==, 1);
+  const gchar *legacy_schema =
+      "DROP TABLE fact_offline_restore_terminal_history;"
+      LEGACY_TERMINAL_HISTORY_SQL
+      "CREATE TRIGGER IF NOT EXISTS fact_offline_restore_terminal_history_no_delete "
+      "BEFORE DELETE ON fact_offline_restore_terminal_history BEGIN "
+      "SELECT RAISE(ABORT,'restore terminal history is permanent'); END;"
+      "INSERT INTO fact_offline_restore_receipts(operation_uuid,tenant_id,"
+      "scope,selected_graph_id,manifest_sha256,final_revision,"
+      "terminal_state,completed_at,graph_count) VALUES"
+      "('legacy-commit','tenant-a','tenant',NULL,zeroblob(32),2,"
+      "'committed',101,1);"
+      "INSERT INTO fact_offline_restore_terminal_history VALUES"
+      "('legacy-commit','tenant-a','tenant','alpha','replacement','old',"
+      "'store',1,1,1,1,2,'alpha.db','verified',0,100,101);";
+  g_assert_cmpint (sqlite3_exec (db, legacy_schema, NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  g_assert_cmpint (row_count (store,
+      "pragma_table_info('fact_offline_restore_terminal_history') "
+      "WHERE name='terminal_lifecycle_state'"), ==, 0);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (row_count (store,
+      "fact_offline_restore_terminal_history WHERE "
+      "operation_uuid='legacy-commit' AND terminal_lifecycle_state='active'"),
+      ==, 1);
+  /* The column admits only the three lifecycles a restore can leave. */
+  g_assert_cmpint (sqlite3_exec (db,
+      "INSERT INTO fact_offline_restore_terminal_history(operation_uuid,"
+      "tenant_id,scope,graph_id,replacement_uuid,old_provisioning_uuid,"
+      "store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,attempt,created_at,updated_at,terminal_lifecycle_state) VALUES"
+      "('legacy-commit','tenant-a','tenant','zeta','replacement-z','old-z',"
+      "'store',1,1,1,1,2,'zeta.db','verified',0,100,101,'provisioning');",
+      NULL, NULL, NULL) & 0xff, ==, SQLITE_CONSTRAINT);
+  g_clear_pointer (&store, wyl_policy_store_close);
+  g_assert_cmpint (open_encrypted_store (store_path, key_path, &store), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (row_count (store,
+      "fact_offline_restore_terminal_history WHERE "
+      "terminal_lifecycle_state='active'"), ==, 1);
+  g_clear_pointer (&store, wyl_policy_store_close);
+  remove_test_directory (directory);
+}
+
+/* The column is added inside create_schema's offline-restore savepoint.
+ * Here every offline-restore object is present, so the DDL step is
+ * skipped; the receipts table is canonical, so the graph_count migration
+ * is a no-op; the history table matches the legacy form, so the ALTER
+ * runs; then validation finds the forged no-delete guard and answers
+ * POLICY.  The savepoint rolls the ALTER back and the store is left as it
+ * was. */
+static void
+offline_restore_terminal_history_lifecycle_migration_rolls_back (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  const gchar *legacy_schema =
+      "DROP TABLE fact_offline_restore_terminal_history;"
+      LEGACY_TERMINAL_HISTORY_SQL
+      "CREATE TRIGGER IF NOT EXISTS fact_offline_restore_terminal_history_no_delete "
+      "BEFORE DELETE ON fact_offline_restore_terminal_history BEGIN "
+      "SELECT RAISE(ABORT,'forged'); END;"
+      "INSERT INTO fact_offline_restore_receipts(operation_uuid,tenant_id,"
+      "scope,selected_graph_id,manifest_sha256,final_revision,"
+      "terminal_state,completed_at,graph_count) VALUES"
+      "('legacy-commit','tenant-a','tenant',NULL,zeroblob(32),2,"
+      "'committed',101,1);"
+      "INSERT INTO fact_offline_restore_terminal_history VALUES"
+      "('legacy-commit','tenant-a','tenant','alpha','replacement','old',"
+      "'store',1,1,1,1,2,'alpha.db','verified',0,100,101);";
+  g_assert_cmpint (sqlite3_exec (db, legacy_schema, NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==,
+      WYRELOG_E_POLICY);
+  g_assert_cmpint (row_count (store,
+      "pragma_table_info('fact_offline_restore_terminal_history') "
+      "WHERE name='terminal_lifecycle_state'"), ==, 0);
+  g_assert_cmpint (row_count (store,
+      "fact_offline_restore_terminal_history WHERE "
+      "operation_uuid='legacy-commit'"), ==, 1);
 }
 
 static void
@@ -1611,6 +1751,10 @@ main (int argc, char **argv)
       encrypted_publication_and_reopen);
   g_test_add_func ("/fact/offline-restore-journal-store/migration-partial-shape",
       offline_restore_schema_migration_rejects_other_partial_shapes);
+  g_test_add_func ("/fact/offline-restore-journal-store/terminal-history-lifecycle-migration",
+      offline_restore_terminal_history_lifecycle_migration);
+  g_test_add_func ("/fact/offline-restore-journal-store/terminal-history-lifecycle-migration-rollback",
+      offline_restore_terminal_history_lifecycle_migration_rolls_back);
   g_test_add_func ("/fact/offline-restore-journal-store/receipt-graph-count-migration",
       offline_restore_receipt_graph_count_migration);
   g_test_add_func ("/fact/offline-restore-journal-store/receipt-graph-count-migration-rollback",
