@@ -8,6 +8,9 @@
 #include "fact/offline-restore-journal-store-private.h"
 #include "fact/offline-restore-stage-private.h"
 #include "fact/root-writer-lease-private.h"
+#include "fact/store-open-private.h"
+
+#include <glib/gstdio.h>
 
 static wyrelog_error_t check_runtime(WylFactGraphRuntimeManager *runtime,
     const WylFactGraphKey *key);
@@ -61,6 +64,36 @@ restore_unseal_graph_info (const wyl_policy_fact_graph_info_t *info,
   return WYRELOG_E_OK;
 }
 
+/* Whether the early accept below may stand on the runtime alone (#1569): the
+ * graph must be ACTIVE and unsealed in policy.  A graph sealed while its
+ * runtime still admits -- by a seal written to policy alone, or by one that
+ * raced a refresh -- falls through to the sequencer, which closes, drains
+ * and evicts that runtime and then refuses inside the recovery fence.  A
+ * legacy row reads as not ACTIVE; NOT_FOUND means the row vanished after the
+ * foreach, and the fence answers for it too.  The predicate is the darwin
+ * published proof's. */
+static wyrelog_error_t
+restore_unseal_policy_active (RestoreUnsealContext *context,
+    gboolean *out_active)
+{
+  *out_active = FALSE;
+  if (context->info.sealed)
+    return WYRELOG_E_OK;
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  wyrelog_error_t rc = wyl_policy_store_read_graph_authority
+        (context->policy, context->tenant_id, context->graph_id_copy,
+          &authority);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    return WYRELOG_E_OK;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  *out_active = authority != NULL
+      && authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE
+      && !authority->sealed_compatibility;
+  wyl_policy_graph_authority_record_free (authority);
+  return WYRELOG_E_OK;
+}
+
 static wyrelog_error_t
 restore_unseal_graph (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *tenant_id,
@@ -91,14 +124,21 @@ restore_unseal_graph (wyl_policy_store_t *policy, const gchar *fact_root,
               &current);
     gboolean had_entry = rc == WYRELOG_E_OK;
     /* A retry after a lost response may find the normal lifecycle handoff
-     * already published and open. Accept that ready runtime; otherwise run
-     * the regular sealed-graph unseal sequencer. */
+     * already published and open. Accept that ready runtime, but only on a
+     * graph that policy still holds ACTIVE and unsealed (#1569); otherwise
+     * run the regular sealed-graph unseal sequencer. */
     if (rc == WYRELOG_E_OK && current.state == WYL_FACT_GRAPH_RUNTIME_READY
         && current.admission == WYL_FACT_GRAPH_ADMISSION_OPEN
         && current.queryable) {
-      wyl_fact_graph_runtime_status_clear (&current);
-      wyl_fact_graph_key_clear (&key);
-      goto done;
+      gboolean active = FALSE;
+      wyrelog_error_t policy_rc = restore_unseal_policy_active (&context,
+              &active);
+      if (policy_rc != WYRELOG_E_OK || active) {
+        rc = policy_rc;
+        wyl_fact_graph_runtime_status_clear (&current);
+        wyl_fact_graph_key_clear (&key);
+        goto done;
+      }
     }
     wyl_fact_graph_runtime_status_clear (&current);
     if (rc == WYRELOG_E_NOT_FOUND)
@@ -4267,6 +4307,81 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
 #endif
 }
 
+#ifdef __linux__
+/* Whether any name of a graph's WAL family, as the artifact namespace
+ * names it, is present.  The TERMINAL re-proof refuses all of them.  Only
+ * a name the held directory reports absent counts as absent; anything else
+ * it finds there, a plain file or not, counts as present. */
+static void
+tenant_v8_wal_present (WylFactGraphDirectory *directory,
+    gboolean *out_present)
+{
+  static const gchar *const wal_names[] = {
+    "facts.duckdb.wal", "facts.duckdb.wal.checkpoint",
+    "facts.duckdb.wal.recovery",
+  };
+  *out_present = FALSE;
+  for (guint i = 0; !*out_present && i < G_N_ELEMENTS (wal_names); i++) {
+    gint fd = -1;
+    wyrelog_error_t rc = wyl_fact_graph_directory_open_file (directory,
+            wal_names[i], FALSE, &fd);
+    if (fd >= 0)
+      g_close (fd, NULL);
+    *out_present = rc != WYRELOG_E_NOT_FOUND;
+  }
+}
+
+/* A restored graph written after a reopen, or before a retry, may hold a
+ * WAL no engine owns: runtime engines hold no DuckDB handle, so evicting
+ * one never checkpoints (#1569).  With the root writer lease and the
+ * graph's quiescence held, open the store read-write without provisioning
+ * recovery or quota reconciliation and close it checked, so DuckDB's
+ * shutdown checkpoint folds the WAL into the main file.  The opener serves
+ * ACTIVE and SEALED graphs only, so a DEGRADED graph with a WAL is POLICY.
+ * Open contention and a failed checked close answer as themselves; a WAL
+ * that survives a clean close is POLICY. */
+static wyrelog_error_t
+tenant_v8_absorb_wal (wyl_policy_store_t *policy, const gchar *fact_root,
+    const gchar *tenant_id, const gchar *graph_id,
+    WylFactGraphDirectory *directory)
+{
+  gboolean present = FALSE;
+  tenant_v8_wal_present (directory, &present);
+  if (!present)
+    return WYRELOG_E_OK;
+  wyl_fact_store_t *store = NULL;
+  wyrelog_error_t rc = wyl_fact_store_open_provisioned_graph_no_recovery
+        (policy, fact_root, tenant_id, graph_id, TRUE, &store);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  rc = wyl_fact_store_close_checked (store);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  tenant_v8_wal_present (directory, &present);
+  return present ? WYRELOG_E_POLICY : WYRELOG_E_OK;
+}
+
+/* The recovery-only unseal refuses, with POLICY, a graph that is not ACTIVE
+ * inside its fence.  After publication an operator may seal a restored
+ * graph, and a direct caller may degrade one (#1569); that state stands:
+ * the graph is skipped and terminalize records it.  Any other state, or a
+ * failed read, keeps the POLICY. */
+static wyrelog_error_t
+tenant_v8_operator_state (wyl_policy_store_t *policy, const gchar *tenant_id,
+    const gchar *graph_id)
+{
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  if (wyl_policy_store_read_graph_authority (policy, tenant_id, graph_id,
+      &authority) != WYRELOG_E_OK || authority == NULL)
+    return WYRELOG_E_POLICY;
+  gboolean operator_state =
+      authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_SEALED
+      || authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;
+  wyl_policy_graph_authority_record_free (authority);
+  return operator_state ? WYRELOG_E_OK : WYRELOG_E_POLICY;
+}
+#endif
+
 wyrelog_error_t
 wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
   (wyl_policy_store_t *policy, const gchar *fact_root,
@@ -4378,6 +4493,9 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
         WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
     rc = check_runtime (runtime, &held[i].key);
     if (rc == WYRELOG_E_OK)
+      rc = tenant_v8_absorb_wal (policy, fact_root, journal.tenant_id,
+              graph->graph_id, &held[i].directory);
+    if (rc == WYRELOG_E_OK)
       rc = wyl_fact_graph_restore_selected_cleanup_shape_open
             (&resolver, &held[i].directory, lease,
               graph->old_provisioning_uuid, operation_uuid,
@@ -4404,12 +4522,31 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
   g_free (held);
   wyl_fact_graph_resolver_clear (&resolver);
   g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  /* After the proof and before any graph is reopened: a test seals a graph
+   * here, the window a direct caller that ignores the policy-write
+   * serialization can reach (#1569). */
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-unseal",
+            finalize_checkpoint_data);
+#endif
   for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);
     rc = restore_unseal_graph (policy, fact_root, runtime, journal.tenant_id,
             graph->graph_id, drain_timeout_us);
+    if (rc == WYRELOG_E_POLICY)
+      rc = tenant_v8_operator_state (policy, journal.tenant_id,
+              graph->graph_id);
   }
+#ifdef WYL_TEST_HANDLE_SEAMS
+  /* After the loop and before terminalize: a test fails the terminalize
+   * once, or moves a graph here, to prove the retry and the recorded state
+   * (#1569). */
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-terminalize",
+            finalize_checkpoint_data);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_offline_restore_commit_terminalize (policy,
             expected);

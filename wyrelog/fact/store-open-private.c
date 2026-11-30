@@ -231,6 +231,16 @@ wyl_fact_store_open_provisioned_graph_observed
 }
 
 wyrelog_error_t
+wyl_fact_store_open_provisioned_graph_no_recovery
+  (wyl_policy_store_t *policy_store, const gchar *fact_root,
+    const gchar *tenant_id, const gchar *graph_id, gboolean writable,
+    wyl_fact_store_t **out_store)
+{
+  return open_provisioned_graph_observed (policy_store, fact_root, tenant_id,
+             graph_id, writable, NULL, NULL, FALSE, out_store);
+}
+
+wyrelog_error_t
 wyl_fact_store_recompute_graph_physical_quota (wyl_policy_store_t *policy,
     const gchar *fact_root, const gchar *tenant, const gchar *graph,
     WylFactResourceRecorder *recorder, const gchar *actor, const gchar *request_id,
