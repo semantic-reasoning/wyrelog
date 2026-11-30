@@ -8666,10 +8666,11 @@ tenant_v8_prepare (SessionFixture *f, const gchar *mode, guint64 revision,
         f->fixture.root, &info, f->fixture.runtime, -1, &outcome), ==,
         WYRELOG_E_OK);
     wyl_fact_graph_unseal_outcome_clear (&outcome);
-    /* The unseal must leave the WAL for the tail to absorb, or this case
-     * would pass without exercising the absorb. */
-    if (expect->check_wal)
-      g_assert_true (tenant_v8_wal_exists (f, "alpha"));
+    /* The unseal publishes an engine, which replays the WAL written while
+     * sealed, so the tail meets a live engine rather than an orphan WAL.
+     * The orphan-WAL absorb is covered by published-sealed-wal and
+     * published-wal-no-engine; this case proves the row outlives the
+     * seal, the unseal and the tail. */
     published[0] += 2;
   } else if (g_str_equal (mode, "published-wal-no-engine")) {
     tenant_v8_write_wal (f, "alpha");
