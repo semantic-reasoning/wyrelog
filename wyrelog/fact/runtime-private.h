@@ -383,6 +383,18 @@ wyrelog_error_t wyl_fact_graph_runtime_manager_close_admission_with_previous
     guint64 *out_admission_generation);
 wyrelog_error_t wyl_fact_graph_runtime_manager_open_admission
   (WylFactGraphRuntimeManager * manager, const WylFactGraphKey * key);
+/* The seal's close (#1569): close_admission, except that a key the
+ * runtime has never held is minted CLOSED and EMPTY instead of answering
+ * NOT_FOUND.  Refresh never overrides an existing entry's admission, so the
+ * minted entry refuses a later build from a policy snapshot taken before
+ * the seal.  *out_minted (may be NULL) reports whether an entry was minted.
+ * BUSY once the manager is shut down or the entry abandoned, or while the
+ * entry is quiesced or mid-publication.  *out_minted may be TRUE even with
+ * BUSY: a race won after the mint leaves the CLOSED entry in place, and its
+ * barrier holds. */
+wyrelog_error_t wyl_fact_graph_runtime_manager_close_admission_or_mint
+  (WylFactGraphRuntimeManager *manager, const WylFactGraphKey *key,
+    gboolean *out_minted);
 
 /* Temporarily closes one graph and waits for admitted builds and snapshot
  * callbacks to finish. It returns BUSY if a publication handoff or ordered
