@@ -572,14 +572,13 @@ wyrelog_error_t wyl_fact_graph_runtime_manager_evict_closed
  * on it -- because sharing a body does not test it.
  *
  * A key the runtime has never held is MINTED CLOSED rather than refused.  A
- * graph created after boot and sealed live may have none: a mutation would
- * have minted one, but nothing else does, and seal S2 treats that NOT_FOUND
- * as success because the durable bit carries the barrier alone until the next
- * boot materializes an entry.  Refusing here would leave an unseal with only
- * plain refresh, which mints OPEN and would expose the graph before anyone
- * reopened it.  Minting is the only time this call writes admission --
- * set_admission is the axis's real writer -- so an entry already in the map
- * keeps what it has and this can never re-close a graph somebody reopened.
+ * graph sealed in policy alone, without the seal sequencer, may have none.
+ * (A sequenced seal now mints a CLOSED entry at S2 itself, #1569.)  Refusing
+ * here would leave an unseal with only plain refresh, which mints OPEN and
+ * would expose the graph before anyone reopened it.  Minting is the only
+ * time this call writes admission -- set_admission is the axis's real
+ * writer -- so an entry already in the map keeps what it has and this can
+ * never re-close a graph somebody reopened.
  *
  * Gate order follows drain, the other status-filling primitive: abandoned is
  * tested before admission, because a filled status is read state first and a

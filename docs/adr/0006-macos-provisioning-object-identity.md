@@ -1100,11 +1100,36 @@ unseal gets `POLICY` the same way, and the tenant journal stays
 unterminalized. One residual remains:
 before any fence, `restore_unseal_graph` accepts a runtime that is `READY`,
 `OPEN` and queryable, and returns `OK` for a graph durably sealed while
-still admitting, the state a seal leaves when it found no runtime entry to
-close. That residual stands while #1569, the seal's own fix, is out
-of this change. `tests/test-darwin-restore-bind-wiring.py` pins the
+still admitting. `tests/test-darwin-restore-bind-wiring.py` pins the
 call (E_RESTORE_UNSEAL_RECOVERY); `tests/test-fact-graph-seal.c` pins the
 refusal.
+
+The seal no longer produces that state (#1569). The daemon could: a graph
+is created with no runtime entry, and its first schema register or mutation
+releases the policy write and then refreshes holding only replay admission,
+while the seal holds the policy write and the coordinator lock but not
+replay admission. A refresh builds from the policy it read and nothing
+re-reads the seal when it publishes, so one that read the graph unsealed
+and reached the runtime after the seal's close (S2) minted an `OPEN` entry
+on a durably sealed graph whenever S2 had found no entry to close; that
+could happen even after the seal returned. S2 now closes admission with
+`wyl_fact_graph_runtime_manager_close_admission_or_mint`, which mints the
+entry `CLOSED` when the runtime holds none, and refresh never overrides an
+existing entry's admission, so the late refresh answers `BUSY`. S5 evicts
+the minted entry like any other, which leaves it `CLOSED` and `EVICTED` and
+out of status listings; an operator unseal rebuilds and reopens it. If the
+durable write is known not to have committed, the compensation reopens the
+minted entry, `OPEN` and `EMPTY`, which is what a later refresh would have
+minted; a graph refused at S4, such as one still provisioning, is left that
+way too. If the write's outcome is unknown, the entry stays `CLOSED` until
+the next boot. A `BUSY` close after the mint means a restore quiescence or
+a publication claimed the fresh entry first; that owner expects it
+`CLOSED`, so the seal answers `BUSY` and leaves it. A seal written to
+policy alone, without the sequencer, still leaves any runtime it did not
+close admitting, and boot replay run concurrently with a seal can still
+reopen from its snapshot; the daemon does neither. A tenant seal is a
+tenant-level fence that reopens the runtimes it closed by design and sets no
+graph seal bit, so it cannot produce this state.
 
 | Durable observation | Required recovery result |
 | --- | --- |
