@@ -1016,7 +1016,30 @@ static const gchar offline_restore_receipts_legacy_sql[] =
     "completed_at INTEGER NOT NULL CHECK(typeof(completed_at)='integer' AND completed_at>=0),"
     "CHECK((scope='tenant' AND selected_graph_id IS NULL) OR "
     "(scope='graph' AND selected_graph_id IS NOT NULL)));";
+#define OFFLINE_RESTORE_TERMINAL_LIFECYCLE_COLUMN \
+  "terminal_lifecycle_state TEXT NOT NULL DEFAULT 'active' " \
+  "CHECK(terminal_lifecycle_state IN ('active','sealed','degraded'))"
+/* terminal_lifecycle_state is the graph's lifecycle when its restore
+ * terminalized (#1569).  It sits where ALTER TABLE ADD COLUMN puts it, after
+ * the last column and before the table constraints, so a migrated store and
+ * a fresh one store the same SQL apart from whitespace. */
 static const gchar offline_restore_terminal_history_sql[] =
+    "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history ("
+    "operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,scope TEXT NOT NULL "
+    "CHECK(scope IN ('tenant','graph')) ,"
+    "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL,"
+    "old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,"
+    "tenant_lifecycle_generation INTEGER NOT NULL,"
+    "tenant_reconciliation_generation INTEGER NOT NULL,"
+    "graph_lifecycle_generation INTEGER NOT NULL,"
+    "graph_reconciliation_generation INTEGER NOT NULL,"
+    "journal_revision INTEGER NOT NULL,companion_basename TEXT NOT NULL,"
+    "phase TEXT NOT NULL,attempt INTEGER NOT NULL,created_at INTEGER NOT NULL,"
+    "updated_at INTEGER NOT NULL," OFFLINE_RESTORE_TERMINAL_LIFECYCLE_COLUMN
+    ",PRIMARY KEY(operation_uuid,graph_id),"
+    "FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid) "
+    "DEFERRABLE INITIALLY DEFERRED);";
+static const gchar offline_restore_terminal_history_legacy_sql[] =
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history ("
     "operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,scope TEXT NOT NULL "
     "CHECK(scope IN ('tenant','graph')) ,"
@@ -1528,7 +1551,7 @@ static const gchar offline_restore_schema_ddl[] =
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_tenant_claims (tenant_id TEXT PRIMARY KEY,operation_uuid TEXT NOT NULL UNIQUE,FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id),FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT);"
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_graph_claims (tenant_id TEXT NOT NULL,graph_id TEXT NOT NULL,operation_uuid TEXT NOT NULL UNIQUE,PRIMARY KEY(tenant_id,graph_id),FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id),FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT);"
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_receipts (operation_uuid TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')),selected_graph_id TEXT,manifest_sha256 BLOB NOT NULL CHECK(typeof(manifest_sha256)='blob' AND length(manifest_sha256)=32),final_revision INTEGER NOT NULL CHECK(typeof(final_revision)='integer' AND final_revision>=1),terminal_state TEXT NOT NULL CHECK(terminal_state IN ('aborted','committed')),completed_at INTEGER NOT NULL CHECK(typeof(completed_at)='integer' AND completed_at>=0),graph_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_count)='integer' AND graph_count BETWEEN 0 AND 1024),CHECK((scope='tenant' AND selected_graph_id IS NULL) OR (scope='graph' AND selected_graph_id IS NOT NULL)));"
-    "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history (operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')) ,graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL,old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,tenant_lifecycle_generation INTEGER NOT NULL,tenant_reconciliation_generation INTEGER NOT NULL,graph_lifecycle_generation INTEGER NOT NULL,graph_reconciliation_generation INTEGER NOT NULL,journal_revision INTEGER NOT NULL,companion_basename TEXT NOT NULL,phase TEXT NOT NULL,attempt INTEGER NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(operation_uuid,graph_id),FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid) DEFERRABLE INITIALLY DEFERRED);"
+    "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history (operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')) ,graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL,old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,tenant_lifecycle_generation INTEGER NOT NULL,tenant_reconciliation_generation INTEGER NOT NULL,graph_lifecycle_generation INTEGER NOT NULL,graph_reconciliation_generation INTEGER NOT NULL,journal_revision INTEGER NOT NULL,companion_basename TEXT NOT NULL,phase TEXT NOT NULL,attempt INTEGER NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL," OFFLINE_RESTORE_TERMINAL_LIFECYCLE_COLUMN ",PRIMARY KEY(operation_uuid,graph_id),FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid) DEFERRABLE INITIALLY DEFERRED);"
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_guard (operation_uuid TEXT PRIMARY KEY,FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid));"
     "CREATE TRIGGER IF NOT EXISTS fact_offline_restore_terminal_history_no_update BEFORE UPDATE ON fact_offline_restore_terminal_history BEGIN SELECT RAISE(ABORT,'restore terminal history is immutable'); END;"
     "CREATE TRIGGER IF NOT EXISTS fact_offline_restore_terminal_history_no_delete BEFORE DELETE ON fact_offline_restore_terminal_history BEGIN SELECT RAISE(ABORT,'restore terminal history is permanent'); END;"
@@ -12783,6 +12806,29 @@ migrate_offline_restore_receipt_graph_count (sqlite3 *db)
   return rc;
 }
 
+/* Stores from before #1569 have terminal history without
+ * terminal_lifecycle_state.  Every such row was written by a terminalize
+ * that required its graph to be active and unsealed, so the column's
+ * default is true for all of them.  An older binary refuses the migrated
+ * table, as it does after the receipt graph_count migration. */
+static wyrelog_error_t
+migrate_offline_restore_terminal_history_lifecycle (sqlite3 *db)
+{
+  wyrelog_error_t rc = graph_authority_object_matches (db, "table",
+          "fact_offline_restore_terminal_history",
+          offline_restore_terminal_history_sql);
+  if (rc != WYRELOG_E_POLICY)
+    return rc;
+  rc = graph_authority_object_matches (db, "table",
+          "fact_offline_restore_terminal_history",
+          offline_restore_terminal_history_legacy_sql);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  return exec_sql (db,
+             "ALTER TABLE main.fact_offline_restore_terminal_history "
+             "ADD COLUMN " OFFLINE_RESTORE_TERMINAL_LIFECYCLE_COLUMN ";");
+}
+
 static wyrelog_error_t
 validate_offline_restore_schema (sqlite3 *db)
 {
@@ -13039,6 +13085,8 @@ migrate_offline_restore_schema (sqlite3 *db)
   }
   if (rc == WYRELOG_E_OK)
     rc = migrate_offline_restore_receipt_graph_count (db);
+  if (rc == WYRELOG_E_OK)
+    rc = migrate_offline_restore_terminal_history_lifecycle (db);
   return rc == WYRELOG_E_OK ? validate_offline_restore_schema (db) : rc;
 }
 
@@ -47253,21 +47301,35 @@ offline_restore_commit_terminalize_locked (wyl_policy_store_t *store,
   if (rc == WYRELOG_E_OK && !terminal_rows_match)
     rc = step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
 
+  /* verify_sql above has just required every graph to be active and
+   * unsealed in this transaction, so each history row records 'active'. */
   const gchar *history_select = expected->scope ==
       WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ?
       "INSERT INTO main.fact_offline_restore_terminal_history "
+      "(operation_uuid,tenant_id,scope,graph_id,replacement_uuid,"
+      "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,attempt,created_at,updated_at,terminal_lifecycle_state) "
       "SELECT restore_operation_uuid,tenant_id,'tenant',graph_id,replacement_uuid,"
       "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
       "tenant_reconciliation_generation,graph_lifecycle_generation,"
       "graph_reconciliation_generation,journal_revision,companion_basename,"
-      "phase,0,created_at,updated_at FROM main.fact_tenant_restore_replacements "
+      "phase,0,created_at,updated_at,'active' "
+      "FROM main.fact_tenant_restore_replacements "
       "WHERE restore_operation_uuid=? AND phase='verified';" :
       "INSERT INTO main.fact_offline_restore_terminal_history "
+      "(operation_uuid,tenant_id,scope,graph_id,replacement_uuid,"
+      "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,attempt,created_at,updated_at,terminal_lifecycle_state) "
       "SELECT restore_operation_uuid,tenant_id,'graph',graph_id,replacement_uuid,"
       "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
       "tenant_reconciliation_generation,graph_lifecycle_generation,"
       "graph_reconciliation_generation,journal_revision,companion_basename,"
-      "phase,attempt,created_at,updated_at FROM main.fact_graph_restore_replacements "
+      "phase,attempt,created_at,updated_at,'active' "
+      "FROM main.fact_graph_restore_replacements "
       "WHERE restore_operation_uuid=? AND phase='verified';";
   stmt = NULL;
   if (rc == WYRELOG_E_OK)

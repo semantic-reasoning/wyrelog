@@ -2151,6 +2151,7 @@ CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history (
     attempt INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    terminal_lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK(terminal_lifecycle_state IN ('active','sealed','degraded')),
     PRIMARY KEY(operation_uuid,graph_id),
     FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid)
         DEFERRABLE INITIALLY DEFERRED

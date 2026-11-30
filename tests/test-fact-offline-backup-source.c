@@ -26405,7 +26405,8 @@ daemon_commit_assert_rows (DaemonCommit *d)
       "(SELECT count(*) FROM fact_offline_restore_receipts"
       " WHERE operation_uuid=?1 AND terminal_state='committed'),"
       "(SELECT count(*) FROM fact_offline_restore_terminal_history"
-      " WHERE operation_uuid=?1);", -1, &rows, NULL), ==, SQLITE_OK);
+      " WHERE operation_uuid=?1 AND terminal_lifecycle_state='active');",
+      -1, &rows, NULL), ==, SQLITE_OK);
   g_assert_cmpint (sqlite3_bind_text (rows, 1, daemon_commit_operation, -1,
       SQLITE_TRANSIENT), ==, SQLITE_OK);
   g_assert_cmpint (sqlite3_step (rows), ==, SQLITE_ROW);
