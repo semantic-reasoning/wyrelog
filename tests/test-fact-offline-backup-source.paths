@@ -398,6 +398,13 @@
 /fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/substituted-rollback
 /fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/symlink-rollback
 /fact-offline-backup-source/macos/tenant/retain/commit-sync-rollback/wrong-evidence
+/fact-offline-backup-source/macos/tenant/v5/prove/applied
+/fact-offline-backup-source/macos/tenant/v5/prove/evidence
+/fact-offline-backup-source/macos/tenant/v5/prove/phase-not-6
+/fact-offline-backup-source/macos/tenant/v5/prove/rollback-missing
+/fact-offline-backup-source/macos/tenant/v5/prove/stale-active
+/fact-offline-backup-source/macos/tenant/v5/prove/strays
+/fact-offline-backup-source/macos/tenant/v5/prove/substituted-main
 /fact-offline-backup-source/multi-graph-copy
 /fact-offline-backup-source/publication-authority/corrupt
 /fact-offline-backup-source/publication-authority/policy

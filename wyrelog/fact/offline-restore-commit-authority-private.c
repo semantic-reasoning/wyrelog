@@ -4059,7 +4059,7 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete
       || expected_revision == 0 || expected_revision >= G_MAXINT64
       || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -4105,6 +4105,17 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete
     else
       graph_count = journal.graphs->len;
   }
+#ifdef __APPLE__
+  /* Every graph's ACTIVE record and evidence, read after the first
+   * reacquire has proved each record ACTIVE under the journal's old
+   * operation and before any graph is quiesced or opened.  The reacquires
+   * pin that operation before this read and after the shape, so the held
+   * operation is the journal's by construction, and with no transaction
+   * here no stale compare could differ from it. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_provenance_load_all (policy, &journal, held,
+            graph_count);
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -4136,10 +4147,21 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete
   for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);
+#ifdef __APPLE__
+    /* The published namespace by the held evidence, with no replacement
+     * reserved; a locator refusal here is an operator wedge (ADR 0006). */
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
+              (&resolver, &held[i].directory, lease,
+            held[i].darwin_provisioning_uuid, &held[i].darwin_evidence,
+            operation_uuid, &graph->expected_main_identity,
+            &graph->staged_main_identity, graph->logical_bytes));
+#else
     rc = wyl_fact_graph_restore_tenant_post_publish_shape_open
           (&resolver, &held[i].directory, lease, graph->old_provisioning_uuid,
             operation_uuid, &graph->expected_main_identity,
             &graph->staged_main_identity);
+#endif
   }
   if (rc == WYRELOG_E_OK)
     rc = tenant_commit_v5_prove_reacquire (policy, lease, &resolver,
@@ -4151,6 +4173,9 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_fact_graph_resolver_clear (&resolver);
