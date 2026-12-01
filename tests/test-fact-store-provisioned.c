@@ -191,7 +191,8 @@ test_open_provisioned_pair_persists_across_reopen (void)
 
 /* #1569: a tenant restore's resume finds a WAL no engine owns beside a
  * restored graph, and absorbs it by opening the graph without recovery and
- * closing it checked.  Leave such a WAL through the live bridge with the
+ * closing it; production uses close_final, the forced form of the checked
+ * close this test calls.  Leave such a WAL through the live bridge with the
  * shutdown checkpoint disabled; the control asserts it survived the close,
  * so the absorb below is not vacuous. */
 static void
