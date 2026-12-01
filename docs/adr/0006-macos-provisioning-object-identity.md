@@ -1154,9 +1154,15 @@ writer lease and the graph's quiescence held, the tail absorbs a WAL that
 no engine owns: runtime engines hold no DuckDB handle, so eviction never
 checkpoints, and a write after a reopen or before a retry leaves the WAL
 beside the restored file. It opens an `ACTIVE` or `SEALED` graph without
-recovery or quota reconciliation, closes it checked so DuckDB's shutdown
-checkpoint folds the WAL in, and answers `POLICY` if any WAL name
-survives; a `DEGRADED` graph with a WAL is `POLICY`. Fencing the graph
+recovery or quota reconciliation, closes it with the consuming
+`wyl_fact_store_close_final` so DuckDB's shutdown checkpoint folds the WAL
+in and a close that cannot settle still frees the store and its lock, and
+answers `POLICY` if any WAL name survives. A `DEGRADED` graph with a WAL
+and a full concurrent-open quota each leave the WAL and answer `POLICY`,
+as a leftover WAL did before #1569; a checkpoint write that fails leaves
+it too and answers the close's own error, `IO` for a failed write, where
+it answered `POLICY` before. Either way `resume` stays blocked until the
+operator clears the cause. Fencing the graph
 seal while a tenant restore is pending was rejected: it would block an
 incident seal behind a resume that cannot finish. Tenant seal and graph
 creation in the tenant already answer `BUSY` until `resume` completes.
