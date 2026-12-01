@@ -347,6 +347,28 @@ wyrelog/fact/offline-restore-resume-private.c with comments stripped:
   it calls only wyl_policy_store_offline_restore_load, exactly once: only
   its steps read the graph or mutate (E_PROMOTE_RESUME_DIRECT).
 
+Tenant resume rules (check_tenant_resume_rules), on the same source
+(#1303 U6-5):
+
+- every wyl_fact_offline_restore_tenant_* function defined there is listed
+  in exactly one of TENANT_RESUME_OPEN, whose members pass
+  check_refusing_gate, and TENANT_RESUME_LINUX, whose members still open
+  with ``#ifndef __linux__``, refuse in its true arm and have an ``#else``
+  (E_TENANT_RESUME_FENCE);
+- the #else of the gate of wyl_fact_offline_restore_tenant_commit_v5_run
+  holds no conditional (E_TENANT_V5_RUN_ARMS); it switches on
+  ``selected->next_op``, calls each of the six tenant commit step runs
+  exactly once and calls the completion proof exactly once, as the operand
+  of a ``return`` (E_TENANT_V5_RUN_STEPS); of the store entries it calls
+  only wyl_fact_offline_restore_journal_store_load and
+  wyl_policy_store_offline_restore_load, once each and in that order, and
+  no wyl_fact_graph_*, provider, shape, capture, execute or _with_effect
+  call (E_TENANT_V5_RUN_DIRECT); and it never compares rc with a refusal,
+  nor has a continue or goto after the step switch, and the statement
+  right after the switch is ``if (rc != WYRELOG_E_OK) return rc;``, so a
+  step's or the proof's POLICY or BUSY reaches the caller as is rather
+  than being retried in process (E_TENANT_V5_RUN_NO_RETRY).
+
 Tenant bind-all rule (check_tenant_bind_all_rules), on the authority
 source: the first conditional of
 wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run is exactly
@@ -626,10 +648,10 @@ and each of those rule sets fails on the other's fixture with
 E_HTTP_COMMIT_ANCHOR or E_NO_FUNCTION.  The locator fixture is the real
 core and both entries after #1303 U6-4a, and its rules fail with
 E_NO_FUNCTION on the admission fixture.  The resume fixtures are the real
-bodies;
-each rule set fails with E_NO_FUNCTION on the other file's fixtures, so
-neither passes vacuously, and both spellings of the refusing arm's cast
-pass in every gated dispatcher.
+bodies, with the three tenant dispatchers still fenced to Linux as
+gate-only stubs; each rule set fails with E_NO_FUNCTION on the other file's
+fixtures, so neither passes vacuously, and both spellings of the refusing
+arm's cast pass in every gated dispatcher.
 """
 
 from __future__ import annotations
@@ -2078,10 +2100,109 @@ def check_promote_resume_rules(source: str) -> None:
         )
 
 
+TENANT_V5_RUN = "wyl_fact_offline_restore_tenant_commit_v5_run"
+# The tenant dispatchers opened to macOS in place, and those that still
+# refuse off Linux.  Every tenant dispatcher defined in the resume source
+# is in exactly one of them; each later unit that opens one moves it.
+TENANT_RESUME_OPEN = (TENANT_V5_RUN,)
+TENANT_RESUME_LINUX = (
+    "wyl_fact_offline_restore_tenant_replacements_run",
+    "wyl_fact_offline_restore_tenant_selected_cleanup_run",
+    "wyl_fact_offline_restore_tenant_commit_resume_one",
+)
+TENANT_RESUME_PREFIX = "wyl_fact_offline_restore_tenant_"
+TENANT_V5_RUN_STEPS = tuple(
+    f"wyl_fact_offline_restore_tenant_commit_{step}_run"
+    for step in ("sync_staged", "retain", "sync_rollback", "sync_retain_dir",
+                 "publish", "sync_publish_dir"))
+# The store entries the v5 dispatcher calls itself, in order: the journal
+# and the policy claim it reloads before each step.
+TENANT_V5_RUN_STORE_CALLS = ["wyl_fact_offline_restore_journal_store_load",
+                             "wyl_policy_store_offline_restore_load"]
+TENANT_V5_RUN_BANNED = re.compile(
+    r"(?<![\w])(?:wyl_fact_graph_\w+|wyl_fact_artifact_transition_\w+"
+    r"|\w*(?:shape|capture|execute|with_effect)\w*)\s*\(")
+TENANT_V5_RUN_SWITCH = re.compile(r"(?<![\w])switch\s*\(\s*selected->next_op"
+                                  r"\s*\)")
+TENANT_V5_RUN_REFUSAL_RETURN = re.compile(
+    r"\s*if\s*\(\s*rc\s*!=\s*WYRELOG_E_OK\s*\)\s*return\s+rc\s*;")
+TENANT_V5_RUN_RETRY_COMPARE = re.compile(
+    r"(?<![\w])rc\s*[!=]=\s*WYRELOG_E_(?!OK\b)\w+")
+
+
+def check_tenant_resume_rules(source: str) -> None:
+    """The tenant resume dispatchers (#1303 U6-5)."""
+    for name in TENANT_RESUME_OPEN:
+        check_refusing_gate(function_body(source, name), name,
+                            "E_TENANT_RESUME_FENCE")
+    for name in TENANT_RESUME_LINUX:
+        split = gate_arms(function_body(source, name), name,
+                          "E_TENANT_RESUME_FENCE")
+        if (split is None or split[0] != "#ifndef __linux__"
+                or not refuses(split[1]) or split[2] is None):
+            raise ContractError(
+                f"E_TENANT_RESUME_FENCE: {name} must still refuse off Linux"
+                " behind #ifndef __linux__ with an #else"
+            )
+    for name in dict.fromkeys(DEFINITION_NAME.findall(source)):
+        if (name.startswith(TENANT_RESUME_PREFIX)
+                and name not in TENANT_RESUME_OPEN + TENANT_RESUME_LINUX):
+            raise ContractError(
+                f"E_TENANT_RESUME_FENCE: {name} is a tenant dispatcher that"
+                " is neither opened to macOS nor fenced to Linux"
+            )
+
+    body = function_body(source, TENANT_V5_RUN)
+    shared = check_refusing_gate(body, TENANT_V5_RUN, "E_TENANT_RESUME_FENCE")
+    if re.search(r"^\s*#\s*(?:if|elif|else|endif)", shared, re.M):
+        raise ContractError(
+            f"E_TENANT_V5_RUN_ARMS: the #else of the gate of {TENANT_V5_RUN}"
+            " must hold no conditional: every platform difference lives"
+            " behind the step runs and the completion proof"
+        )
+    switch = TENANT_V5_RUN_SWITCH.search(shared)
+    after = (None if switch is None
+             else c_statement_end(shared, switch.end()))
+    if (after is None
+            or any(count_calls(shared, step) != 1
+                   for step in TENANT_V5_RUN_STEPS)
+            or count_calls(shared, TENANT_V5_PROVE) != 1
+            or not re.search(r"(?<![\w])return\s+" + TENANT_V5_PROVE
+                             + r"\s*\(", shared)):
+        raise ContractError(
+            f"E_TENANT_V5_RUN_STEPS: {TENANT_V5_RUN} must switch on the"
+            " selected graph's next op, call each of the six step runs"
+            f" exactly once and return {TENANT_V5_PROVE}, called exactly"
+            " once"
+        )
+    store = [re.sub(r"\s*\($", "", match.group(0))
+             for match in STORE_ENTRY.finditer(body)]
+    banned = TENANT_V5_RUN_BANNED.search(body)
+    if store != TENANT_V5_RUN_STORE_CALLS or banned is not None:
+        raise ContractError(
+            f"E_TENANT_V5_RUN_DIRECT: {TENANT_V5_RUN} may reach the store"
+            f" only through {' and '.join(TENANT_V5_RUN_STORE_CALLS)}, in"
+            " that order, and may call no shape, locator, provider or"
+            " effect: only its steps read the graph or mutate"
+        )
+    if (TENANT_V5_RUN_RETRY_COMPARE.search(shared)
+            or re.search(r"(?<![\w])(?:continue|goto)(?![\w])",
+                         shared[after:])
+            or not TENANT_V5_RUN_REFUSAL_RETURN.match(shared, after)):
+        raise ContractError(
+            f"E_TENANT_V5_RUN_NO_RETRY: {TENANT_V5_RUN} must return every"
+            " refusal of a step or of the completion proof as is: no"
+            " compare of rc against a refusal, no continue or goto after"
+            " the step switch, and the statement after the switch returns"
+            " rc when it is not OK"
+        )
+
+
 def check_resume_source(source: str) -> None:
     source = strip_comments(source)
     check_finalize_resume_rules(source)
     check_promote_resume_rules(source)
+    check_tenant_resume_rules(source)
 
 
 HTTP_SOURCE = "wyrelog/daemon/http.c"
@@ -4997,6 +5118,197 @@ wyrelog_error_t wyl_fact_offline_restore_graph_selected_promote_resume_run(
 }
 """
 
+# The real body of the tenant v5 dispatcher, from RESUME_SOURCE after
+# #1303 U6-5, and the three tenant dispatchers still fenced to Linux as
+# gate-only stubs in the spelling of each.
+TENANT_RESUME_FIXTURE = """\
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_commit_v5_run
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    WylFactOfflineRestoreJournal *out_committed)
+{
+  if (out_committed != NULL)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  if (policy == NULL || fact_root == NULL || *fact_root == '\\0'
+      || runtime == NULL || operation_uuid == NULL || *operation_uuid == '\\0'
+      || expected_revision == 0 || expected_revision >= G_MAXINT64
+      || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  gint64 deadline = 0;
+  if (drain_timeout_us > 0) {
+    gint64 now = g_get_monotonic_time ();
+    deadline = drain_timeout_us > G_MAXINT64 - now ? G_MAXINT64 :
+        now + drain_timeout_us;
+  }
+  guint64 revision = expected_revision;
+  for (;;) {
+    g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+    WylPolicyOfflineRestoreRecord *record = NULL;
+    g_autoptr (GBytes) canonical = NULL;
+    wyrelog_error_t rc = wyl_fact_offline_restore_journal_store_load
+          (policy, operation_uuid, &journal);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+              &record);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
+    if (rc == WYRELOG_E_OK && (journal.revision != revision
+        || record->revision != revision
+        || !g_bytes_equal (canonical, record->journal_blob)))
+      rc = WYRELOG_E_BUSY;
+    wyl_policy_offline_restore_record_free (record);
+    if (rc == WYRELOG_E_OK
+        && (journal.version != WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION
+        || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+        || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+        || journal.graphs == NULL || journal.graphs->len == 0
+        || journal.policy_generation_published
+        || journal.lifecycle_handoff_complete))
+      rc = WYRELOG_E_POLICY;
+    if (rc != WYRELOG_E_OK)
+      return rc;
+    const WylFactOfflineRestoreJournalGraph *selected = NULL;
+    gboolean terminal = TRUE;
+    for (guint i = 0; i < journal.graphs->len; i++) {
+      const WylFactOfflineRestoreJournalGraph *graph =
+          g_ptr_array_index (journal.graphs, i);
+      if (graph == NULL || graph->old_provisioning_uuid == NULL
+          || !graph->replay_preflighted || graph->expected_main_absent)
+        return WYRELOG_E_POLICY;
+      gboolean done = graph->transition_state ==
+          WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED_DURABLE
+          && graph->next_op == WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE
+          && graph->pending_op == WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+          && graph->attempt == WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED
+          && !graph->transition_terminal;
+      if (done)
+        continue;
+      terminal = FALSE;
+      gint rank = step_rank (graph->next_op);
+      if (rank < 0)
+        return WYRELOG_E_POLICY;
+      if (graph->attempt == WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN
+          && graph->pending_op != graph->next_op)
+        return WYRELOG_E_POLICY;
+      if (!wyl_fact_offline_restore_tenant_commit_step_eligible
+            (&journal, graph->graph_id, graph->next_op))
+        continue;
+      gboolean unknown = graph->attempt ==
+          WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN;
+      gboolean selected_unknown = selected != NULL && selected->attempt ==
+          WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN;
+      if (selected == NULL || (unknown && !selected_unknown)
+          || (unknown == selected_unknown
+          && rank < step_rank (selected->next_op)))
+        selected = graph;
+    }
+    gint64 remaining = drain_timeout_us;
+    if (deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0)
+        return WYRELOG_E_BUSY;
+    }
+    if (terminal)
+      return wyl_fact_offline_restore_tenant_commit_v5_prove_complete
+               (policy, fact_root, runtime, operation_uuid, revision,
+                 remaining, out_committed);
+    if (selected == NULL)
+      return WYRELOG_E_POLICY;
+    g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+    switch (selected->next_op) {
+      case WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED:
+        rc = wyl_fact_offline_restore_tenant_commit_sync_staged_run
+              (policy, fact_root, runtime, operation_uuid,
+                selected->graph_id, revision, remaining, &committed);
+        break;
+      case WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN:
+        rc = wyl_fact_offline_restore_tenant_commit_retain_run
+              (policy, fact_root, runtime, operation_uuid,
+                selected->graph_id, revision, remaining, &committed);
+        break;
+      case WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_ROLLBACK_FILE:
+        rc = wyl_fact_offline_restore_tenant_commit_sync_rollback_run
+              (policy, fact_root, runtime, operation_uuid,
+                selected->graph_id, revision, remaining, &committed);
+        break;
+      case WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_RETAIN_DIR:
+        rc = wyl_fact_offline_restore_tenant_commit_sync_retain_dir_run
+              (policy, fact_root, runtime, operation_uuid,
+                selected->graph_id, revision, remaining, &committed);
+        break;
+      case WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH:
+        rc = wyl_fact_offline_restore_tenant_commit_publish_run
+              (policy, fact_root, runtime, operation_uuid,
+                selected->graph_id, revision, remaining, &committed);
+        break;
+      case WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR:
+        rc = wyl_fact_offline_restore_tenant_commit_sync_publish_dir_run
+              (policy, fact_root, runtime, operation_uuid,
+                selected->graph_id, revision, remaining, &committed);
+        break;
+      default:
+        return WYRELOG_E_POLICY;
+    }
+    if (rc != WYRELOG_E_OK)
+      return rc;
+    if (committed.revision <= revision)
+      return WYRELOG_E_POLICY;
+    revision = committed.revision;
+  }
+#endif
+}
+
+
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_replacements_run
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    WylFactOfflineRestoreJournal *out_committed)
+{
+#ifndef __linux__
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  return WYRELOG_E_OK;
+#endif
+}
+
+wyrelog_error_t wyl_fact_offline_restore_tenant_selected_cleanup_run(
+  wyl_policy_store_t *policy, const gchar *fact_root,
+  WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+  guint64 expected_revision, gint64 drain_timeout_us,
+  WylFactOfflineRestoreJournal *out_committed) {
+#ifndef __linux__
+  (void)drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  return WYRELOG_E_OK;
+#endif
+}
+
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_commit_resume_one
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    WylFactOfflineRestoreJournal *out_committed)
+{
+#ifndef __linux__
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  return WYRELOG_E_OK;
+#endif
+}
+"""
+
 # The real http.c commit handler region after #1303 U5-16, inside a trimmed
 # handler whose receipt branch keeps a JSON literal with an unbalanced
 # brace.
@@ -6111,6 +6423,7 @@ POSITIVE = {
 RESUME_POSITIVE = {
     FINALIZE_RESUME_RUN: FINALIZE_RESUME_RUN_FIXTURE,
     PROMOTE_RESUME_RUN: PROMOTE_RESUME_RUN_FIXTURE,
+    TENANT_V5_RUN: TENANT_RESUME_FIXTURE,
 }
 
 
@@ -8660,6 +8973,28 @@ def promote_resume_proof_moved(text: str) -> str:
         PROMOTE_RESUME_LOAD_LINES + PROMOTE_RESUME_PROOF_LINES, 1)
 
 
+TV5 = TENANT_V5_RUN
+TENANT_V5_RUN_REVISION_LINE = "  guint64 revision = expected_revision;\n"
+TENANT_V5_RUN_RETURN_LINES = (
+    "    if (rc != WYRELOG_E_OK)\n"
+    "      return rc;\n"
+    "    if (committed.revision <= revision)\n"
+)
+TENANT_V5_RUN_PROVE_LINE = (
+    "      return wyl_fact_offline_restore_tenant_commit_v5_prove_complete\n"
+)
+
+
+def tenant_fence_opened(name: str):
+    """The Linux fence of ``name`` in TENANT_RESUME_FIXTURE opened to macOS
+    in place, as the v5 dispatcher is."""
+    def transform(text: str) -> str:
+        start = re.search(r"(?<![\w])" + name + r"\s*\(", text).end()
+        return (text[:start]
+                + text[start:].replace("#ifndef __linux__\n", V5_GATE_LINE, 1))
+    return transform
+
+
 RESUME_MUTANTS = (
     ("finalize resume: gate back to #ifndef __linux__", FR, replace(
         REPLAY_GATE + "\n", "#ifndef __linux__\n"),
@@ -8784,6 +9119,74 @@ RESUME_MUTANTS = (
     ("promote resume: journal load called twice", PRR, promote_resume_added(
         "wyl_policy_store_offline_restore_load(policy,"
         " finalized->operation_uuid, &record)"), "E_PROMOTE_RESUME_DIRECT"),
+    ("tenant v5 run: gate back to #ifndef __linux__", TV5, replace(
+        V5_GATE_LINE, "#ifndef __linux__\n", 1), "E_TENANT_RESUME_FENCE"),
+    ("tenant v5 run: gate refusal returns OK", TV5, replace(
+        V5_REFUSAL_LINES,
+        "  (void) drain_timeout_us;\n  return WYRELOG_E_OK;\n#else\n", 1),
+     "E_TENANT_RESUME_FENCE"),
+    ("tenant v5 run: Apple arm inside the shared arm", TV5, replace(
+        TENANT_V5_RUN_REVISION_LINE,
+        "#ifdef __APPLE__\n  (void) runtime;\n#endif\n"
+        + TENANT_V5_RUN_REVISION_LINE, 1), "E_TENANT_V5_RUN_ARMS"),
+    ("tenant v5 run: POLICY retried", TV5, replace(
+        TENANT_V5_RUN_RETURN_LINES,
+        "    if (rc == WYRELOG_E_POLICY)\n      continue;\n"
+        + TENANT_V5_RUN_RETURN_LINES, 1), "E_TENANT_V5_RUN_NO_RETRY"),
+    ("tenant v5 run: BUSY retried", TV5, replace(
+        TENANT_V5_RUN_RETURN_LINES,
+        "    if (rc == WYRELOG_E_BUSY)\n      continue;\n"
+        + TENANT_V5_RUN_RETURN_LINES, 1), "E_TENANT_V5_RUN_NO_RETRY"),
+    ("tenant v5 run: every refusal retried", TV5, replace(
+        TENANT_V5_RUN_RETURN_LINES,
+        "    if (rc != WYRELOG_E_OK)\n      continue;\n", 1),
+     "E_TENANT_V5_RUN_NO_RETRY"),
+    ("tenant v5 run: a refusal falls through to the next pass", TV5,
+     replace(
+         TENANT_V5_RUN_RETURN_LINES,
+         "    if (rc == WYRELOG_E_OK)\n"
+         "      revision = committed.revision;\n"
+         "    if (committed.revision <= revision)\n", 1),
+     "E_TENANT_V5_RUN_NO_RETRY"),
+    ("tenant v5 run: completion proof called twice", TV5, replace(
+        TENANT_V5_RUN_PROVE_LINE,
+        "    (void) wyl_fact_offline_restore_tenant_commit_v5_prove_complete\n"
+        "               (policy, fact_root, runtime, operation_uuid,"
+        " revision,\n"
+        "                 remaining, out_committed);\n"
+        + TENANT_V5_RUN_PROVE_LINE, 1), "E_TENANT_V5_RUN_STEPS"),
+    ("tenant v5 run: completion proof not returned", TV5, replace(
+        TENANT_V5_RUN_PROVE_LINE,
+        TENANT_V5_RUN_PROVE_LINE.replace("return ", "rc = ", 1), 1),
+     "E_TENANT_V5_RUN_STEPS"),
+    ("tenant v5 run: PUBLISH not called", TV5, replace(
+        "rc = wyl_fact_offline_restore_tenant_commit_publish_run\n",
+        "rc = publish_skipped\n", 1), "E_TENANT_V5_RUN_STEPS"),
+    ("tenant v5 run: a direct shape call", TV5, replace(
+        TENANT_V5_RUN_RETURN_LINES,
+        "    (void) wyl_fact_graph_restore_darwin_unreserved_post_publish"
+        "_shape_open\n"
+        "        (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0);\n"
+        + TENANT_V5_RUN_RETURN_LINES, 1), "E_TENANT_V5_RUN_DIRECT"),
+    ("tenant v5 run: another store read", TV5, replace(
+        TENANT_V5_RUN_RETURN_LINES,
+        "    (void) wyl_policy_store_offline_restore_load (policy,"
+        " operation_uuid,\n        NULL);\n"
+        + TENANT_V5_RUN_RETURN_LINES, 1), "E_TENANT_V5_RUN_DIRECT"),
+    ("tenant replacements: gate opened to macOS", TV5,
+     tenant_fence_opened("wyl_fact_offline_restore_tenant_replacements_run"),
+     "E_TENANT_RESUME_FENCE"),
+    ("tenant selected cleanup: gate opened to macOS", TV5,
+     tenant_fence_opened(
+         "wyl_fact_offline_restore_tenant_selected_cleanup_run"),
+     "E_TENANT_RESUME_FENCE"),
+    ("tenant resume one: gate opened to macOS", TV5,
+     tenant_fence_opened("wyl_fact_offline_restore_tenant_commit_resume_one"),
+     "E_TENANT_RESUME_FENCE"),
+    ("tenant resume: an unlisted dispatcher", TV5, lambda text: text
+     + "\nwyrelog_error_t\nwyl_fact_offline_restore_tenant_extra_run\n"
+     "  (gint64 drain_timeout_us)\n{\n" + V5_GATE_LINE + V5_REFUSAL_LINES
+     + "  return WYRELOG_E_OK;\n#endif\n}\n", "E_TENANT_RESUME_FENCE"),
 )
 
 
@@ -9190,6 +9593,10 @@ def self_test() -> None:
         PRR: PROMOTE_RESUME_RUN_FIXTURE.replace(
             "  return WYRELOG_E_POLICY;\n#else\n",
             "  /* U5-15 */ return WYRELOG_E_POLICY;\n#else\n", 1),
+        TV5: re.sub(r"\(void\) ?drain_timeout_us;",
+                    lambda match: "(void)drain_timeout_us;"
+                    if " " in match.group(0) else "(void) drain_timeout_us;",
+                    TENANT_RESUME_FIXTURE),
     }
     for name, text in spelled.items():
         if text == RESUME_POSITIVE[name]:
