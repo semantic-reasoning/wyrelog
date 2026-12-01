@@ -284,6 +284,12 @@ restore tail ends with (#1303 U5-15a), on every platform:
   allowed.  The refusal itself lives in graph-seal-private.c, which this
   guard does not read: the runtime tests in tests/test-fact-graph-seal.c
   pin it.
+- its early accept of a READY, OPEN, queryable runtime comes after exactly
+  one call to restore_unseal_policy_active, which reads
+  wyl_policy_store_read_graph_authority once and requires
+  WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE and !authority->sealed_compatibility,
+  so a graph sealed while its runtime still admits falls through to the
+  recovery fence (#1569, E_RESTORE_UNSEAL_EARLY_ACCEPT).
 
 Resume dispatcher rules (check_resume_source), on
 wyrelog/fact/offline-restore-resume-private.c with comments stripped:
@@ -667,6 +673,15 @@ MARK_PUBLISHED = "wyl_fact_offline_restore_journal_mark_policy_published"
 MARK_HANDOFF = "wyl_fact_offline_restore_journal_mark_lifecycle_handoff"
 AUTHORITY_CALL = "wyl_policy_store_read_graph_authority"
 RESTORE_UNSEAL = "restore_unseal_graph"
+RESTORE_UNSEAL_POLICY = "restore_unseal_policy_active"
+RESTORE_UNSEAL_ACCEPT = ("if (policy_rc != WYRELOG_E_OK || active) {"
+                         " rc = policy_rc;")
+RESTORE_UNSEAL_NOT_FOUND = ("if (rc == WYRELOG_E_NOT_FOUND)"
+                            " return WYRELOG_E_OK;")
+RESTORE_UNSEAL_PREDICATE = (
+    "*out_active = authority != NULL"
+    " && authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE"
+    " && !authority->sealed_compatibility;")
 RECOVERY_UNSEAL_CALL = "wyl_fact_graph_unseal_recovery_with_root_lease"
 RESTORE_UNSEAL_BANNED = re.compile(
     r"\bwyl_fact_graph_unseal(_with_root_lease(_bounded)?|_for_test|_core)?"
@@ -1572,8 +1587,44 @@ def check_published_rules(source: str) -> None:
         )
 
 
+def flatten_c(text: str) -> str:
+    return re.sub(r"\(\s+", "(", re.sub(r"\s+", " ", text))
+
+
+def check_restore_unseal_early_accept(source: str, body: str) -> None:
+    calls = count_calls(body, RESTORE_UNSEAL_POLICY)
+    accept = body.find("goto done;")
+    call = re.search(r"\b" + RESTORE_UNSEAL_POLICY + r"\s*\(", body)
+    if calls != 1 or call is None or accept < 0 or call.start() > accept:
+        raise ContractError(
+            f"E_RESTORE_UNSEAL_EARLY_ACCEPT: {RESTORE_UNSEAL} must call"
+            f" {RESTORE_UNSEAL_POLICY} exactly once, before its early"
+            " accept, so a ready runtime is accepted only on a graph policy"
+            " holds ACTIVE and unsealed"
+        )
+    if RESTORE_UNSEAL_ACCEPT not in flatten_c(body):
+        raise ContractError(
+            f"E_RESTORE_UNSEAL_EARLY_ACCEPT: {RESTORE_UNSEAL} must accept"
+            " early only on an OK read that answered active, and return a"
+            " read error"
+        )
+    helper = function_body(source, RESTORE_UNSEAL_POLICY)
+    flat = flatten_c(helper)
+    if (count_calls(helper, AUTHORITY_CALL) != 1
+            or flat.count("*out_active = ") != 2
+            or "*out_active = FALSE;" not in flat
+            or RESTORE_UNSEAL_NOT_FOUND not in flat
+            or RESTORE_UNSEAL_PREDICATE not in flat):
+        raise ContractError(
+            f"E_RESTORE_UNSEAL_EARLY_ACCEPT: {RESTORE_UNSEAL_POLICY} must"
+            f" read {AUTHORITY_CALL} once, answer NOT_FOUND as not active,"
+            " and require ACTIVE and !sealed_compatibility"
+        )
+
+
 def check_restore_unseal_rules(source: str) -> None:
     body = function_body(source, RESTORE_UNSEAL)
+    check_restore_unseal_early_accept(source, body)
     if count_calls(body, RECOVERY_UNSEAL_CALL) != 1:
         raise ContractError(
             f"E_RESTORE_UNSEAL_RECOVERY: {RESTORE_UNSEAL} must call"
@@ -4045,14 +4096,21 @@ restore_unseal_graph (wyl_policy_store_t *policy, const gchar *fact_root,
               &current);
     gboolean had_entry = rc == WYRELOG_E_OK;
     /* A retry after a lost response may find the normal lifecycle handoff
-     * already published and open. Accept that ready runtime; otherwise run
-     * the regular sealed-graph unseal sequencer. */
+     * already published and open. Accept that ready runtime, but only on a
+     * graph that policy still holds ACTIVE and unsealed (#1569); otherwise
+     * run the regular sealed-graph unseal sequencer. */
     if (rc == WYRELOG_E_OK && current.state == WYL_FACT_GRAPH_RUNTIME_READY
         && current.admission == WYL_FACT_GRAPH_ADMISSION_OPEN
         && current.queryable) {
-      wyl_fact_graph_runtime_status_clear (&current);
-      wyl_fact_graph_key_clear (&key);
-      goto done;
+      gboolean active = FALSE;
+      wyrelog_error_t policy_rc = restore_unseal_policy_active (&context,
+              &active);
+      if (policy_rc != WYRELOG_E_OK || active) {
+        rc = policy_rc;
+        wyl_fact_graph_runtime_status_clear (&current);
+        wyl_fact_graph_key_clear (&key);
+        goto done;
+      }
     }
     wyl_fact_graph_runtime_status_clear (&current);
     if (rc == WYRELOG_E_NOT_FOUND)
@@ -4098,6 +4156,31 @@ done:
   g_free (context.storage_path);
   g_free (context.owner_scope);
   return rc;
+}
+"""
+
+# The real body of the early-accept policy read (#1569).
+RESTORE_UNSEAL_POLICY_FIXTURE = """\
+static wyrelog_error_t
+restore_unseal_policy_active (RestoreUnsealContext *context,
+    gboolean *out_active)
+{
+  *out_active = FALSE;
+  if (context->info.sealed)
+    return WYRELOG_E_OK;
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  wyrelog_error_t rc = wyl_policy_store_read_graph_authority
+        (context->policy, context->tenant_id, context->graph_id_copy,
+          &authority);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    return WYRELOG_E_OK;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  *out_active = authority != NULL
+      && authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE
+      && !authority->sealed_compatibility;
+  wyl_policy_graph_authority_record_free (authority);
+  return WYRELOG_E_OK;
 }
 """
 
@@ -5559,6 +5642,7 @@ POSITIVE = {
         SELECT_RESUME_RUN_FIXTURE,
     "darwin_selected_namespace_prove": DARWIN_SELECTED_PROVE_FIXTURE,
     "restore_unseal_graph": RESTORE_UNSEAL_FIXTURE,
+    "restore_unseal_policy_active": RESTORE_UNSEAL_POLICY_FIXTURE,
     TENANT_BIND_ALL_RUN: TENANT_BIND_ALL_FIXTURE,
     TENANT_BIND_RUN: TENANT_BIND_RUN_FIXTURE,
     TENANT_BIND_PROVE: TENANT_BIND_PROVE_FIXTURE,
@@ -7226,6 +7310,51 @@ MUTANTS = (
     ("restore unseal: store unseal added", RU, restore_unseal_added(
         "wyl_policy_store_unseal_fact_graph_with_result (policy, tenant_id,"
         " graph_id, &result)"), "E_RESTORE_UNSEAL_RECOVERY"),
+    ("restore unseal: early accept skips the policy read", RU, replace(
+        "restore_unseal_policy_active (&context,",
+        "restore_unseal_skip_policy (&context,"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: accept before the policy read", RU, replace(
+        "      gboolean active = FALSE;\n",
+        "      goto done;\n      gboolean active = FALSE;\n"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: policy read drops the lifecycle test",
+     "restore_unseal_policy_active", replace(
+         "WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE",
+         "WYL_POLICY_GRAPH_LIFECYCLE_SEALED"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: policy read ignores the seal bit",
+     "restore_unseal_policy_active", replace(
+         "!authority->sealed_compatibility",
+         "authority->sealed_compatibility"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: early accept on a negative read", RU, replace(
+        "if (policy_rc != WYRELOG_E_OK || active) {",
+        "if (policy_rc != WYRELOG_E_OK || !active) {"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: early accept swallows a read error", RU, replace(
+        "        rc = policy_rc;\n", "        rc = WYRELOG_E_OK;\n"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: early accept always", RU, replace(
+        "if (policy_rc != WYRELOG_E_OK || active) {",
+        "if (policy_rc != WYRELOG_E_OK || TRUE) {"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: policy read takes a vanished row as active",
+     "restore_unseal_policy_active", replace(
+         "  if (rc == WYRELOG_E_NOT_FOUND)\n    return WYRELOG_E_OK;\n",
+         "  if (rc == WYRELOG_E_NOT_FOUND) {\n    *out_active = TRUE;\n"
+         "    return WYRELOG_E_OK;\n  }\n"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: policy read joins its tests with or",
+     "restore_unseal_policy_active", replace(
+         "WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE\n      &&",
+         "WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE\n      ||"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
+    ("restore unseal: policy read skips the authority",
+     "restore_unseal_policy_active", replace(
+         "wyl_policy_store_read_graph_authority",
+         "wyl_policy_store_read_graph_cached"),
+     "E_RESTORE_UNSEAL_EARLY_ACCEPT"),
     ("restore unseal: authority transition added", RU, restore_unseal_added(
         "wyl_policy_store_transition_graph_authority (policy, tenant_id,"
         " graph_id, from, to, error, generation, reconciliation, &result)"),

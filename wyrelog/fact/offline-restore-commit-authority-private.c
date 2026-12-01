@@ -61,6 +61,36 @@ restore_unseal_graph_info (const wyl_policy_fact_graph_info_t *info,
   return WYRELOG_E_OK;
 }
 
+/* Whether the early accept below may stand on the runtime alone (#1569): the
+ * graph must be ACTIVE and unsealed in policy.  A graph sealed while its
+ * runtime still admits -- by a seal written to policy alone, or by one that
+ * raced a refresh -- falls through to the sequencer, which closes, drains
+ * and evicts that runtime and then refuses inside the recovery fence.  A
+ * legacy row reads as not ACTIVE; NOT_FOUND means the row vanished after the
+ * foreach, and the fence answers for it too.  The predicate is the darwin
+ * published proof's. */
+static wyrelog_error_t
+restore_unseal_policy_active (RestoreUnsealContext *context,
+    gboolean *out_active)
+{
+  *out_active = FALSE;
+  if (context->info.sealed)
+    return WYRELOG_E_OK;
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  wyrelog_error_t rc = wyl_policy_store_read_graph_authority
+        (context->policy, context->tenant_id, context->graph_id_copy,
+          &authority);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    return WYRELOG_E_OK;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  *out_active = authority != NULL
+      && authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE
+      && !authority->sealed_compatibility;
+  wyl_policy_graph_authority_record_free (authority);
+  return WYRELOG_E_OK;
+}
+
 static wyrelog_error_t
 restore_unseal_graph (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *tenant_id,
@@ -91,14 +121,21 @@ restore_unseal_graph (wyl_policy_store_t *policy, const gchar *fact_root,
               &current);
     gboolean had_entry = rc == WYRELOG_E_OK;
     /* A retry after a lost response may find the normal lifecycle handoff
-     * already published and open. Accept that ready runtime; otherwise run
-     * the regular sealed-graph unseal sequencer. */
+     * already published and open. Accept that ready runtime, but only on a
+     * graph that policy still holds ACTIVE and unsealed (#1569); otherwise
+     * run the regular sealed-graph unseal sequencer. */
     if (rc == WYRELOG_E_OK && current.state == WYL_FACT_GRAPH_RUNTIME_READY
         && current.admission == WYL_FACT_GRAPH_ADMISSION_OPEN
         && current.queryable) {
-      wyl_fact_graph_runtime_status_clear (&current);
-      wyl_fact_graph_key_clear (&key);
-      goto done;
+      gboolean active = FALSE;
+      wyrelog_error_t policy_rc = restore_unseal_policy_active (&context,
+              &active);
+      if (policy_rc != WYRELOG_E_OK || active) {
+        rc = policy_rc;
+        wyl_fact_graph_runtime_status_clear (&current);
+        wyl_fact_graph_key_clear (&key);
+        goto done;
+      }
     }
     wyl_fact_graph_runtime_status_clear (&current);
     if (rc == WYRELOG_E_NOT_FOUND)
@@ -4404,6 +4441,14 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
   g_free (held);
   wyl_fact_graph_resolver_clear (&resolver);
   g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  /* After the proof and before any graph is reopened: a test seals a graph
+   * here, the window a direct caller that ignores the policy-write
+   * serialization can reach (#1569). */
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-unseal",
+            finalize_checkpoint_data);
+#endif
   for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);

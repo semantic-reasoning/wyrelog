@@ -453,7 +453,9 @@
 /fact-offline-backup-source/restore-reserved-graph-abort
 /fact-offline-backup-source/restore-staging-bad-checksum
 /fact-offline-backup-source/restore-staging-coordinator
+/fact-offline-backup-source/restore-unseal-recovery/published-receipt-sealed-open
 /fact-offline-backup-source/restore-unseal-recovery/published-receipt-sealed-since
+/fact-offline-backup-source/restore-unseal-recovery/tenant-published-sealed-open
 /fact-offline-backup-source/rollback/absent-main
 /fact-offline-backup-source/rollback/crash/begin
 /fact-offline-backup-source/rollback/crash/complete
