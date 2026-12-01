@@ -8356,6 +8356,61 @@ arm_tenant_finalize_completion_response (const gchar *point,
 }
 #endif
 
+#ifdef WYL_TEST_HANDLE_SEAMS
+/* #1569: between the tenant v8 proof and its unseal loop, reopen alpha's
+ * runtime READY and OPEN through the recovery unseal, then seal alpha in
+ * policy alone, so the loop meets a sealed graph whose runtime admits. */
+typedef struct
+{
+  wyl_policy_store_t *policy;
+  const gchar *root;
+  WylFactGraphRuntimeManager *runtime;
+  gboolean fired;
+} TenantV8SealOpen;
+
+static wyrelog_error_t
+tenant_v8_seal_open (const gchar *point, gpointer user_data)
+{
+  TenantV8SealOpen *probe = user_data;
+  if (probe->fired || !g_str_equal (point, "tenant-v8-before-unseal"))
+    return WYRELOG_E_OK;
+  probe->fired = TRUE;
+  WylFactGraphKey key = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "alpha"), ==,
+      WYRELOG_E_OK);
+  wyrelog_error_t rc =
+      wyl_fact_graph_runtime_manager_close_admission (probe->runtime, &key);
+  g_assert_true (rc == WYRELOG_E_OK || rc == WYRELOG_E_NOT_FOUND);
+  gboolean evicted = FALSE;
+  rc = wyl_fact_graph_runtime_manager_evict_closed (probe->runtime, &key,
+          &evicted);
+  g_assert_true (rc == WYRELOG_E_OK || rc == WYRELOG_E_NOT_FOUND);
+  WylFactRootWriterLease *lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (probe->root, &lease),
+      ==, WYRELOG_E_OK);
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a", .graph_id = "alpha",
+  };
+  WylFactGraphUnsealOutcome outcome = { 0 };
+  g_assert_cmpint (wyl_fact_graph_unseal_recovery_with_root_lease
+        (probe->policy, probe->root, lease, &info, probe->runtime, -1,
+      &outcome), ==, WYRELOG_E_OK);
+  wyl_fact_graph_unseal_outcome_clear (&outcome);
+  wyl_fact_root_writer_lease_release (lease);
+  WylFactGraphRuntimeStatus status = { 0 };
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (probe->runtime,
+      &key, &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_READY);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+  g_assert_true (status.queryable);
+  wyl_fact_graph_runtime_status_clear (&status);
+  g_assert_cmpint (wyl_policy_store_seal_fact_graph (probe->policy,
+      "tenant-a", "alpha"), ==, WYRELOG_E_OK);
+  wyl_fact_graph_key_clear (&key);
+  return WYRELOG_E_OK;
+}
+#endif
+
 static void
 test_tenant_selected_cleanup_dispatch (gconstpointer data)
 {
@@ -8546,6 +8601,50 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
         WYRELOG_E_OK);
     revision = f.committed.revision;
     wyl_fact_offline_restore_journal_clear (&f.committed);
+  }else if (g_str_equal (mode, "published-sealed-open")) {
+    /* The restore unseal accepts a ready runtime only on a graph policy
+     * holds ACTIVE and unsealed (#1569).  alpha is sealed with its runtime
+     * admitting, so the loop's first unseal closes and evicts that runtime
+     * and the recovery fence refuses: POLICY, no receipt, and the journal
+     * stays published.  Before #1569 the runtime was accepted and only the
+     * terminalize refused, leaving alpha sealed and serving queries. */
+    TenantV8SealOpen probe = {
+      .policy = f.fixture.policy,
+      .root = f.fixture.root,
+      .runtime = f.fixture.runtime,
+    };
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (tenant_v8_seal_open, &probe);
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_selected_cleanup_run
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, revision, 0, &f.committed), ==, WYRELOG_E_POLICY);
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+    g_assert_true (probe.fired);
+    g_assert_null (f.committed.graphs);
+    WylFactGraphKey alpha = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&alpha, "tenant-a", "alpha"),
+        ==, WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus status = { 0 };
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+          (f.fixture.runtime, &alpha, &status), ==, WYRELOG_E_OK);
+    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    g_assert_false (status.queryable);
+    wyl_fact_graph_runtime_status_clear (&status);
+    wyl_fact_graph_key_clear (&alpha);
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+          (f.fixture.policy, session_operation, &receipt), ==,
+        WYRELOG_E_NOT_FOUND);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (f.fixture.policy, session_operation, &f.committed), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpuint (f.committed.version, ==,
+        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION);
+    wyl_fact_offline_restore_journal_clear (&f.committed);
+    g_clear_pointer (&f.journal_before, g_bytes_unref);
+    session_fixture_clear (&f);
+    return;
   }else if (g_str_equal (mode, "unlink-restart")) {
     const gchar *failure = "restore-selected-after-companion-unlink";
     wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
@@ -13755,8 +13854,10 @@ static void test_graph_restore_replacement_reservation(gconstpointer data) {
   gboolean darwin_carry = g_strcmp0 (data, "darwin-evidence-carry") == 0;
   gboolean darwin_migration_reserved =
       g_strcmp0 (data, "darwin-evidence-migration-reserved") == 0;
-  gboolean seal_replay = g_strcmp0 (data, "published-receipt-sealed-since")
+  gboolean seal_open = g_strcmp0 (data, "published-receipt-sealed-open")
       == 0;
+  gboolean seal_replay = g_strcmp0 (data, "published-receipt-sealed-since")
+      == 0 || seal_open;
 #ifndef __linux__
   if (seal_replay) {
     g_test_skip ("the Linux published proof replays a receipt");
@@ -15226,13 +15327,55 @@ static void test_graph_restore_replacement_reservation(gconstpointer data) {
      * operator seal after the promotion, by the full sequencer, evicts the
      * runtime; a replay of the published proof with the FINALIZED journal
      * then finds the receipt, and the restore unseal is recovery-only, so
-     * it refuses the sealed graph and writes no authority. */
-    wyl_policy_fact_graph_info_t seal_info = {
-      .tenant_id = "tenant-a", .graph_id = "alpha",
-    };
-    g_auto (WylFactGraphSealOutcome) seal_outcome = { 0 };
-    g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &seal_info,
-        fixture.runtime, 0, &seal_outcome), ==, WYRELOG_E_OK);
+     * it refuses the sealed graph and writes no authority.
+     *
+     * #1569 (published-receipt-sealed-open): a seal written to policy
+     * alone leaves the runtime READY, OPEN and queryable.  The restore
+     * unseal used to accept that runtime before any fence and answer OK
+     * over a sealed graph; it now accepts a ready runtime only on a graph
+     * policy holds ACTIVE and unsealed, so the replay closes and evicts the
+     * runtime and the recovery fence refuses.  A replay while the graph is
+     * still ACTIVE keeps the early accept: OK, with no rebuild. */
+    WylFactGraphKey sealed_key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&sealed_key, "tenant-a",
+        "alpha"), ==, WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus sealed_status = { 0 };
+    if (seal_open) {
+      WylFactGraphRuntimeStatus ready = { 0 };
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &sealed_key, &ready), ==, WYRELOG_E_OK);
+      g_assert_cmpint (ready.state, ==, WYL_FACT_GRAPH_RUNTIME_READY);
+      g_assert_cmpint (ready.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+      g_assert_true (ready.queryable);
+      g_auto (WylFactOfflineRestoreJournal) accepted = { 0 };
+      g_assert_cmpint
+        (wyl_fact_offline_restore_graph_commit_published_prove_terminal
+            (fixture.policy, fixture.root, fixture.runtime, &finalized, 0,
+          &accepted), ==, WYRELOG_E_OK);
+      WylFactGraphRuntimeStatus kept = { 0 };
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &sealed_key, &kept), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (kept.engine_generation, ==, ready.engine_generation);
+      g_assert_true (kept.queryable);
+      wyl_fact_graph_runtime_status_clear (&kept);
+      wyl_fact_graph_runtime_status_clear (&ready);
+      g_assert_cmpint (wyl_policy_store_seal_fact_graph (fixture.policy,
+          "tenant-a", "alpha"), ==, WYRELOG_E_OK);
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &sealed_key, &sealed_status), ==, WYRELOG_E_OK);
+      g_assert_cmpint (sealed_status.state, ==, WYL_FACT_GRAPH_RUNTIME_READY);
+      g_assert_cmpint (sealed_status.admission, ==,
+          WYL_FACT_GRAPH_ADMISSION_OPEN);
+      g_assert_true (sealed_status.queryable);
+      wyl_fact_graph_runtime_status_clear (&sealed_status);
+    } else {
+      wyl_policy_fact_graph_info_t seal_info = {
+        .tenant_id = "tenant-a", .graph_id = "alpha",
+      };
+      g_auto (WylFactGraphSealOutcome) seal_outcome = { 0 };
+      g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &seal_info,
+          fixture.runtime, 0, &seal_outcome), ==, WYRELOG_E_OK);
+    }
     WylPolicyGraphAuthorityRecord *sealed_authority = NULL;
     g_assert_cmpint (wyl_policy_store_read_graph_authority (fixture.policy,
         "tenant-a", "alpha", &sealed_authority), ==, WYRELOG_E_OK);
@@ -15240,18 +15383,16 @@ static void test_graph_restore_replacement_reservation(gconstpointer data) {
         WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
     const guint64 sealed_generation = sealed_authority->lifecycle_generation;
     wyl_policy_graph_authority_record_free (sealed_authority);
-    WylFactGraphKey sealed_key = { 0 };
-    g_assert_cmpint (wyl_fact_graph_key_init (&sealed_key, "tenant-a",
-        "alpha"), ==, WYRELOG_E_OK);
-    WylFactGraphRuntimeStatus sealed_status = { 0 };
-    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
-          (fixture.runtime, &sealed_key, &sealed_status), ==, WYRELOG_E_OK);
-    g_assert_false (sealed_status.state == WYL_FACT_GRAPH_RUNTIME_READY
-        && sealed_status.admission == WYL_FACT_GRAPH_ADMISSION_OPEN);
-    g_assert_cmpint (sealed_status.admission, ==,
-        WYL_FACT_GRAPH_ADMISSION_CLOSED);
-    g_assert_false (sealed_status.queryable);
-    wyl_fact_graph_runtime_status_clear (&sealed_status);
+    if (!seal_open) {
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &sealed_key, &sealed_status), ==, WYRELOG_E_OK);
+      g_assert_false (sealed_status.state == WYL_FACT_GRAPH_RUNTIME_READY
+          && sealed_status.admission == WYL_FACT_GRAPH_ADMISSION_OPEN);
+      g_assert_cmpint (sealed_status.admission, ==,
+          WYL_FACT_GRAPH_ADMISSION_CLOSED);
+      g_assert_false (sealed_status.queryable);
+      wyl_fact_graph_runtime_status_clear (&sealed_status);
+    }
     g_auto (WylFactOfflineRestoreJournal) replayed = { 0 };
     g_assert_cmpint
       (wyl_fact_offline_restore_graph_commit_published_prove_terminal
@@ -27099,6 +27240,9 @@ main (int argc, char **argv)
       "promotion-response", test_tenant_selected_cleanup_dispatch);
   g_test_add_data_func ("/fact-offline-backup-source/tenant-selected-cleanup-dispatch/unlink-restart",
       "unlink-restart", test_tenant_selected_cleanup_dispatch);
+  /* Its own meson test with the restore unseal cases (tests/meson.build). */
+  g_test_add_data_func ("/fact-offline-backup-source/restore-unseal-recovery/tenant-published-sealed-open",
+      "published-sealed-open", test_tenant_selected_cleanup_dispatch);
   g_test_add_data_func ("/fact-offline-backup-source/tenant-replacements-dispatch/reservation-response",
       "reservation", test_tenant_replacements_dispatch);
   g_test_add_data_func ("/fact-offline-backup-source/tenant-replacements-dispatch/companion-response",
@@ -27636,6 +27780,10 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/restore-unseal-recovery/"
       "published-receipt-sealed-since", "published-receipt-sealed-since",
+      test_graph_restore_replacement_reservation);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/restore-unseal-recovery/"
+      "published-receipt-sealed-open", "published-receipt-sealed-open",
       test_graph_restore_replacement_reservation);
 #endif
 #ifdef WYL_TEST_HANDLE_SEAMS

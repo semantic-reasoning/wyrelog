@@ -1066,10 +1066,11 @@ the journal's replacement would widen the published proof's contract, which
 reads only the receipt and the authority, and is left to a follow-up. The
 Linux branch for a stored published journal two revisions past the anchor is
 dead on macOS, since no macOS store holds a published journal, and stays as
-the Linux body. Opening this dispatcher does not close the seal residual
-described in the next paragraph (#1569), and it adds no new way to
-reach it: a direct caller could already call the proof and promotion, and
-the daemon serializes restore with seal through the policy write.
+the Linux body. Opening this dispatcher added no new way to reach the
+seal residual described in the next paragraph, which #1569 has since
+closed for any seal committed before the early accept reads policy: a
+direct caller could already call the proof and promotion, and the daemon
+serializes restore with seal through the policy write.
 
 The restore unseal is recovery-only, on Linux and macOS (#1303 U5-15a).
 Every restore tail, macOS or not, ends in `restore_unseal_graph`, and its
@@ -1097,12 +1098,24 @@ authority check and its unseal is refused the same way, so the proof's
 `POLICY` also means "sealed inside the fence". A direct caller that breaks
 that serialization and seals between a tenant restore's proof and its
 unseal gets `POLICY` the same way, and the tenant journal stays
-unterminalized. One residual remains:
-before any fence, `restore_unseal_graph` accepts a runtime that is `READY`,
-`OPEN` and queryable, and returns `OK` for a graph durably sealed while
-still admitting. `tests/test-darwin-restore-bind-wiring.py` pins the
-call (E_RESTORE_UNSEAL_RECOVERY); `tests/test-fact-graph-seal.c` pins the
-refusal.
+unterminalized. Before any fence, `restore_unseal_graph`
+accepts a runtime that is `READY`, `OPEN` and queryable, so that a retry
+after a lost response finds the handoff already published; since #1569 it
+accepts it only on a graph whose authority is `ACTIVE` without
+`sealed_compatibility`, the darwin published proof's predicate. A graph
+sealed while its runtime still admits falls through to the sequencer,
+which closes, drains and evicts that runtime before the recovery fence
+refuses it with `POLICY`; the same holds for any other non-`ACTIVE`
+lifecycle, matching the fence's own rule. The best-effort reopen calls
+after promotion may therefore evict such a runtime. A tenant tail that
+meets a graph sealed in policy alone now stops at that graph with
+`POLICY` and its runtime closed, where it used to accept the runtime and
+fail only at terminalize. `tests/test-darwin-restore-bind-wiring.py` pins
+the call (E_RESTORE_UNSEAL_RECOVERY) and the policy read before the early
+accept (E_RESTORE_UNSEAL_EARLY_ACCEPT); `tests/test-fact-graph-seal.c` pins
+the refusal; `tests/test-fact-offline-backup-source.c` pins both tails
+(`restore-unseal-recovery/published-receipt-sealed-open` and
+`tenant-published-sealed-open`).
 
 The seal no longer produces that state (#1569). The daemon could: a graph
 is created with no runtime entry, and its first schema register or mutation
