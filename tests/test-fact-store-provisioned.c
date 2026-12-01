@@ -189,6 +189,65 @@ test_open_provisioned_pair_persists_across_reopen (void)
   remove_root (root);
 }
 
+/* #1569: a tenant restore's resume finds a WAL no engine owns beside a
+ * restored graph, and absorbs it by opening the graph without recovery and
+ * closing it checked.  Leave such a WAL through the live bridge with the
+ * shutdown checkpoint disabled; the control asserts it survived the close,
+ * so the absorb below is not vacuous. */
+static void
+test_no_recovery_open_absorbs_wal (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *root = wyl_test_make_secure_fact_root
+        ("wyl-fact-store-provisioned-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_autoptr (wyl_policy_store_t) policy_store = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &policy_store), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (policy_store), ==,
+      WYRELOG_E_OK);
+  seed_graph (policy_store);
+  const WylPolicyGraphProvisioningInput input = {
+    .tenant_id = tenant_id,
+    .graph_id = graph_id,
+    .store_uuid = store_uuid,
+    .format_version = 1,
+    .path_encoding_version = 1,
+  };
+  WylPolicyGraphProvisioningRecord *record = NULL;
+  g_assert_cmpint (wyl_fact_graph_provisioning_run (policy_store, &input, root,
+      &record), ==, WYRELOG_E_OK);
+  wyl_policy_graph_provisioning_record_free (record);
+  g_autofree gchar *tenant_component = NULL;
+  g_autofree gchar *graph_component = NULL;
+  g_assert_cmpint (wyl_fact_graph_component_encode (tenant_id,
+      &tenant_component), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_component_encode (graph_id,
+      &graph_component), ==, WYRELOG_E_OK);
+  g_autofree gchar *wal_path = g_build_filename (root, tenant_component,
+          graph_component, "facts.duckdb.wal", NULL);
+
+  wyl_fact_store_t *store = NULL;
+  g_assert_cmpint (open_live (policy_store, root, TRUE, &store), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_store_create_schema (store), ==, WYRELOG_E_OK);
+  g_assert_true (exec_ok (store, "CREATE TABLE probe (x INTEGER);"));
+  g_assert_true (exec_ok (store, "CHECKPOINT;"));
+  g_assert_true (exec_ok (store, "PRAGMA disable_checkpoint_on_shutdown;"));
+  g_assert_true (exec_ok (store, "INSERT INTO probe VALUES (5);"));
+  g_assert_cmpint (wyl_fact_store_close_checked (store), ==, WYRELOG_E_OK);
+  g_assert_true (g_file_test (wal_path, G_FILE_TEST_EXISTS));
+
+  store = NULL;
+  g_assert_cmpint (wyl_fact_store_open_provisioned_graph_no_recovery
+        (policy_store, root, tenant_id, graph_id, TRUE, &store), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_store_close_checked (store), ==, WYRELOG_E_OK);
+  g_assert_false (g_file_test (wal_path, G_FILE_TEST_EXISTS));
+  g_assert_cmpint (probe_count (policy_store, root), ==, 1);
+  remove_root (root);
+}
+
 typedef struct
 {
   const gchar *name;
@@ -2066,6 +2125,8 @@ main (int argc, char *argv[])
   g_test_add_func (
     "/fact/store-provisioned/open-provisioned-pair-persists-across-reopen",
     test_open_provisioned_pair_persists_across_reopen);
+  g_test_add_func ("/fact/store-provisioned/no-recovery-open-absorbs-wal",
+      test_no_recovery_open_absorbs_wal);
   for (guint i = 0; i < 10; i++) {
     g_autofree gchar *name = g_strdup_printf
           ("/fact/store-provisioned/metadata/%u/%s", i / 2,

@@ -49,6 +49,9 @@
 #include "wyrelog/fact/root-writer-lease-private.h"
 #include "wyrelog/fact/store-open-private.h"
 #include "wyrelog/fact/store-private.h"
+#ifdef WYL_TEST_HANDLE_SEAMS
+#include "wyrelog/fact/store-test-seams-private.h"
+#endif
 #include "wyrelog/wyl-engine-private.h"
 #include "wyrelog/client.h"
 #include "wyrelog/daemon/delta.h"
@@ -8409,6 +8412,350 @@ tenant_v8_seal_open (const gchar *point, gpointer user_data)
   wyl_fact_graph_key_clear (&key);
   return WYRELOG_E_OK;
 }
+
+/* #1569: the published (v8) tenant tail over operator lifecycle movement.
+ * Each mode starts from the promotion-response precondition: the restore is
+ * published, both graphs ACTIVE at D+1, and the terminal receipt not yet
+ * written.  A mode moves a graph, leaves a WAL, or arms a seam; the common
+ * tail then resumes, and the mode's expectations are checked after it. */
+typedef struct
+{
+  wyl_policy_store_t *policy;
+  WylFactGraphRuntimeManager *runtime;
+  const gchar *point;
+  const gchar *graph;
+  gboolean fail_io;
+  gboolean fired;
+} TenantV8Move;
+
+typedef struct
+{
+  TenantV8Move move;
+  const gchar *history[2];
+  WylPolicyGraphLifecycleState state[2];
+  gboolean open[2];
+  guint64 generation[2];
+  gboolean check_wal;
+  gboolean create_after;
+} TenantV8Expect;
+
+static const gchar *const tenant_v8_graphs[2] = { "alpha", "zeta" };
+
+static void
+tenant_v8_seal (wyl_policy_store_t *policy,
+    WylFactGraphRuntimeManager *runtime, const gchar *graph)
+{
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a", .graph_id = graph,
+  };
+  WylFactGraphSealOutcome outcome = { 0 };
+  g_assert_cmpint (wyl_fact_graph_seal (policy, &info, runtime, -1,
+      &outcome), ==, WYRELOG_E_OK);
+  wyl_fact_graph_seal_outcome_clear (&outcome);
+}
+
+static wyrelog_error_t
+tenant_v8_move (const gchar *point, gpointer user_data)
+{
+  TenantV8Move *move = user_data;
+  if (move->fired || !g_str_equal (point, move->point))
+    return WYRELOG_E_OK;
+  move->fired = TRUE;
+  if (move->fail_io)
+    return WYRELOG_E_IO;
+  tenant_v8_seal (move->policy, move->runtime, move->graph);
+  return WYRELOG_E_OK;
+}
+
+static WylPolicyGraphAuthorityRecord *
+tenant_v8_authority (wyl_policy_store_t *policy, const gchar *graph)
+{
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  g_assert_cmpint (wyl_policy_store_read_graph_authority (policy, "tenant-a",
+      graph, &authority), ==, WYRELOG_E_OK);
+  return authority;
+}
+
+static guint64
+tenant_v8_generation (wyl_policy_store_t *policy, const gchar *graph)
+{
+  WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (policy,
+          graph);
+  guint64 generation = authority->lifecycle_generation;
+  wyl_policy_graph_authority_record_free (authority);
+  return generation;
+}
+
+static gboolean
+tenant_v8_wal_exists (SessionFixture *f, const gchar *graph)
+{
+  static const gchar *const names[] = {
+    "facts.duckdb.wal", "facts.duckdb.wal.checkpoint",
+    "facts.duckdb.wal.recovery",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (names); i++) {
+    g_autofree gchar *path = graph_file_path (&f->fixture, graph, names[i]);
+    if (g_file_test (path, G_FILE_TEST_EXISTS))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+/* Write one batch through the bridge-backed provisioned open with the
+ * shutdown checkpoint disabled, so its WAL survives the close and no
+ * engine owns it.  The control asserts the WAL is really there. */
+static void
+tenant_v8_write_wal (SessionFixture *f, const gchar *graph)
+{
+  wyl_fact_store_t *store = NULL;
+  g_assert_cmpint (wyl_fact_store_open_provisioned_graph (f->fixture.policy,
+      f->fixture.root, "tenant-a", graph, TRUE, &store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_store_test_exec_sql (store,
+      "PRAGMA disable_checkpoint_on_shutdown;"), ==, WYRELOG_E_OK);
+  const wyl_policy_fact_relation_schema_column_t columns[] = {
+    { "id", "symbol", FALSE, TRUE },
+  };
+  const wyl_policy_fact_relation_schema_options_t schema = {
+    .tenant_id = "tenant-a", .graph_id = graph,
+    .namespace_id = "backup", .relation_name = "items",
+    .schema_version = 1, .relation_visible = TRUE,
+    .columns = columns, .n_columns = G_N_ELEMENTS (columns),
+  };
+  const wyl_fact_value_t values[] = {
+    { .type = WYL_FACT_VALUE_SYMBOL, .as.text = "wal-row" },
+  };
+  const wyl_fact_row_t rows[] = { { values, G_N_ELEMENTS (values) } };
+  const wyl_fact_store_batch_t batch = {
+    .batch_id = "tenant-v8-wal", .tenant_id = "tenant-a",
+    .graph_id = graph, .namespace_id = "backup",
+    .relation_name = "items", .schema_version = 1, .source = "test",
+    .idempotency_key = "tenant-v8-wal", .op = WYL_FACT_STORE_OP_ASSERT,
+    .rows = rows, .n_rows = G_N_ELEMENTS (rows),
+  };
+  gboolean created = FALSE;
+  g_assert_cmpint (wyl_fact_store_append_batch (store, &schema, &batch,
+      &created), ==, WYRELOG_E_OK);
+  g_assert_true (created);
+  g_assert_cmpint (wyl_fact_store_close_checked (store), ==, WYRELOG_E_OK);
+  g_assert_true (tenant_v8_wal_exists (f, graph));
+}
+
+static void
+tenant_v8_assert_wal_row (SessionFixture *f, const gchar *graph)
+{
+  wyl_fact_store_t *store = NULL;
+  g_assert_cmpint (wyl_fact_store_open_provisioned_graph (f->fixture.policy,
+      f->fixture.root, "tenant-a", graph, FALSE, &store), ==, WYRELOG_E_OK);
+  gint64 count = -1;
+  g_assert_cmpint (wyl_fact_store_test_query_int64 (store,
+      "SELECT count(*) FROM fact_batches WHERE batch_id='tenant-v8-wal';",
+      &count), ==, WYRELOG_E_OK);
+  g_assert_cmpint (count, ==, 1);
+  wyl_fact_store_close (store);
+}
+
+static gchar *
+tenant_v8_history (wyl_policy_store_t *policy, const gchar *graph)
+{
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (policy),
+      "SELECT terminal_lifecycle_state FROM "
+      "fact_offline_restore_terminal_history WHERE operation_uuid=?1 "
+      "AND graph_id=?2;", -1, &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (stmt, 1, session_operation, -1,
+      SQLITE_STATIC), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (stmt, 2, graph, -1, SQLITE_STATIC), ==,
+      SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  gchar *state = g_strdup ((const gchar *) sqlite3_column_text (stmt, 0));
+  sqlite3_finalize (stmt);
+  return state;
+}
+
+static void
+tenant_v8_assert_runtime (WylFactGraphRuntimeManager *runtime,
+    const gchar *graph, gboolean open)
+{
+  WylFactGraphKey key = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", graph), ==,
+      WYRELOG_E_OK);
+  WylFactGraphRuntimeStatus status = { 0 };
+  wyrelog_error_t rc = wyl_fact_graph_runtime_manager_get_status (runtime,
+          &key, &status);
+  /* A graph left sealed or degraded serves nothing; it may hold no entry. */
+  if (!open && rc == WYRELOG_E_NOT_FOUND) {
+    wyl_fact_graph_key_clear (&key);
+    return;
+  }
+  g_assert_cmpint (rc, ==, WYRELOG_E_OK);
+  if (open) {
+    g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_READY);
+    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+    g_assert_true (status.queryable);
+  } else {
+    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    g_assert_false (status.queryable);
+  }
+  wyl_fact_graph_runtime_status_clear (&status);
+  wyl_fact_graph_key_clear (&key);
+}
+
+static void
+tenant_v8_create_refused (SessionFixture *f)
+{
+  const wyl_policy_fact_graph_column_t columns[] = {
+    { "id", "symbol" },
+  };
+  const wyl_policy_fact_graph_relation_t relations[] = {
+    { "items", columns, G_N_ELEMENTS (columns) },
+  };
+  const wyl_policy_fact_graph_create_options_t options = {
+    .tenant_id = "tenant-a", .graph_id = "gamma",
+    .fact_root = f->fixture.root, .schema_version = 1,
+    .owner_scope = "tenant-a", .relations = relations,
+    .n_relations = G_N_ELEMENTS (relations),
+  };
+  g_assert_cmpint (wyl_policy_store_create_fact_graph (f->fixture.policy,
+      &options, NULL), ==, WYRELOG_E_BUSY);
+  gchar operation_uuid[WYL_ID_STRING_BUF] = { 0 };
+  g_assert_cmpint (wyl_policy_store_create_fact_graph_provisioning
+        (f->fixture.policy, &options, NULL, operation_uuid), ==,
+      WYRELOG_E_BUSY);
+}
+
+static void
+tenant_v8_prepare (SessionFixture *f, const gchar *mode, guint64 revision,
+    TenantV8Expect *expect)
+{
+  *expect = (TenantV8Expect) {
+    .move = {
+      .policy = f->fixture.policy, .runtime = f->fixture.runtime,
+    },
+    .history = { "active", "active" },
+    .state = { WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE,
+               WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE },
+    .open = { TRUE, TRUE },
+  };
+  guint64 published[2];
+  for (guint i = 0; i < 2; i++)
+    published[i] = tenant_v8_generation (f->fixture.policy,
+            tenant_v8_graphs[i]);
+  if (g_str_equal (mode, "published-sealed")
+      || g_str_equal (mode, "published-sealed-wal")) {
+    tenant_v8_seal (f->fixture.policy, f->fixture.runtime, "alpha");
+    if (g_str_equal (mode, "published-sealed-wal")) {
+      tenant_v8_write_wal (f, "alpha");
+      expect->check_wal = TRUE;
+    }
+    expect->history[0] = "sealed";
+    expect->state[0] = WYL_POLICY_GRAPH_LIFECYCLE_SEALED;
+    expect->open[0] = FALSE;
+    published[0]++;
+  } else if (g_str_equal (mode, "published-seal-unseal")
+      || g_str_equal (mode, "published-seal-unseal-write")) {
+    tenant_v8_seal (f->fixture.policy, f->fixture.runtime, "alpha");
+    if (g_str_equal (mode, "published-seal-unseal-write")) {
+      tenant_v8_write_wal (f, "alpha");
+      expect->check_wal = TRUE;
+    }
+    wyl_policy_fact_graph_info_t info = {
+      .tenant_id = "tenant-a", .graph_id = "alpha",
+    };
+    WylFactGraphUnsealOutcome outcome = { 0 };
+    g_assert_cmpint (wyl_fact_graph_unseal_for_test (f->fixture.policy,
+        f->fixture.root, &info, f->fixture.runtime, -1, &outcome), ==,
+        WYRELOG_E_OK);
+    wyl_fact_graph_unseal_outcome_clear (&outcome);
+    /* The unseal's replay opens and cleanly closes alpha's store, which
+     * checkpoints the WAL written while sealed, so the tail finds no
+     * orphan WAL.  The orphan-WAL absorb is covered by
+     * published-sealed-wal and published-wal-no-engine; this case proves
+     * the row outlives the seal, the unseal and the tail. */
+    published[0] += 2;
+  } else if (g_str_equal (mode, "published-wal-no-engine")) {
+    tenant_v8_write_wal (f, "alpha");
+    expect->check_wal = TRUE;
+  } else if (g_str_equal (mode, "published-terminalize-retry")) {
+    expect->move.point = "tenant-v8-before-terminalize";
+    expect->move.fail_io = TRUE;
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (tenant_v8_move, &expect->move);
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_selected_cleanup_run
+          (f->fixture.policy, f->fixture.root, f->fixture.runtime,
+        session_operation, revision, 0, &f->committed), ==, WYRELOG_E_IO);
+    g_assert_true (expect->move.fired);
+    g_assert_null (f->committed.graphs);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (f->fixture.policy, session_operation, &f->committed), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpuint (f->committed.version, ==,
+        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION);
+    g_assert_cmpuint (f->committed.revision, ==, revision);
+    wyl_fact_offline_restore_journal_clear (&f->committed);
+  } else if (g_str_equal (mode, "published-seal-in-window")
+      || g_str_equal (mode, "published-seal-before-terminalize")) {
+    gboolean window = g_str_equal (mode, "published-seal-in-window");
+    guint sealed = window ? 0 : 1;
+    expect->move.point = window ? "tenant-v8-before-unseal" :
+        "tenant-v8-before-terminalize";
+    expect->move.graph = tenant_v8_graphs[sealed];
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (tenant_v8_move, &expect->move);
+    expect->history[sealed] = "sealed";
+    expect->state[sealed] = WYL_POLICY_GRAPH_LIFECYCLE_SEALED;
+    expect->open[sealed] = FALSE;
+    published[sealed]++;
+  } else if (g_str_equal (mode, "published-degraded")) {
+    WylPolicyAuthorityMutationResult result =
+        WYL_POLICY_AUTHORITY_MUTATION_STALE;
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+          (f->fixture.policy, "alpha");
+    g_assert_cmpint (wyl_policy_store_transition_graph_authority
+          (f->fixture.policy, "tenant-a", "alpha",
+        WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE, WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED,
+        WYL_POLICY_GRAPH_ERROR_INTERNAL, authority->lifecycle_generation,
+        authority->reconciliation_generation, &result), ==, WYRELOG_E_OK);
+    g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
+    wyl_policy_graph_authority_record_free (authority);
+    expect->history[0] = "degraded";
+    expect->state[0] = WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;
+    expect->open[0] = FALSE;
+    published[0]++;
+  } else if (g_str_equal (mode, "published-graph-create")) {
+    tenant_v8_create_refused (f);
+    expect->create_after = TRUE;
+  } else {
+    g_assert_not_reached ();
+  }
+  for (guint i = 0; i < 2; i++)
+    expect->generation[i] = published[i];
+}
+
+static void
+tenant_v8_verify (SessionFixture *f, TenantV8Expect *expect)
+{
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (NULL, NULL);
+  if (expect->move.point != NULL)
+    g_assert_true (expect->move.fired);
+  for (guint i = 0; i < 2; i++) {
+    const gchar *graph = tenant_v8_graphs[i];
+    g_autofree gchar *history = tenant_v8_history (f->fixture.policy, graph);
+    g_assert_cmpstr (history, ==, expect->history[i]);
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+          (f->fixture.policy, graph);
+    g_assert_cmpint (authority->lifecycle_state, ==, expect->state[i]);
+    g_assert_cmpuint (authority->lifecycle_generation, ==,
+        expect->generation[i]);
+    wyl_policy_graph_authority_record_free (authority);
+    tenant_v8_assert_runtime (f->fixture.runtime, graph, expect->open[i]);
+    g_assert_false (tenant_v8_wal_exists (f, graph));
+  }
+  if (expect->check_wal)
+    tenant_v8_assert_wal_row (f, "alpha");
+  if (expect->create_after)
+    create_graph (&f->fixture, "gamma");
+}
 #endif
 
 static void
@@ -8513,7 +8860,10 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
   }
   wyl_fact_offline_restore_journal_clear (&f.committed);
 
-  if (g_str_equal (mode, "promotion-response")) {
+  /* B's published-sealed-open arms its seam before the promotion instead. */
+  gboolean tenant_v8_mode = g_str_has_prefix (mode, "published-")
+      && !g_str_equal (mode, "published-sealed-open");
+  if (g_str_equal (mode, "promotion-response") || tenant_v8_mode) {
     for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
       g_assert_cmpint (wyl_fact_offline_restore_tenant_finalize_graph_run
             (f.fixture.policy, f.fixture.root, f.fixture.runtime,
@@ -8604,9 +8954,10 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
   }else if (g_str_equal (mode, "published-sealed-open")) {
     /* The restore unseal accepts a ready runtime only on a graph policy
      * holds ACTIVE and unsealed (#1569).  alpha is sealed with its runtime
-     * admitting, so the loop's first unseal closes and evicts that runtime
-     * and the recovery fence refuses: POLICY, no receipt, and the journal
-     * stays published.  Before #1569 the runtime was accepted and only the
+     * admitting, so the loop's unseal closes and evicts that runtime and
+     * the recovery fence refuses it.  The operator's seal stands: the loop
+     * skips alpha, still reopens zeta, and terminalize records alpha
+     * 'sealed'.  Before #1569 the runtime was accepted and only the
      * terminalize refused, leaving alpha sealed and serving queries. */
     TenantV8SealOpen probe = {
       .policy = f.fixture.policy,
@@ -8617,31 +8968,38 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
       (tenant_v8_seal_open, &probe);
     g_assert_cmpint (wyl_fact_offline_restore_tenant_selected_cleanup_run
           (f.fixture.policy, f.fixture.root, f.fixture.runtime,
-        session_operation, revision, 0, &f.committed), ==, WYRELOG_E_POLICY);
+        session_operation, revision, 0, &f.committed), ==, WYRELOG_E_OK);
     wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
       (NULL, NULL);
     g_assert_true (probe.fired);
-    g_assert_null (f.committed.graphs);
-    WylFactGraphKey alpha = { 0 };
-    g_assert_cmpint (wyl_fact_graph_key_init (&alpha, "tenant-a", "alpha"),
-        ==, WYRELOG_E_OK);
-    WylFactGraphRuntimeStatus status = { 0 };
-    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
-          (f.fixture.runtime, &alpha, &status), ==, WYRELOG_E_OK);
-    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
-    g_assert_false (status.queryable);
-    wyl_fact_graph_runtime_status_clear (&status);
-    wyl_fact_graph_key_clear (&alpha);
+    g_assert_cmpuint (f.committed.version, ==,
+        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION);
+    revision = f.committed.revision;
+    wyl_fact_offline_restore_journal_clear (&f.committed);
+    WylPolicyGraphAuthorityRecord *sealed = tenant_v8_authority
+          (f.fixture.policy, "alpha");
+    g_assert_cmpint (sealed->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+    wyl_policy_graph_authority_record_free (sealed);
+    tenant_v8_assert_runtime (f.fixture.runtime, "alpha", FALSE);
+    tenant_v8_assert_runtime (f.fixture.runtime, "zeta", TRUE);
     WylPolicyOfflineRestoreReceipt *receipt = NULL;
     g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
           (f.fixture.policy, session_operation, &receipt), ==,
-        WYRELOG_E_NOT_FOUND);
+        WYRELOG_E_OK);
+    g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+    g_assert_cmpuint (receipt->final_revision, ==, revision);
+    g_assert_cmpuint (receipt->graph_count, ==, 2);
+    wyl_policy_offline_restore_receipt_free (receipt);
+    g_autofree gchar *alpha_history = tenant_v8_history (f.fixture.policy,
+            "alpha");
+    g_autofree gchar *zeta_history = tenant_v8_history (f.fixture.policy,
+            "zeta");
+    g_assert_cmpstr (alpha_history, ==, "sealed");
+    g_assert_cmpstr (zeta_history, ==, "active");
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
           (f.fixture.policy, session_operation, &f.committed), ==,
-        WYRELOG_E_OK);
-    g_assert_cmpuint (f.committed.version, ==,
-        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION);
-    wyl_fact_offline_restore_journal_clear (&f.committed);
+        WYRELOG_E_NOT_FOUND);
     g_clear_pointer (&f.journal_before, g_bytes_unref);
     session_fixture_clear (&f);
     return;
@@ -8682,6 +9040,11 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
         WYRELOG_E_OK);
   }
 #endif
+#ifdef WYL_TEST_HANDLE_SEAMS
+  TenantV8Expect tenant_v8 = { 0 };
+  if (tenant_v8_mode)
+    tenant_v8_prepare (&f, mode, revision, &tenant_v8);
+#endif
   g_assert_cmpint (wyl_fact_offline_restore_tenant_selected_cleanup_run
         (f.fixture.policy, f.fixture.root, f.fixture.runtime,
       session_operation, revision, 0, &f.committed), ==, WYRELOG_E_OK);
@@ -8708,6 +9071,10 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
       session_operation, revision - 1, 0, &f.committed), ==,
       WYRELOG_E_NOT_FOUND);
   g_assert_null (f.committed.graphs);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (tenant_v8_mode)
+    tenant_v8_verify (&f, &tenant_v8);
+#endif
   g_clear_pointer (&f.journal_before, g_bytes_unref);
   session_fixture_clear (&f);
 }
@@ -27243,6 +27610,28 @@ main (int argc, char **argv)
   /* Its own meson test with the restore unseal cases (tests/meson.build). */
   g_test_add_data_func ("/fact-offline-backup-source/restore-unseal-recovery/tenant-published-sealed-open",
       "published-sealed-open", test_tenant_selected_cleanup_dispatch);
+  {
+    /* #1569: the published tenant tail over operator lifecycle movement. */
+    static const gchar *const tenant_v8_modes[] = {
+      "published-sealed",
+      "published-seal-unseal",
+      "published-seal-unseal-write",
+      "published-wal-no-engine",
+      "published-sealed-wal",
+      "published-terminalize-retry",
+      "published-seal-in-window",
+      "published-seal-before-terminalize",
+      "published-degraded",
+      "published-graph-create",
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (tenant_v8_modes); i++) {
+      g_autofree gchar *path = g_strconcat
+            ("/fact-offline-backup-source/restore-unseal-recovery/tenant-",
+              tenant_v8_modes[i], NULL);
+      g_test_add_data_func (path, tenant_v8_modes[i],
+          test_tenant_selected_cleanup_dispatch);
+    }
+  }
   g_test_add_data_func ("/fact-offline-backup-source/tenant-replacements-dispatch/reservation-response",
       "reservation", test_tenant_replacements_dispatch);
   g_test_add_data_func ("/fact-offline-backup-source/tenant-replacements-dispatch/companion-response",

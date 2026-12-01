@@ -13489,7 +13489,8 @@ tenant_selected_provisioning_valid (sqlite3 *db,
  * reachable set is exactly k >= 0, n >= 0, 2n + (state != ACTIVE) <= k,
  * and, when n = 0 and the state is not DEGRADED, k even for ACTIVE and odd
  * for SEALED: without a reconciliation the graph only alternates between
- * ACTIVE and SEALED. */
+ * ACTIVE and SEALED.  The sealed flag matches the state: set for SEALED
+ * only. */
 #define TENANT_PUBLICATION_LIVE_GRAPH_SQL \
   "p.op_uuid=r.replacement_uuid AND p.tenant_id=r.tenant_id " \
   "AND p.graph_id=r.graph_id AND p.store_uuid=r.store_uuid " \
@@ -13506,7 +13507,7 @@ tenant_selected_provisioning_valid (sqlite3 *db,
   "AND g.store_uuid=r.store_uuid " \
   "AND ((g.lifecycle_state='active' AND g.sealed=0) " \
   "OR (g.lifecycle_state='sealed' AND g.sealed=1) " \
-  "OR g.lifecycle_state='degraded') " \
+  "OR (g.lifecycle_state='degraded' AND g.sealed=0)) " \
   "AND g.lifecycle_generation>=r.graph_lifecycle_generation+1 " \
   "AND g.reconciliation_generation>=r.graph_reconciliation_generation " \
   "AND 2*(g.reconciliation_generation-r.graph_reconciliation_generation)" \

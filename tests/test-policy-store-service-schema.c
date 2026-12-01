@@ -236,6 +236,22 @@ assert_embedded_nul_identifiers_rejected (wyl_policy_store_t *store)
   exec_ok (db, "ROLLBACK TO nul_identifier_test;RELEASE nul_identifier_test;");
 }
 
+/* Every schema object, ordered, so a second open can be compared whole. */
+static gchar *
+whole_schema_fingerprint (sqlite3 *db)
+{
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (db,
+      "SELECT group_concat(type||'|'||name||'|'||tbl_name||'|'||"
+      "coalesce(sql,''),char(10)) FROM (SELECT * FROM sqlite_schema "
+      "ORDER BY type,name);", -1, &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  gchar *value = g_strdup ((const gchar *) sqlite3_column_text (stmt, 0));
+  sqlite3_finalize (stmt);
+  g_assert_nonnull (value);
+  return value;
+}
+
 static void
 test_runtime_and_template_fingerprints (void)
 {
@@ -265,6 +281,18 @@ test_runtime_and_template_fingerprints (void)
   assert_embedded_nul_identifiers_rejected (templated);
   assert_service_tables_empty (runtime);
   assert_service_tables_empty (templated);
+  /* A store built from the template opens through the runtime migration
+   * chain, including the restore terminal history's lifecycle column
+   * (#1569), and the next open leaves its whole schema unchanged. */
+  g_assert_cmpint (wyl_policy_store_create_schema (templated), ==,
+      WYRELOG_E_OK);
+  g_autofree gchar *migrated = whole_schema_fingerprint
+        (wyl_policy_store_get_db (templated));
+  g_assert_cmpint (wyl_policy_store_create_schema (templated), ==,
+      WYRELOG_E_OK);
+  g_autofree gchar *reopened = whole_schema_fingerprint
+        (wyl_policy_store_get_db (templated));
+  g_assert_cmpstr (migrated, ==, reopened);
 }
 
 static void

@@ -291,6 +291,27 @@ restore tail ends with (#1303 U5-15a), on every platform:
   so a graph sealed while its runtime still admits falls through to the
   recovery fence (#1569, E_RESTORE_UNSEAL_EARLY_ACCEPT).
 
+Tenant v8 operator-state rule (check_tenant_v8_operator_state), on the
+published tenant tail wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
+(#1569):
+
+- the tail calls tenant_v8_operator_state exactly once, only under
+  "if (rc == WYRELOG_E_POLICY)" right after its restore_unseal_graph call,
+  so a POLICY refusal becomes OK only through that helper;
+- tenant_v8_operator_state reads wyl_policy_store_read_graph_authority once,
+  answers POLICY for NOT_FOUND and returns any other failed read as itself,
+  decides exactly "lifecycle_state == SEALED || lifecycle_state == DEGRADED",
+  never names WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE, and returns OK only through
+  "operator_state ? WYRELOG_E_OK : WYRELOG_E_POLICY";
+- neither the tail nor the helper calls an unseal or transition entry point
+  (the E_RESTORE_UNSEAL_RECOVERY list), so the operator's state stands
+  (E_TENANT_V8_OPERATOR_STATE);
+- tenant_v8_absorb_wal closes the store it opens with
+  wyl_fact_store_close_final exactly once and never with
+  wyl_fact_store_close_checked or the void wyl_fact_store_close: a checked
+  close that cannot settle the open reservation keeps the store and its
+  exclusive lock (E_TENANT_V8_ABSORB_CLOSE).
+
 Resume dispatcher rules (check_resume_source), on
 wyrelog/fact/offline-restore-resume-private.c with comments stripped:
 
@@ -683,6 +704,28 @@ RESTORE_UNSEAL_PREDICATE = (
     " && authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE"
     " && !authority->sealed_compatibility;")
 RECOVERY_UNSEAL_CALL = "wyl_fact_graph_unseal_recovery_with_root_lease"
+TENANT_V8_TAIL = "wyl_fact_offline_restore_tenant_commit_v8_prove_terminal"
+TENANT_V8_OPERATOR = "tenant_v8_operator_state"
+TENANT_V8_ABSORB = "tenant_v8_absorb_wal"
+TENANT_V8_DECISION = (
+    "gboolean operator_state ="
+    " authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_SEALED"
+    " || authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;"
+)
+TENANT_V8_READ_ERRORS = (
+    "if (rc == WYRELOG_E_NOT_FOUND) return WYRELOG_E_POLICY;"
+    " if (rc != WYRELOG_E_OK) return rc;"
+)
+TENANT_V8_RETURNS = [
+    "return WYRELOG_E_POLICY;",
+    "return rc;",
+    "return operator_state ? WYRELOG_E_OK : WYRELOG_E_POLICY;",
+]
+TENANT_V8_SKIP = re.compile(
+    r"rc\s*=\s*restore_unseal_graph\s*\([^;]*\);\s*"
+    r"if\s*\(\s*rc\s*==\s*WYRELOG_E_POLICY\s*\)\s*"
+    r"rc\s*=\s*tenant_v8_operator_state\s*\("
+)
 RESTORE_UNSEAL_BANNED = re.compile(
     r"\bwyl_fact_graph_unseal(_with_root_lease(_bounded)?|_for_test|_core)?"
     r"\s*\("
@@ -1622,6 +1665,52 @@ def check_restore_unseal_early_accept(source: str, body: str) -> None:
         )
 
 
+def check_tenant_v8_operator_state(source: str) -> None:
+    body = function_body(source, TENANT_V8_TAIL)
+    if (count_calls(body, TENANT_V8_OPERATOR) != 1
+            or TENANT_V8_SKIP.search(body) is None):
+        raise ContractError(
+            f"E_TENANT_V8_OPERATOR_STATE: {TENANT_V8_TAIL} must call"
+            f" {TENANT_V8_OPERATOR} exactly once, only when"
+            f" {RESTORE_UNSEAL} answered POLICY"
+        )
+    helper = function_body(source, TENANT_V8_OPERATOR)
+    flat = re.sub(r"\s+", " ", helper)
+    flat = re.sub(r"\(\s+", "(", flat)
+    returns = re.findall(r"return [^;]*;", flat)
+    if (count_calls(helper, AUTHORITY_CALL) != 1
+            or "WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE" in helper
+            or TENANT_V8_DECISION not in flat
+            or TENANT_V8_READ_ERRORS not in flat
+            or returns != TENANT_V8_RETURNS):
+        raise ContractError(
+            f"E_TENANT_V8_OPERATOR_STATE: {TENANT_V8_OPERATOR} must read"
+            f" {AUTHORITY_CALL} once, return a failed read as itself"
+            " (NOT_FOUND as POLICY), and answer OK only for SEALED or"
+            " DEGRADED"
+        )
+    for name, text in ((TENANT_V8_TAIL, body), (TENANT_V8_OPERATOR, helper)):
+        banned = RESTORE_UNSEAL_BANNED.search(text)
+        if banned is not None:
+            raise ContractError(
+                f"E_TENANT_V8_OPERATOR_STATE: {name} calls"
+                f" {banned.group(0).rstrip('( ')}, but the operator's"
+                " state must stand"
+            )
+
+
+def check_tenant_v8_absorb_close(source: str) -> None:
+    body = function_body(source, TENANT_V8_ABSORB)
+    if (count_calls(body, "wyl_fact_store_close_final") != 1
+            or count_calls(body, "wyl_fact_store_close_checked") != 0
+            or count_calls(body, "wyl_fact_store_close") != 0):
+        raise ContractError(
+            f"E_TENANT_V8_ABSORB_CLOSE: {TENANT_V8_ABSORB} must close its"
+            " store with wyl_fact_store_close_final exactly once, which"
+            " consumes it even when the open reservation does not settle"
+        )
+
+
 def check_restore_unseal_rules(source: str) -> None:
     body = function_body(source, RESTORE_UNSEAL)
     check_restore_unseal_early_accept(source, body)
@@ -1844,6 +1933,8 @@ def check_source(source: str) -> None:
     check_published_rules(source)
     check_select_resume_rules(source)
     check_restore_unseal_rules(source)
+    check_tenant_v8_operator_state(source)
+    check_tenant_v8_absorb_close(source)
     check_tenant_bind_all_rules(source)
     check_tenant_bind_rules(source)
     check_tenant_step_rules(source)
@@ -4184,6 +4275,77 @@ restore_unseal_policy_active (RestoreUnsealContext *context,
 }
 """
 
+# The published tenant tail's unseal loop (#1569), reduced to that loop and
+# its terminalize, and the real body of its operator-state helper.
+TENANT_V8_TAIL_FIXTURE = """\
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    WylFactOfflineRestoreJournal *out_committed)
+{
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    rc = restore_unseal_graph (policy, fact_root, runtime, journal.tenant_id,
+            graph->graph_id, drain_timeout_us);
+    if (rc == WYRELOG_E_POLICY)
+      rc = tenant_v8_operator_state (policy, journal.tenant_id,
+              graph->graph_id);
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_commit_terminalize (policy,
+            expected);
+  return rc;
+}
+"""
+
+TENANT_V8_OPERATOR_FIXTURE = """\
+static wyrelog_error_t
+tenant_v8_operator_state (wyl_policy_store_t *policy, const gchar *tenant_id,
+    const gchar *graph_id)
+{
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  wyrelog_error_t rc = wyl_policy_store_read_graph_authority (policy,
+          tenant_id, graph_id, &authority);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    return WYRELOG_E_POLICY;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  gboolean operator_state =
+      authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_SEALED
+      || authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;
+  wyl_policy_graph_authority_record_free (authority);
+  return operator_state ? WYRELOG_E_OK : WYRELOG_E_POLICY;
+}
+"""
+
+TENANT_V8_ABSORB_FIXTURE = """\
+static wyrelog_error_t
+tenant_v8_absorb_wal (wyl_policy_store_t *policy, const gchar *fact_root,
+    const gchar *tenant_id, const gchar *graph_id,
+    WylFactGraphDirectory *directory)
+{
+  gboolean present = FALSE;
+  wyrelog_error_t rc = tenant_v8_wal_present (directory, &present);
+  if (rc != WYRELOG_E_OK || !present)
+    return rc;
+  wyl_fact_store_t *store = NULL;
+  rc = wyl_fact_store_open_provisioned_graph_no_recovery (policy, fact_root,
+          tenant_id, graph_id, TRUE, &store);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  rc = wyl_fact_store_close_final (store);
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_v8_wal_present (directory, &present);
+  if (rc == WYRELOG_E_OK && present)
+    rc = WYRELOG_E_POLICY;
+  return rc;
+}
+"""
+
 # The real body of the select resume dispatcher.
 SELECT_RESUME_RUN_FIXTURE = """\
 wyrelog_error_t
@@ -5643,6 +5805,9 @@ POSITIVE = {
     "darwin_selected_namespace_prove": DARWIN_SELECTED_PROVE_FIXTURE,
     "restore_unseal_graph": RESTORE_UNSEAL_FIXTURE,
     "restore_unseal_policy_active": RESTORE_UNSEAL_POLICY_FIXTURE,
+    TENANT_V8_TAIL: TENANT_V8_TAIL_FIXTURE,
+    TENANT_V8_OPERATOR: TENANT_V8_OPERATOR_FIXTURE,
+    TENANT_V8_ABSORB: TENANT_V8_ABSORB_FIXTURE,
     TENANT_BIND_ALL_RUN: TENANT_BIND_ALL_FIXTURE,
     TENANT_BIND_RUN: TENANT_BIND_RUN_FIXTURE,
     TENANT_BIND_PROVE: TENANT_BIND_PROVE_FIXTURE,
@@ -7310,6 +7475,73 @@ MUTANTS = (
     ("restore unseal: store unseal added", RU, restore_unseal_added(
         "wyl_policy_store_unseal_fact_graph_with_result (policy, tenant_id,"
         " graph_id, &result)"), "E_RESTORE_UNSEAL_RECOVERY"),
+    ("tenant v8: POLICY skipped without the operator read",
+     TENANT_V8_TAIL, replace(
+         "    if (rc == WYRELOG_E_POLICY)\n"
+         "      rc = tenant_v8_operator_state (policy, journal.tenant_id,\n"
+         "              graph->graph_id);\n",
+         "    if (rc == WYRELOG_E_POLICY)\n      rc = WYRELOG_E_OK;\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read on every answer", TENANT_V8_TAIL, replace(
+        "    if (rc == WYRELOG_E_POLICY)\n",
+        "    if (rc != WYRELOG_E_OK)\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: tail unseals a skipped graph", TENANT_V8_TAIL, replace(
+        "              graph->graph_id);\n  }\n",
+        "              graph->graph_id);\n"
+        "    wyl_policy_store_unseal_fact_graph (policy, journal.tenant_id,"
+        " graph->graph_id);\n  }\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read accepts ACTIVE", TENANT_V8_OPERATOR, replace(
+        "WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED",
+        "WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read skips the authority", TENANT_V8_OPERATOR,
+     replace("wyl_policy_store_read_graph_authority",
+             "wyl_policy_store_read_graph_cached"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read transitions the graph", TENANT_V8_OPERATOR,
+     replace("  wyl_policy_graph_authority_record_free (authority);\n",
+             "  wyl_policy_store_transition_graph_authority (policy);\n"
+             "  wyl_policy_graph_authority_record_free (authority);\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read also accepts ACTIVE", TENANT_V8_OPERATOR,
+     replace("      || authority->lifecycle_state =="
+             " WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;\n",
+             "      || authority->lifecycle_state =="
+             " WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED\n"
+             "      || authority->lifecycle_state =="
+             " WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE;\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read answers OK unconditionally",
+     TENANT_V8_OPERATOR, replace(
+         "  WylPolicyGraphAuthorityRecord *authority = NULL;\n",
+         "  return WYRELOG_E_OK;\n"
+         "  WylPolicyGraphAuthorityRecord *authority = NULL;\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read turns a failed read into OK",
+     TENANT_V8_OPERATOR, replace(
+         "  if (rc != WYRELOG_E_OK)\n    return rc;\n",
+         "  if (rc != WYRELOG_E_OK)\n    return WYRELOG_E_OK;\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: operator read turns a failed read into POLICY",
+     TENANT_V8_OPERATOR, replace(
+         "  if (rc != WYRELOG_E_OK)\n    return rc;\n",
+         "  if (rc != WYRELOG_E_OK)\n    return WYRELOG_E_POLICY;\n"),
+     "E_TENANT_V8_OPERATOR_STATE"),
+    ("tenant v8: absorb closes checked", TENANT_V8_ABSORB, replace(
+        "wyl_fact_store_close_final (store)",
+        "wyl_fact_store_close_checked (store)"),
+     "E_TENANT_V8_ABSORB_CLOSE"),
+    ("tenant v8: absorb closes void", TENANT_V8_ABSORB, replace(
+        "  rc = wyl_fact_store_close_final (store);\n",
+        "  wyl_fact_store_close (store);\n"),
+     "E_TENANT_V8_ABSORB_CLOSE"),
+    ("tenant v8: absorb closes twice", TENANT_V8_ABSORB, replace(
+        "  rc = wyl_fact_store_close_final (store);\n",
+        "  rc = wyl_fact_store_close_checked (store);\n"
+        "  rc = wyl_fact_store_close_final (store);\n"),
+     "E_TENANT_V8_ABSORB_CLOSE"),
     ("restore unseal: early accept skips the policy read", RU, replace(
         "restore_unseal_policy_active (&context,",
         "restore_unseal_skip_policy (&context,"),

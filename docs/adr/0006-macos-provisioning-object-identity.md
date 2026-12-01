@@ -1078,11 +1078,13 @@ one unseal is `wyl_fact_graph_unseal_recovery_with_root_lease`. A restore
 tail never writes graph authority; any non-`ACTIVE` initial lifecycle
 (sealed, degraded, provisioning, legacy unclassified) is refused inside the
 publication fence with `POLICY`; the unseal leaves the runtime as
-`restore_unseal_graph`'s pre-fence eviction of a runtime that is not
-`READY`, `OPEN` and queryable left it. The fence reads the
-initial lifecycle under the graph authority mutex in its own transaction, so
-a seal cannot commit between the check and the fence commit. An `ACTIVE`
-graph whose runtime is not recovery-eligible keeps the store's answer,
+`restore_unseal_graph`'s pre-fence eviction left it; that eviction covers
+any runtime it does not accept early: one that is not `READY`, `OPEN` and
+queryable, or (since #1569) whose graph policy does not hold `ACTIVE` and
+unsealed. The fence reads the initial lifecycle under the graph authority
+mutex in its own transaction, so a seal cannot commit between the check
+and the fence commit. An `ACTIVE` graph whose runtime is not
+recovery-eligible keeps the store's answer,
 `BUSY`. This changes the Linux behaviour as well (Windows restore entry
 points refuse before any tail; the shared code is ungated, so a future
 Windows tail inherits the rule): before it, a restore tail unsealed a
@@ -1093,29 +1095,75 @@ authority check, so a replay of the `FINALIZED` journal after a later seal
 unsealed the graph; it is now `POLICY` and the graph stays sealed. The
 daemon serializes restore and seal through the exclusive policy write, so
 this refusal is what keeps a direct caller that breaks that contract from
-unsealing. On macOS a seal that lands between the published proof's
-authority check and its unseal is refused the same way, so the proof's
-`POLICY` also means "sealed inside the fence". A direct caller that breaks
-that serialization and seals between a tenant restore's proof and its
-unseal gets `POLICY` the same way, and the tenant journal stays
-unterminalized. Before any fence, `restore_unseal_graph`
-accepts a runtime that is `READY`, `OPEN` and queryable, so that a retry
-after a lost response finds the handoff already published; since #1569 it
-accepts it only on a graph whose authority is `ACTIVE` without
-`sealed_compatibility`, the darwin published proof's predicate. A graph
-sealed while its runtime still admits falls through to the sequencer,
-which closes, drains and evicts that runtime before the recovery fence
-refuses it with `POLICY`; the same holds for any other non-`ACTIVE`
-lifecycle, matching the fence's own rule. The best-effort reopen calls
-after promotion may therefore evict such a runtime. A tenant tail that
-meets a graph sealed in policy alone now stops at that graph with
-`POLICY` and its runtime closed, where it used to accept the runtime and
-fail only at terminalize. `tests/test-darwin-restore-bind-wiring.py` pins
-the call (E_RESTORE_UNSEAL_RECOVERY) and the policy read before the early
-accept (E_RESTORE_UNSEAL_EARLY_ACCEPT); `tests/test-fact-graph-seal.c` pins
-the refusal; `tests/test-fact-offline-backup-source.c` pins both tails
+unsealing. The serialization covers one request only: a published tenant
+journal outlives a request whose response is lost or whose daemon
+crashes, and an operator can seal one of its graphs before `resume`
+finishes, so the daemon itself reaches the window the next paragraph
+describes (#1569). On macOS a seal that lands between the published
+proof's authority check and its unseal is refused the same way, so the
+proof's `POLICY` also means "sealed inside the fence". A tenant restore
+that meets a sealed graph in its unseal loop keeps that seal and
+terminalizes over it, as the next paragraph describes. Before any fence,
+`restore_unseal_graph` accepts a runtime that is `READY`, `OPEN` and
+queryable, so that a retry after a lost response finds the handoff already
+published; since #1569 it accepts it only on a graph whose authority is
+`ACTIVE` without `sealed_compatibility`, the darwin published proof's
+predicate. A graph sealed while its runtime still admits falls through to
+the sequencer, which closes, drains and evicts that runtime before the
+recovery fence refuses it with `POLICY`; the same holds for any other
+non-`ACTIVE` lifecycle, matching the fence's own rule. The best-effort
+reopen calls after promotion may therefore evict such a runtime. A tenant
+tail that meets a graph sealed in policy alone closes that graph's runtime
+and skips it, where it used to accept the runtime and fail only at
+terminalize. `tests/test-darwin-restore-bind-wiring.py` pins the call
+(E_RESTORE_UNSEAL_RECOVERY) and the policy read before the early accept
+(E_RESTORE_UNSEAL_EARLY_ACCEPT); `tests/test-fact-graph-seal.c` pins the
+refusal; `tests/test-fact-offline-backup-source.c` pins both tails
 (`restore-unseal-recovery/published-receipt-sealed-open` and
 `tenant-published-sealed-open`).
+
+A published tenant restore terminalizes over operator lifecycle movement
+(#1569). Between the publication and the terminal receipt each restored
+graph is `ACTIVE` at D+1 with reconciliation R, where D and R are its
+replacement's generations; an operator may seal and unseal it, and a
+direct caller may degrade it. Both the v8 proof and the terminalize
+accept a graph only while its own `ACTIVE`, attempt-0 replacement
+provisioning row still backs it, the predecessor's row is gone, the
+tenant is exactly as published, and the graph's state is one some
+sequence of legal lifecycle steps reaches from D+1
+(`TENANT_PUBLICATION_LIVE_GRAPH_SQL` in `wyrelog/policy/store.c`):
+
+| Graph at terminalize | Accepted | Tail action | History |
+|---|---|---|---|
+| `ACTIVE` at D+1, R (unmoved) | yes | reopen | `active` |
+| `SEALED` (operator seal) | yes | skip; never unsealed | `sealed` |
+| `ACTIVE` again after a seal and unseal, or a reconciliation | yes | reopen | `active` |
+| `DEGRADED` (direct callers only) | yes | skip | `degraded` |
+| `ACTIVE` at D+2, a wrong parity or reconciliation count, a wrong sealed flag, a foreign or extra provisioning row, a successor, or any tenant movement | no | `POLICY`, journal kept | none |
+
+The receipt's terminal history records each graph's lifecycle at commit
+in `terminal_lifecycle_state`. The tail's unseal loop reads graph
+authority after the recovery fence's `POLICY`; a graph found `SEALED` or
+`DEGRADED` is skipped and every other graph is still reached, so one
+sealed graph no longer leaves an unsealed sibling closed. A skipped graph
+stays `CLOSED` until it is unsealed through the handle or until boot.
+`DEGRADED` is reachable only through a direct
+`wyl_policy_store_transition_graph_authority` call: no supported path
+degrades a promoted graph. Before its TERMINAL re-proof, with the root
+writer lease and the graph's quiescence held, the tail absorbs a WAL that
+no engine owns: runtime engines hold no DuckDB handle, so eviction never
+checkpoints, and a write after a reopen or before a retry leaves the WAL
+beside the restored file. It opens an `ACTIVE` or `SEALED` graph without
+recovery or quota reconciliation, closes it checked so DuckDB's shutdown
+checkpoint folds the WAL in, and answers `POLICY` if any WAL name
+survives; a `DEGRADED` graph with a WAL is `POLICY`. Fencing the graph
+seal while a tenant restore is pending was rejected: it would block an
+incident seal behind a resume that cannot finish. Tenant seal and graph
+creation in the tenant already answer `BUSY` until `resume` completes.
+`tests/test-fact-offline-restore-journal-store.c` pins the predicate on
+every platform (`tenant-published/*`), and
+`tests/test-fact-offline-backup-source.c` pins the Linux tail
+(`restore-unseal-recovery/tenant-published-*`).
 
 The seal no longer produces that state (#1569). The daemon could: a graph
 is created with no runtime entry, and its first schema register or mutation

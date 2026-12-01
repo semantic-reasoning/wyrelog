@@ -2077,6 +2077,11 @@ static const PublishedTenantCase published_tamper_sealed_flag = {
   PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_state='sealed',"
       "sealed=0,lifecycle_generation=13 WHERE graph_id='alpha';"),
 };
+static const PublishedTenantCase published_tamper_degraded_sealed_flag = {
+  PUBLISHED_TAMPER ("UPDATE fact_graphs SET lifecycle_state='degraded',"
+      "sealed=1,last_error_class='internal',lifecycle_generation=13 "
+      "WHERE graph_id='alpha';"),
+};
 static const PublishedTenantCase published_tamper_reconciliation = {
   PUBLISHED_TAMPER ("UPDATE fact_graphs SET reconciliation_generation=13 "
       "WHERE graph_id='alpha';"),
@@ -2296,6 +2301,7 @@ main (int argc, char **argv)
       &published_tamper_degraded_d3_reconciled },
     { "tamper-generation", &published_tamper_generation },
     { "tamper-sealed-flag", &published_tamper_sealed_flag },
+    { "tamper-degraded-sealed-flag", &published_tamper_degraded_sealed_flag },
     { "tamper-reconciliation", &published_tamper_reconciliation },
     { "tamper-reconciliation-bound",
       &published_tamper_reconciliation_bound },
