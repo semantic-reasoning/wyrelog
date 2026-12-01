@@ -572,6 +572,18 @@ if get_option('enable_fact_store').allowed() and \
     protocol : 'tap',
     timeout : 300,
   )
+  # The macOS tenant v5 dispatcher (#1303 U6-5), the other child of
+  # macos/tenant/v5, in its own suite since a case drives up to twelve
+  # steps from the decision.  9 cases: 29.8 seconds alone and 91.3 inside
+  # the full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-v5-dispatch',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/v5/dispatch'],
+    protocol : 'tap',
+    timeout : 300,
+  )
   test('fact-offline-restore-graph-coordinator', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/coordinator'],
     protocol : 'tap',
