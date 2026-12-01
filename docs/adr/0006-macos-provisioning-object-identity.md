@@ -426,9 +426,10 @@ Tenant-scope commit stays refused on macOS. The daemon now reaches
 `wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run`, which
 refuses on every host but Linux before it reads the journal, so a tenant
 commit still answers 403 with the journal byte-identical, and tenant
-admission refuses on macOS and Windows as well. Tenant resume refuses on
-macOS. The per-graph tenant bind that bind-all calls is open on macOS since
-#1303 U6-1 (see "macOS tenant bind"), but only a direct caller reaches it.
+admission refuses on macOS and Windows as well. Tenant resume through the
+daemon refuses on macOS. The per-graph tenant bind that bind-all calls is
+open on macOS since #1303 U6-1 (see "macOS tenant bind"), but only a
+direct caller reaches it.
 `tests/test-darwin-restore-bind-wiring.py` pins both gates
 (E_TENANT_BIND_ALL_GATE, E_TENANT_ADMIT_GATE), and both open together in
 #1303 U6-12. Windows still refuses commit, at the handler and at admission
@@ -513,9 +514,10 @@ unreachable there, and a direct caller could leave a journal short of
 publication; U6-2 to U6-4b ship together for that reason. A decided macOS
 tenant journal is still reachable only by a direct library caller, because
 tenant admission still refuses (#1303 U6-12), and it stops at
-`PUBLISHED_DURABLE`: the completion proof and the tenant resume
-dispatchers stay closed until #1303 U6-5, and the replacement reservation
-until U6-7.
+`PUBLISHED_DURABLE`: since #1303 U6-5 the completion proof and the v5
+resume dispatcher run there (see "macOS tenant completion proof and
+resume"), but the replacement reservation stays closed until U6-7 and
+the later tenant resume dispatchers stay Linux-only.
 
 The guard pins the step's gate and the form and position of an interim
 refusal, and couples such a refusal to porting: an admitted step may reach
@@ -615,9 +617,10 @@ The shape's `WYRELOG_E_NOT_FOUND`, `WYRELOG_E_BUSY` and
 same `darwin_post_publish_refusal` as the graph steps after U5-6: once the
 stage has been renamed, an absent rollback name or a namespace that moved
 under the root writer lease and quiescence is an operator wedge, not a
-retry for that journal. On Linux the shape's own code passes through. No
-retry consumer sees the difference yet; U6-5's dispatcher must not expect
-`WYRELOG_E_BUSY` from this proof.
+retry for that journal. On Linux the shape's own code passes through. The
+v5 resume dispatcher (#1303 U6-5) returns that `WYRELOG_E_POLICY` as is
+and never retries it in process (see "macOS tenant completion proof and
+resume").
 
 `PUBLISH` flushes the stage, the rollback file and the directory again,
 renames the stage onto `facts.duckdb` and flushes the directory, through
@@ -655,6 +658,107 @@ cover the two steps, each refusal followed by the same step succeeding
 once the damage is undone, and run in their own meson suites,
 `fact-offline-restore-macos-tenant-publish` and
 `fact-offline-restore-macos-tenant-publish-dir`, which
+`fact-offline-restore-macos-tenant` excludes.
+
+### macOS tenant completion proof and resume
+
+The tenant completion proof,
+`wyl_fact_offline_restore_tenant_commit_v5_prove_complete`, runs on macOS
+by evidence (#1303 U6-5), opened in place. It takes the root writer lease
+and binds the fact root, loads the journal and answers `WYRELOG_E_BUSY` for
+a stale revision, then refuses with `WYRELOG_E_POLICY` a journal that is
+not a decided tenant `COMMIT` at the `TENANT_BOUND` version, or one with a
+graph not `PUBLISHED_DURABLE` with `FINALIZE` next. It encodes the journal,
+opens the resolver and reacquires: the lease and resolver, the stored
+record equal to the journal, the sealed tenant, and every graph's sealed
+authority and its one provisioning record, `ACTIVE` under the journal's old
+operation. After the held allocation the Apple-only read loads every
+graph's `ACTIVE` record and evidence, before any graph is quiesced or
+opened, as in the bind. Then, graph by graph, the drain deadline, the
+quiescence and the directory open; then, graph by graph, the unreserved
+post-publish shape (see "macOS tenant publication") by the held operation
+and evidence. A second reacquire follows, and the journal is decoded from
+the canonical bytes. Nothing is written.
+
+There is no stale-operation `WYRELOG_E_BUSY` compare as in the tenant
+publication proof. That compare exists for a transaction authority: the
+operation the bind authority names inside a store transaction, which may
+differ from the pre-read. The completion proof runs no transaction. Both
+reacquires pin each record to the journal's old operation, the first
+before the read and the second after the shape, and the read refuses
+any other, so the held operation is the journal's by construction and a
+changed record answers `WYRELOG_E_POLICY`, as on Linux.
+
+Only the shape is wrapped in `darwin_post_publish_refusal`, so its
+`WYRELOG_E_NOT_FOUND`, `WYRELOG_E_BUSY` and `WYRELOG_E_INVALID` answer
+`WYRELOG_E_POLICY`: namespace damage the shape detects is an operator
+wedge. Every other refusal passes through with its own code, among them
+the drain and deadline `WYRELOG_E_BUSY`, the reacquires' and the
+evidence read's `WYRELOG_E_POLICY`, and `WYRELOG_E_IO` and
+`WYRELOG_E_NOMEM`, so drain contention stays a retry. Unlike the graph
+proofs, the directory open and the evidence decode are not mapped.
+
+The v5 resume dispatcher, `wyl_fact_offline_restore_tenant_commit_v5_run`,
+is open on macOS since #1303 U6-5 by its gate alone; the body is shared
+and has no platform arm. Each round reloads the journal and the stored
+record and answers `WYRELOG_E_BUSY` unless both are at the expected
+revision and the record holds the journal's bytes. It then selects among
+the eligible steps an `UNKNOWN` attempt first, then the lowest rank;
+`step_eligible` already makes every sibling of an `UNKNOWN` attempt
+ineligible, so that attempt is the only candidate. It runs the ported
+step, and once every graph is `PUBLISHED_DURABLE` returns the
+completion proof. A spent drain deadline answers `WYRELOG_E_BUSY` before
+any step or the proof. Every refusal of a step or of the proof is
+returned as is, with no retry in process, so a published proof's
+`WYRELOG_E_POLICY` wedge reaches the caller unchanged and a second run
+answers it again.
+
+Lowest-rank selection completes the splits that journal-order selection
+would wedge (#1577, see "macOS tenant retain and rollback syncs"): with
+the first graph in journal order one step ahead, at phases (2,1), (3,2)
+and (4,3), it runs the second graph's step first. The split (5,4)
+completes in either order. `macos/tenant/v5/dispatch/mixed/*` pin all
+four. A dispatcher handed a journal that direct steps have already
+wedged still runs every step that stays eligible, lowest rank first, and
+in each wedge that #1577 records this takes the graph ahead on to
+`PUBLISHED_DURABLE`. Once no unfinished graph has an eligible step it
+refuses with `WYRELOG_E_POLICY`, the steps it ran journaled. No test
+reaches this; it follows from `step_eligible`.
+
+The other tenant dispatchers in `offline-restore-resume-private.c` still
+refuse off Linux behind `#ifndef __linux__`: the replacements dispatcher,
+which reaches the reservation, the companion sync and selection; the
+selected-cleanup dispatcher, which reaches `FINALIZE` and promotion; and
+`wyl_fact_offline_restore_tenant_commit_resume_one`, which the daemon's
+tenant resume calls. The reservation itself refuses on macOS until
+#1303 U6-7, and bind-all and tenant admission until U6-12 (see "Commit
+admission (macOS)").
+
+The guard pins the proof's gate (E_TENANT_V5_PROVE_GATE); its three
+Darwin arms, the shape's arguments and refusal mapping, its order
+between the two reacquires, and the evidence read after the first
+(E_TENANT_V5_PROVE_ARM); and that nothing it reaches still names an
+unported call outside an `#else` (E_TENANT_V5_PROVE_PORTED).
+E_TENANT_RUN_PROVENANCE_ORDER now takes anchors per run, the directory
+open for the proof, and still requires every anchor, a quiesce and, for
+a transactional run, the effect call. Every tenant dispatcher in the
+resume source is either open or fenced to Linux (E_TENANT_RESUME_FENCE).
+The v5 dispatcher's shared body holds no preprocessor conditional
+(E_TENANT_V5_RUN_ARMS), calls each of the six steps once and returns the
+proof (E_TENANT_V5_RUN_STEPS), reaches the store only through the journal
+and record loads and reads no graph itself (E_TENANT_V5_RUN_DIRECT), and
+returns a step's refusal right after the step switch, with no compare of
+`rc` against a refusal and no `continue` or `goto` after the switch
+(E_TENANT_V5_RUN_NO_RETRY). The absence of a stale compare in the proof,
+and of a retry on the selection path or inside a step's case, rest on
+the code and review, not on the guard.
+`macos/tenant/v5/prove/*` in `tests/test-fact-offline-backup-source.c`
+cover the proof, each refusal followed by the same proof succeeding once
+the damage is undone, and `macos/tenant/v5/dispatch/*` the dispatcher: a
+full run, the four splits, a lost commit response with a store restart,
+an `UNKNOWN` attempt, a namespace wedge and a spent deadline. They run in
+their own meson suites, `fact-offline-restore-macos-tenant-v5-prove` and
+`fact-offline-restore-macos-tenant-v5-dispatch`, which
 `fact-offline-restore-macos-tenant` excludes.
 
 ## Restore replacement evidence
@@ -748,7 +852,8 @@ legacy name and the inventory every other one. The graph entry still refuses
 a missing replacement UUID, so its callers' argument check is unchanged, and
 the guard rule `E_DARWIN_UNRESERVED_SHAPE` keeps both entries on that one
 core, so the unreserved entry cannot become a weaker copy of the inventory.
-No commit step calls it yet.
+The tenant publication proof calls it since #1303 U6-4b (see "macOS tenant
+publication"), and the tenant completion proof since U6-5.
 
 The macOS selection step takes a `companion_synced` replacement row to
 `selected_pending_cleanup`. Under the root writer lease and quiescence it
