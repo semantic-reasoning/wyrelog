@@ -8,6 +8,9 @@
 #include "fact/offline-restore-journal-store-private.h"
 #include "fact/offline-restore-stage-private.h"
 #include "fact/root-writer-lease-private.h"
+#include "fact/store-open-private.h"
+
+#include <glib/gstdio.h>
 
 static wyrelog_error_t check_runtime(WylFactGraphRuntimeManager *runtime,
     const WylFactGraphKey *key);
@@ -4304,6 +4307,107 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
 #endif
 }
 
+#ifdef __linux__
+/* Whether any name of a graph's WAL family, as the artifact namespace
+ * names it, is present.  The TERMINAL re-proof refuses all of them.  A
+ * name the held directory reports absent (NOT_FOUND) is absent and one it
+ * opens is present; any other answer, such as IO, or POLICY for a name
+ * that is not a plain private file, is returned as itself. */
+static wyrelog_error_t
+tenant_v8_wal_present (WylFactGraphDirectory *directory,
+    gboolean *out_present)
+{
+  static const gchar *const wal_names[] = {
+    "facts.duckdb.wal", "facts.duckdb.wal.checkpoint",
+    "facts.duckdb.wal.recovery",
+  };
+  *out_present = FALSE;
+  for (guint i = 0; i < G_N_ELEMENTS (wal_names); i++) {
+    gint fd = -1;
+    wyrelog_error_t rc = wyl_fact_graph_directory_open_file (directory,
+            wal_names[i], FALSE, &fd);
+    if (fd >= 0)
+      g_close (fd, NULL);
+    if (rc == WYRELOG_E_NOT_FOUND)
+      continue;
+    if (rc != WYRELOG_E_OK)
+      return rc;
+    *out_present = TRUE;
+    return WYRELOG_E_OK;
+  }
+  return WYRELOG_E_OK;
+}
+
+/* A restored graph written after a reopen, or before a retry, may hold a
+ * WAL no engine owns: runtime engines hold no DuckDB handle, so evicting
+ * one never checkpoints (#1569).  With the root writer lease and the
+ * graph's quiescence held, open the store read-write without provisioning
+ * recovery or quota reconciliation and close it, so DuckDB's shutdown
+ * checkpoint folds the WAL into the main file.  The opener serves ACTIVE
+ * and SEALED graphs only, so a DEGRADED graph with a WAL is POLICY, and a
+ * full concurrent-open quota is POLICY too.  The close is the consuming
+ * close_final: a checked close that cannot settle the open reservation
+ * keeps the store, and with it the store's exclusive lock, so every later
+ * resume would answer BUSY until restart.  Open contention and a failed
+ * close answer as themselves; a WAL that survives a clean close is
+ * POLICY. */
+static wyrelog_error_t
+tenant_v8_absorb_wal (wyl_policy_store_t *policy, const gchar *fact_root,
+    const gchar *tenant_id, const gchar *graph_id,
+    WylFactGraphDirectory *directory)
+{
+  gboolean present = FALSE;
+  wyrelog_error_t rc = tenant_v8_wal_present (directory, &present);
+  if (rc != WYRELOG_E_OK || !present)
+    return rc;
+#ifndef WYL_HAS_SECURE_DUCKDB_BRIDGE
+  /* Only the secure bridge opens a provisioned graph, and without it no
+   * restore reaches this tail; a WAL it cannot absorb is POLICY. */
+  (void) policy;
+  (void) fact_root;
+  (void) tenant_id;
+  (void) graph_id;
+  return WYRELOG_E_POLICY;
+#else
+  wyl_fact_store_t *store = NULL;
+  rc = wyl_fact_store_open_provisioned_graph_no_recovery (policy, fact_root,
+          tenant_id, graph_id, TRUE, &store);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  rc = wyl_fact_store_close_final (store);
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_v8_wal_present (directory, &present);
+  if (rc == WYRELOG_E_OK && present)
+    rc = WYRELOG_E_POLICY;
+  return rc;
+#endif
+}
+
+/* The recovery-only unseal refuses, with POLICY, a graph that is not ACTIVE
+ * inside its fence.  After publication an operator may seal a restored
+ * graph, and a direct caller may degrade one (#1569); that state stands:
+ * the graph is skipped and terminalize records it.  Any other state keeps
+ * the POLICY; a graph that vanished (NOT_FOUND) is POLICY too, and any
+ * other failed read answers as itself. */
+static wyrelog_error_t
+tenant_v8_operator_state (wyl_policy_store_t *policy, const gchar *tenant_id,
+    const gchar *graph_id)
+{
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  wyrelog_error_t rc = wyl_policy_store_read_graph_authority (policy,
+          tenant_id, graph_id, &authority);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    return WYRELOG_E_POLICY;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  gboolean operator_state =
+      authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_SEALED
+      || authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;
+  wyl_policy_graph_authority_record_free (authority);
+  return operator_state ? WYRELOG_E_OK : WYRELOG_E_POLICY;
+}
+#endif
+
 wyrelog_error_t
 wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
   (wyl_policy_store_t *policy, const gchar *fact_root,
@@ -4415,6 +4519,9 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
         WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
     rc = check_runtime (runtime, &held[i].key);
     if (rc == WYRELOG_E_OK)
+      rc = tenant_v8_absorb_wal (policy, fact_root, journal.tenant_id,
+              graph->graph_id, &held[i].directory);
+    if (rc == WYRELOG_E_OK)
       rc = wyl_fact_graph_restore_selected_cleanup_shape_open
             (&resolver, &held[i].directory, lease,
               graph->old_provisioning_uuid, operation_uuid,
@@ -4454,7 +4561,18 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
         g_ptr_array_index (journal.graphs, i);
     rc = restore_unseal_graph (policy, fact_root, runtime, journal.tenant_id,
             graph->graph_id, drain_timeout_us);
+    if (rc == WYRELOG_E_POLICY)
+      rc = tenant_v8_operator_state (policy, journal.tenant_id,
+              graph->graph_id);
   }
+#ifdef WYL_TEST_HANDLE_SEAMS
+  /* After the loop and before terminalize: a test fails the terminalize
+   * once, or moves a graph here, to prove the retry and the recorded state
+   * (#1569). */
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-terminalize",
+            finalize_checkpoint_data);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_offline_restore_commit_terminalize (policy,
             expected);

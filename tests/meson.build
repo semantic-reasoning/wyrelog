@@ -486,12 +486,15 @@ if get_option('enable_fact_store').allowed() and \
   )
   # The restore unseal is recovery-only (#1303 U5-15a).  Its Linux receipt
   # replay runs a whole graph restore and promotion, and the main run above
-  # has no time left for it.  2.55 seconds on the ubuntu-latest CI runner.
+  # has no time left for it.  2.55 seconds on the ubuntu-latest CI runner
+  # before #1569 added eleven tenant cases, each a whole tenant restore and
+  # promotion.  Those are not yet measured on CI; the deadline is a guess
+  # until they are.
   test('fact-offline-restore-unseal-recovery', test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/restore-unseal-recovery'],
     protocol : 'tap',
-    timeout : 120,
+    timeout : 600,
   )
   # The macOS graph commit through the daemon (#1303 U5-16): seven HTTP
   # end-to-end cases, each a whole graph restore, skipped elsewhere.  The
