@@ -13477,14 +13477,55 @@ tenant_selected_provisioning_valid (sqlite3 *db,
          (matches ? WYRELOG_E_OK : WYRELOG_E_POLICY) : WYRELOG_E_IO;
 }
 
+/* A published tenant replacement r still backs its graph g through its own
+ * ACTIVE attempt-0 provisioning row p, which is the graph's only
+ * provisioning row; the predecessor's row is gone.  g carries r's store and
+ * is in a state some sequence of legal lifecycle steps reaches from its
+ * publication, ACTIVE at D+1 with R (#1569).  With D =
+ * r.graph_lifecycle_generation, R = r.graph_reconciliation_generation,
+ * k = gen-(D+1) and n = recon-R, the steps are ACTIVE->SEALED,
+ * ACTIVE->DEGRADED, SEALED->ACTIVE, SEALED->DEGRADED and DEGRADED->ACTIVE;
+ * each adds one to k, and only DEGRADED->ACTIVE adds one to n.  The
+ * reachable set is exactly k >= 0, n >= 0, 2n + (state != ACTIVE) <= k,
+ * and, when n = 0 and the state is not DEGRADED, k even for ACTIVE and odd
+ * for SEALED: without a reconciliation the graph only alternates between
+ * ACTIVE and SEALED. */
+#define TENANT_PUBLICATION_LIVE_GRAPH_SQL \
+  "p.op_uuid=r.replacement_uuid AND p.tenant_id=r.tenant_id " \
+  "AND p.graph_id=r.graph_id AND p.store_uuid=r.store_uuid " \
+  "AND p.stage_basename=r.companion_basename " \
+  "AND p.phase='active' AND p.attempt=0 " \
+  "AND p.expected_lifecycle_generation=r.graph_lifecycle_generation " \
+  "AND p.expected_reconciliation_generation=" \
+  "r.graph_reconciliation_generation " \
+  "AND (SELECT count(*) FROM main.fact_graph_provisioning q " \
+  "WHERE q.tenant_id=r.tenant_id AND q.graph_id=r.graph_id)=1 " \
+  "AND NOT EXISTS(SELECT 1 FROM main.fact_graph_provisioning o " \
+  "WHERE o.op_uuid=r.old_provisioning_uuid) " \
+  "AND g.tenant_id=r.tenant_id AND g.graph_id=r.graph_id " \
+  "AND g.store_uuid=r.store_uuid " \
+  "AND ((g.lifecycle_state='active' AND g.sealed=0) " \
+  "OR (g.lifecycle_state='sealed' AND g.sealed=1) " \
+  "OR g.lifecycle_state='degraded') " \
+  "AND g.lifecycle_generation>=r.graph_lifecycle_generation+1 " \
+  "AND g.reconciliation_generation>=r.graph_reconciliation_generation " \
+  "AND 2*(g.reconciliation_generation-r.graph_reconciliation_generation)" \
+  "+(g.lifecycle_state!='active')" \
+  "<=g.lifecycle_generation-(r.graph_lifecycle_generation+1) " \
+  "AND (g.reconciliation_generation>r.graph_reconciliation_generation " \
+  "OR g.lifecycle_state='degraded' " \
+  "OR ((g.lifecycle_generation-r.graph_lifecycle_generation-1)%2=0)" \
+  "=(g.lifecycle_state='active'))"
+
 static wyrelog_error_t
 tenant_published_provisioning_valid (sqlite3 *db,
     const WylFactOfflineRestoreJournal *journal,
     const WylFactOfflineRestoreJournalGraph *graph, gboolean historical)
 {
   /* Reopen checks durable history against a floor: normal lifecycle work may
-   * have advanced the graph or tenant since publication.  The scoped writer
-   * must check the exact active/unsealed postcondition before its COMMIT. */
+   * have advanced the graph or tenant since publication.  The v8 prove and
+   * the tenant terminalize check the tighter live, forward-moved
+   * postcondition, TENANT_PUBLICATION_LIVE_GRAPH_SQL, before COMMIT. */
   sqlite3_stmt *stmt = NULL;
   wyrelog_error_t rc = prepare_stmt (db,
           "SELECT EXISTS(SELECT 1 FROM main.fact_graphs AS g "
@@ -47278,11 +47319,19 @@ offline_restore_commit_terminalize_locked (wyl_policy_store_t *store,
     rc = WYRELOG_E_POLICY;
   wyl_policy_offline_restore_record_free (current);
 
-  const gchar *replacement_table = expected->scope ==
-      WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ?
+  gboolean tenant_scope = expected->scope ==
+      WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT;
+  const gchar *replacement_table = tenant_scope ?
       "main.fact_tenant_restore_replacements" :
       "main.fact_graph_restore_replacements";
-  g_autofree gchar *verify_sql = g_strdup_printf (
+  /* A tenant restore may terminalize after its graphs moved on (#1569): each
+   * must still be live and only forward-moved from its publication. */
+  g_autofree gchar *verify_sql = tenant_scope ? g_strdup (
+    "SELECT count(*) FROM main.fact_tenant_restore_replacements r "
+    "JOIN main.fact_graph_provisioning p JOIN main.fact_graphs g WHERE "
+    "r.restore_operation_uuid=?1 AND r.tenant_id=?2 AND "
+    "r.phase='verified' AND " TENANT_PUBLICATION_LIVE_GRAPH_SQL ";") :
+      g_strdup_printf (
     "SELECT count(*) FROM %s r JOIN main.fact_graph_provisioning p "
     "ON p.op_uuid=r.replacement_uuid AND p.tenant_id=r.tenant_id AND "
     "p.graph_id=r.graph_id AND p.phase='active' JOIN main.fact_graphs g "
@@ -47294,6 +47343,8 @@ offline_restore_commit_terminalize_locked (wyl_policy_store_t *store,
     rc = prepare_stmt (store->db, verify_sql, &stmt);
   if (rc == WYRELOG_E_OK)
     rc = bind_text (stmt, 1, expected->operation_uuid);
+  if (rc == WYRELOG_E_OK && tenant_scope)
+    rc = bind_text (stmt, 2, expected->tenant_id);
   int step = rc == WYRELOG_E_OK ? sqlite3_step (stmt) : SQLITE_ERROR;
   gboolean terminal_rows_match = step == SQLITE_ROW
       && (guint) sqlite3_column_int (stmt, 0) == expected->graph_count;
@@ -47301,23 +47352,26 @@ offline_restore_commit_terminalize_locked (wyl_policy_store_t *store,
   if (rc == WYRELOG_E_OK && !terminal_rows_match)
     rc = step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
 
-  /* verify_sql above has just required every graph to be active and
-   * unsealed in this transaction, so each history row records 'active'. */
-  const gchar *history_select = expected->scope ==
-      WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ?
+  /* verify_sql above has just proven every graph in this transaction.  A
+   * tenant row records the lifecycle its graph reached; a graph-scope one
+   * was required active and unsealed, so it records 'active'. */
+  const gchar *history_select = tenant_scope ?
       "INSERT INTO main.fact_offline_restore_terminal_history "
       "(operation_uuid,tenant_id,scope,graph_id,replacement_uuid,"
       "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
       "tenant_reconciliation_generation,graph_lifecycle_generation,"
       "graph_reconciliation_generation,journal_revision,companion_basename,"
       "phase,attempt,created_at,updated_at,terminal_lifecycle_state) "
-      "SELECT restore_operation_uuid,tenant_id,'tenant',graph_id,replacement_uuid,"
-      "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
-      "tenant_reconciliation_generation,graph_lifecycle_generation,"
-      "graph_reconciliation_generation,journal_revision,companion_basename,"
-      "phase,0,created_at,updated_at,'active' "
-      "FROM main.fact_tenant_restore_replacements "
-      "WHERE restore_operation_uuid=? AND phase='verified';" :
+      "SELECT r.restore_operation_uuid,r.tenant_id,'tenant',r.graph_id,"
+      "r.replacement_uuid,r.old_provisioning_uuid,r.store_uuid,"
+      "r.tenant_lifecycle_generation,r.tenant_reconciliation_generation,"
+      "r.graph_lifecycle_generation,r.graph_reconciliation_generation,"
+      "r.journal_revision,r.companion_basename,r.phase,0,r.created_at,"
+      "r.updated_at,g.lifecycle_state "
+      "FROM main.fact_tenant_restore_replacements r "
+      "JOIN main.fact_graph_provisioning p JOIN main.fact_graphs g WHERE "
+      "r.restore_operation_uuid=?1 AND r.tenant_id=?2 AND "
+      "r.phase='verified' AND " TENANT_PUBLICATION_LIVE_GRAPH_SQL ";" :
       "INSERT INTO main.fact_offline_restore_terminal_history "
       "(operation_uuid,tenant_id,scope,graph_id,replacement_uuid,"
       "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
@@ -47336,6 +47390,8 @@ offline_restore_commit_terminalize_locked (wyl_policy_store_t *store,
     rc = prepare_stmt (store->db, history_select, &stmt);
   if (rc == WYRELOG_E_OK)
     rc = bind_text (stmt, 1, expected->operation_uuid);
+  if (rc == WYRELOG_E_OK && tenant_scope)
+    rc = bind_text (stmt, 2, expected->tenant_id);
   if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
     rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
   if (rc == WYRELOG_E_OK
@@ -47688,12 +47744,36 @@ wyl_policy_store_tenant_restore_reacquire_v8_prove
   sqlite3_finalize (tenant);
   if (rc == WYRELOG_E_OK && (tenant_step != SQLITE_ROW
       || sealed_generation < 1))
-    rc = tenant_step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
-  WylFactOfflineRestoreJournal selected = journal;
-  selected.revision--;
+    rc = tenant_step == SQLITE_ROW || tenant_step == SQLITE_DONE ?
+        WYRELOG_E_POLICY : WYRELOG_E_IO;
+  /* Redundant with the live-graph count below, which a successor's
+   * replacement provisioning would already fail; kept as belt and braces. */
+  gboolean successor = FALSE;
   if (rc == WYRELOG_E_OK)
-    rc = tenant_promotion_initial_matches (store->db, &selected,
-            sealed_generation - 1);
+    rc = tenant_published_has_successor (store->db, &journal, &successor);
+  if (rc == WYRELOG_E_OK && successor)
+    rc = WYRELOG_E_POLICY;
+  /* Operators may seal, unseal or degrade a published graph before the
+   * terminal receipt (#1569); each graph must only be live and
+   * forward-moved, not still exactly at its publication. */
+  sqlite3_stmt *live = NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = prepare_stmt (store->db,
+            "SELECT count(*) FROM main.fact_tenant_restore_replacements r "
+            "JOIN main.fact_graph_provisioning p JOIN main.fact_graphs g "
+            "WHERE r.restore_operation_uuid=?1 AND r.tenant_id=?2 AND "
+            "r.phase='verified' AND " TENANT_PUBLICATION_LIVE_GRAPH_SQL ";",
+            &live);
+  if (rc == WYRELOG_E_OK
+      && (bind_text (live, 1, journal.operation_uuid) != WYRELOG_E_OK
+      || bind_text (live, 2, journal.tenant_id) != WYRELOG_E_OK))
+    rc = WYRELOG_E_IO;
+  int live_step = rc == WYRELOG_E_OK ? sqlite3_step (live) : SQLITE_ERROR;
+  gboolean live_matches = live_step == SQLITE_ROW
+      && (guint) sqlite3_column_int (live, 0) == journal.graphs->len;
+  sqlite3_finalize (live);
+  if (rc == WYRELOG_E_OK && !live_matches)
+    rc = live_step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
   for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);

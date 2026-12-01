@@ -4113,8 +4113,12 @@ wyrelog_error_t wyl_policy_store_tenant_restore_reacquire_v7_prove
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal);
 
-/* Read-only proof of the exact published v8 tenant vector after promotion.
- * Requires the restore claim to be absent and every replacement ACTIVE. */
+/* Read-only proof of the published v8 tenant vector after promotion.
+ * Requires the restore claim to be absent, the tenant exactly as published,
+ * no successor, and every replacement still backing its graph through its
+ * own ACTIVE provisioning row; the graph may have moved forward since
+ * (sealed, degraded, or ACTIVE again) but only by legal lifecycle steps
+ * (#1569). */
 wyrelog_error_t wyl_policy_store_tenant_restore_reacquire_v8_prove
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal);
