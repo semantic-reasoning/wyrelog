@@ -3130,8 +3130,10 @@ wyl_fact_offline_restore_tenant_companion_sync_run
 
 #ifdef __linux__
 static wyrelog_error_t
-tenant_select_effect (GBytes *canonical_journal, gpointer user_data)
+tenant_select_effect (GBytes *canonical_journal, const GPtrArray *rows,
+    gpointer user_data)
 {
+  (void) rows;
   TenantCompanionEffect *effect = user_data;
   if (!g_bytes_equal (canonical_journal, effect->encoded)
       || effect->journal->graphs->len != effect->binding.graph_count)
