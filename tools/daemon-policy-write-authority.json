@@ -1,18 +1,18 @@
 {
-  "aggregate": "aaa77a25829a47ca5b9843fa4ecd837a8b8c23b0629fb1aec6b48dae1d0c1fc4",
+  "aggregate": "28ebfd6208d9a48f2dc3e172f14b03da2cb85d8e251407d4fd906184e2bdc75e",
   "directives": {
-    "count": 598,
-    "sha256": "4955b33e24cb89326fda6dcde11e56a3090292967725979e7c3c40bc7e285c25"
+    "count": 610,
+    "sha256": "9265d003d48ce40b2d7c96b826d588eeb0e444e92d1ea15e9a5aff8870300e3a"
   },
   "functions": {
     "direct_permission_mutation_handler": "96a5a83b20c41cb6c2aef671c721d732730956cf2026d7308b0442c045c18e31",
     "ensure_policy_permission_exists": "9a12fb60ed4158b55ac94f121d3eed9817d0c851069cf1d9aa36287952906d5f",
     "ensure_policy_role_exists": "a690de0724da0211c1f115f0921869df174a712e45ddc95e65ee0549b5ccbb6d",
-    "facts_graph_update_commit": "32c5bc5a7311b0e05e80ec69304afebc5adb47a01714d1341b8fc57c59675950",
+    "facts_graph_update_commit": "f9ec84ca68cbea66653aeebbd13d25c5d76e4fab491035284ff9f7c79b4bc04e",
     "facts_graph_update_handler": "143a2c190d9ad0410c8f3588b2276e879f72f5aa6f6b20e342d0c802e57337a3",
     "facts_physical_quota_recompute_handler": "e2b762da87b12a3df2ddb36e459205b8f2823c49c15a3f2a14290bfe69709975",
     "facts_quota_handler": "9ff4f019e3007fcf028c21f19e292a2d877c2110fd66291b514c05c3807a181f",
-    "facts_route_handler": "573619af7d86ac18e7468f828d23ff507c96c6e2a14546f4a5cf046c42205be5",
+    "facts_route_handler": "e9baeeca66209dd7fee1a3c702abc13bee21d68d1e29d2545922fadf2c791cd2",
     "graph_create_handler": "afd4f3bbe34444a8ddc8676dc69cd998cafc548c2ba5897fd2998ba9e1e8f381",
     "graph_seal_handler": "994aafd22f8bc36b79837e7f75493bde00beb1d1f1a2eece6294214066f93330",
     "lookup_fact_graph": "ef88e73e3c610e8f93838f7d90f50950eaf10103745804bfa9806bb180267db7",

@@ -3377,7 +3377,9 @@ finish_fact_mutation (WylHandle *self,
       wyl_fact_resource_recorder_record_quota_rejection
         (self->fact_resource_recorder);
     out_outcome->delta = *delta;
-    return rc;                  /* PRECOMMIT_FAILED: nothing durable. */
+    if (delta->error_evidence == WYL_FACT_COMMIT_MAY_HAVE_APPLIED)
+      out_outcome->mutation_class = WYL_FACT_MUTATION_COMMIT_UNCONFIRMED;
+    return rc;
   }
 
   /* The fact commit is durable now.  Marker persistence is deliberately

@@ -364,9 +364,10 @@ wyrelog_error_t wyl_handle_get_fact_tenant_admission_for_test
  *
  * Ordering and idempotency contract:
  *
- *   1. The store commit is the LINEARIZATION POINT.  Until it returns
- *      WYRELOG_E_OK nothing is durable, the outcome is PRECOMMIT_FAILED with a
- *      zero delta, and no graph's engine or operation generation moves.
+ *   1. The store commit is the LINEARIZATION POINT. On a store error the
+ *      engine does not refresh. COMMIT_UNCONFIRMED signals that the batch may
+ *      already be durable. On PRECOMMIT_FAILED, delta.error_evidence may
+ *      confirm that no earlier matching batch was present.
  *   2. |store| is CONSUMED: it is closed and set to NULL before the refresh,
  *      because building the replacement engine reopens the same graph's store.
  *      The caller must not use it afterwards.  The sole exception is the
@@ -378,8 +379,8 @@ wyrelog_error_t wyl_handle_get_fact_tenant_admission_for_test
  *      be reported as uncommitted -- and it leaves every other graph's
  *      generations untouched.
  *   4. A retried idempotency key is a committed no-op: rc is WYRELOG_E_OK,
- *      |out_inserted| is FALSE, the delta is the zero state, and the mutation
- *      is NOT applied a second time.  A refresh still runs, so the
+ *      |out_inserted| is FALSE, and the delta reports the stored cost so
+ *      quota settlement can finish. A refresh still runs, so the
  *      engine_generation still advances.
  *   5. Audit emission is the caller's, and happens AFTER this returns, and its
  *      result is kept SEPARATE from this function's.  An audit failure leaves

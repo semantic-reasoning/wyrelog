@@ -602,6 +602,10 @@ typedef struct _WylDaemonHttpContext
   GThread *retained_resolver_release_thread;
   gboolean fail_next_decide_authority_handoff;
   gboolean fail_next_fact_op_audit;
+#if defined(WYL_HAS_FACT_STORE) && defined(WYL_TEST_HANDLE_SEAMS)
+  WylDaemonFactStoreSetupForTest next_fact_store_setup;
+  gpointer next_fact_store_setup_data;
+#endif
   gboolean fail_next_tenant_lifecycle_audit_insert;
   gboolean fail_next_tenant_lifecycle_audit_append;
   gboolean fail_next_tenant_creator_grant;
@@ -4020,6 +4024,34 @@ void wyl_daemon_http_fail_next_fact_op_audit_for_test (SoupServer *server)
   ctx->fail_next_fact_op_audit = TRUE;
   g_mutex_unlock (&ctx->lock);
 }
+
+#if defined(WYL_HAS_FACT_STORE) && defined(WYL_TEST_HANDLE_SEAMS)
+void
+wyl_daemon_http_set_next_fact_store_setup_for_test (SoupServer *server,
+    WylDaemonFactStoreSetupForTest setup, gpointer data)
+{
+  WylDaemonHttpContext *ctx = wyl_daemon_http_get_context (server);
+  if (ctx == NULL)
+    return;
+  g_mutex_lock (&ctx->lock);
+  ctx->next_fact_store_setup = setup;
+  ctx->next_fact_store_setup_data = data;
+  g_mutex_unlock (&ctx->lock);
+}
+
+static wyrelog_error_t
+run_next_fact_store_setup_for_test (WylDaemonHttpContext *ctx,
+    wyl_fact_store_t *store)
+{
+  g_mutex_lock (&ctx->lock);
+  WylDaemonFactStoreSetupForTest setup = ctx->next_fact_store_setup;
+  gpointer data = ctx->next_fact_store_setup_data;
+  ctx->next_fact_store_setup = NULL;
+  ctx->next_fact_store_setup_data = NULL;
+  g_mutex_unlock (&ctx->lock);
+  return setup == NULL ? WYRELOG_E_OK : setup (store, data);
+}
+#endif
 
 void wyl_daemon_http_fail_next_tenant_lifecycle_audit_insert_for_test
   (SoupServer * server)
@@ -17048,6 +17080,20 @@ fact_graph_update_relations (GPtrArray *parts)
   return g_string_free (g_steal_pointer (&joined), FALSE);
 }
 
+/* A fresh reservation can be cancelled if this call did not commit.
+ * A reused pending reservation may protect an earlier durable commit, so
+ * releasing it also requires a successful lookup that found no batch. */
+static gboolean
+fact_logical_quota_can_cancel
+  (const WylPolicyFactLogicalOperationStatus *status,
+    const wyl_fact_commit_delta_t *delta)
+{
+  return status->state == WYL_POLICY_FACT_LOGICAL_OPERATION_PENDING
+         && delta->error_evidence != WYL_FACT_COMMIT_MAY_HAVE_APPLIED
+         && (!status->replay || delta->error_evidence ==
+         WYL_FACT_COMMIT_BATCH_ABSENT);
+}
+
 /* The graph-level update's path from a found, unsealed graph to its answer
  * (#1393): the body's parts are schema-checked, charged to the logical quota
  * as one operation, committed through wyl_handle_commit_fact_graph_update
@@ -17218,15 +17264,18 @@ facts_graph_update_commit (SoupServerMessage *msg, WylDaemonHttpContext *ctx,
           "fact_quota_admission_failed");
     return;
   }
-  gboolean logical_quota_pending = logical_quota_status.state ==
-      WYL_POLICY_FACT_LOGICAL_OPERATION_PENDING;
-
   gboolean inserted = FALSE;
   wyl_fact_mutation_outcome_t outcome;
   wyl_fact_mutation_outcome_init (&outcome);
-  rc = wyl_handle_commit_fact_graph_update (ctx->handle, &fact_store,
-          store_parts, parts->len, graph_info, replay_admission, &inserted,
-          &outcome);
+#ifdef WYL_TEST_DAEMON_HTTP
+#ifdef WYL_TEST_HANDLE_SEAMS
+  rc = run_next_fact_store_setup_for_test (ctx, fact_store);
+#endif
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_handle_commit_fact_graph_update (ctx->handle, &fact_store,
+            store_parts, parts->len, graph_info, replay_admission, &inserted,
+            &outcome);
   g_clear_pointer (&fact_store, wyl_fact_store_close);
   wyrelog_error_t logical_quota_settle_rc = WYRELOG_E_OK;
   if (rc == WYRELOG_E_OK) {
@@ -17243,7 +17292,8 @@ facts_graph_update_commit (SoupServerMessage *msg, WylDaemonHttpContext *ctx,
       g_usleep (WYL_FACT_LOGICAL_QUOTA_SETTLE_BUSY_DELAY_US <<
           MIN (attempt, 6u));
     }
-  } else if (logical_quota_pending) {
+  } else if (fact_logical_quota_can_cancel (&logical_quota_status,
+      &outcome.delta)) {
     WylPolicyFactLogicalOperationStatus cancelled = { 0 };
     wyrelog_error_t cancel_rc = wyl_policy_store_cancel_fact_logical_quota
           (policy, &logical_quota_operation, TRUE, &cancelled);
@@ -17264,6 +17314,10 @@ facts_graph_update_commit (SoupServerMessage *msg, WylDaemonHttpContext *ctx,
 #endif
   }
 
+  if (outcome.mutation_class == WYL_FACT_MUTATION_COMMIT_UNCONFIRMED) {
+    set_json_error (msg, 500, fail_code);
+    return;
+  }
 #ifdef WYL_HAS_SECURE_DUCKDB_BRIDGE
   if (rc == WYRELOG_E_POLICY && outcome.delta.quota_exceeded) {
     WylPolicyFactPhysicalQuotaStatus physical_status = { 0 };
@@ -18299,13 +18353,16 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
           "fact_quota_admission_failed");
     return;
   }
-  gboolean logical_quota_pending = logical_quota_status.state ==
-      WYL_POLICY_FACT_LOGICAL_OPERATION_PENDING;
-
   wyl_fact_mutation_outcome_t outcome;
   wyl_fact_mutation_outcome_init (&outcome);
   /* One internal entry point owns commit-then-refresh ordering and consumes
    * fact_store (issue #546); see wyl_handle_commit_fact_mutation. */
+#ifdef WYL_TEST_DAEMON_HTTP
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = run_next_fact_store_setup_for_test (ctx, fact_store);
+#endif
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_handle_commit_fact_mutation (ctx->handle, &fact_store, &schema,
             &batch, &lookup.info, replay_admission, &inserted, &outcome);
@@ -18325,7 +18382,8 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
       g_usleep (WYL_FACT_LOGICAL_QUOTA_SETTLE_BUSY_DELAY_US <<
           MIN (attempt, 6u));
     }
-  } else if (logical_quota_pending) {
+  } else if (fact_logical_quota_can_cancel (&logical_quota_status,
+      &outcome.delta)) {
     WylPolicyFactLogicalOperationStatus cancelled = { 0 };
     wyrelog_error_t cancel_rc = wyl_policy_store_cancel_fact_logical_quota
           (write.store, &logical_quota_operation, TRUE, &cancelled);
@@ -18358,6 +18416,10 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
   wyl_policy_fact_relation_schema_columns_free (loaded, n_loaded);
   schema_columns_clear (schema_columns, n_loaded);
   fact_rows_clear (rows, n_rows);
+  if (outcome.mutation_class == WYL_FACT_MUTATION_COMMIT_UNCONFIRMED) {
+    set_json_error (msg, 500, fail_code);
+    return;
+  }
 #ifdef WYL_HAS_SECURE_DUCKDB_BRIDGE
   if (rc == WYRELOG_E_POLICY && outcome.delta.quota_exceeded) {
     WylPolicyFactPhysicalQuotaStatus physical_status = { 0 };
