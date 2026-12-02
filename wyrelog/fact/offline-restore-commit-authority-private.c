@@ -373,6 +373,9 @@ wyl_fact_offline_restore_tenant_commit_step_eligible
     case WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR: operation_phase = 5; break;
     default: return FALSE;
   }
+  /* A graph may advance only after all siblings reach this phase. A valid
+   * completed sibling can be farther ahead, but an UNKNOWN attempt must
+   * be resolved before a different graph runs. */
   gboolean found = FALSE;
   for (guint i = 0; i < journal->graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
@@ -383,13 +386,8 @@ wyl_fact_offline_restore_tenant_commit_step_eligible
       if (found || phase != operation_phase)
         return FALSE;
       found = TRUE;
-    } else if (phase < 0 || phase > (operation_phase >= 4 ? 6 : operation_phase + 1)
-        || (graph->attempt == WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN)
-        || (operation_phase == 0 && phase > 1)
-        || (operation_phase == 1 && phase < 1)
-        || (operation_phase == 2 && (phase < 1 || phase > 3))
-        || (operation_phase == 3 && (phase < 1 || phase > 4))
-        || (operation_phase >= 4 && phase < 1))
+    } else if (phase < operation_phase
+        || graph->attempt == WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN)
       return FALSE;
   }
   return found;

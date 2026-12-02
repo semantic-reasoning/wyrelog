@@ -568,20 +568,15 @@ by the `COMPLETE` transaction's preflight proof with the attempt kept
 `UNKNOWN`. A failed rename or flush answers `WYRELOG_E_BUSY` with the
 attempt `UNKNOWN`, and the retry completes it.
 
-The tests run the steps in the order the resume dispatcher takes, lowest
-rank first. `step_eligible` accepts other orders, and one of them wedges
-the tenant: once one graph has synced its rollback file, a sibling still
-at `RETAIN` can never retain. Only a direct library caller can reach it;
-the windows are pre-existing and platform-neutral, and #1577 tracks the
-wedge. It persists through every later step: a graph publishes only after
-its own rollback-file sync, so a sibling still at `RETAIN` stays wedged
-once another graph has published. The same asymmetry wedges a sibling
-still at `SYNC_ROLLBACK_FILE` once another graph has run
-`SYNC_RETAIN_DIR`, and one still at `SYNC_RETAIN_DIR` once another has
-run `PUBLISH`, so having `SYNC_ROLLBACK_FILE` wait until every sibling
-has reached phase 2 is not enough. #1577 records the rule that closes
-every case: a step may run only once every sibling has reached that
-step's phase, the order the dispatchers already take.
+The shared step eligibility check follows the resume dispatchers' order.
+A graph can run a step only after every sibling has reached that phase or
+later. If a sibling still needs to RETAIN, an earlier graph's attempt to
+sync its rollback file is refused before BEGIN and leaves the journal
+unchanged. The same rule covers the directory syncs and publication
+(#1577). A sibling with an UNKNOWN attempt blocks other graphs until it
+can be recovered. An older journal with an UNKNOWN attempt ahead of
+another graph may still be refused. The phase check does not replace
+filesystem evidence checks when a sibling is already farther ahead.
 
 At U6-3 `tenant_commit_step_run` refused on macOS only `PUBLISH` and
 `SYNC_PUBLISH_DIR`, whose effects still reached a name-only execute and the

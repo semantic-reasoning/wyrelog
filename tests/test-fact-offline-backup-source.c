@@ -9950,6 +9950,65 @@ static wyrelog_error_t fail_companion_linked_once
   (const gchar *point, gpointer user_data);
 #endif
 static void
+assert_tenant_step_waits_for_sibling (SessionFixture *f, const gchar *graph_id,
+    guint64 revision,
+    wyrelog_error_t (*step) (wyl_policy_store_t *, const gchar *,
+    WylFactGraphRuntimeManager *, const gchar *, const gchar *, guint64,
+    gint64, WylFactOfflineRestoreJournal *))
+{
+  g_auto (WylFactOfflineRestoreJournal) before = { 0 }, refused = { 0 };
+  g_autoptr (GBytes) bytes = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (f->fixture.policy, session_operation, &before), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (before.revision, ==, revision);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&before, &bytes),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (step (f->fixture.policy, f->fixture.root, f->fixture.runtime,
+      session_operation, graph_id, revision, 0, &refused), ==, WYRELOG_E_POLICY);
+  g_assert_null (refused.graphs);
+  assert_restore_journal_unchanged (f->fixture.policy, session_operation,
+      bytes, revision);
+}
+
+/* Check the ordering predicate independently of on-disk evidence. A
+ * completed, farther-ahead sibling no longer strands a valid earlier phase. */
+static void
+assert_tenant_step_retry_order (const WylFactOfflineRestoreJournal *durable)
+{
+  WylFactOfflineRestoreJournalGraph early =
+      *(WylFactOfflineRestoreJournalGraph *) g_ptr_array_index (durable->graphs, 0);
+  WylFactOfflineRestoreJournalGraph late =
+      *(WylFactOfflineRestoreJournalGraph *) g_ptr_array_index (durable->graphs, 1);
+  g_autoptr (GPtrArray) graphs = g_ptr_array_new ();
+  g_ptr_array_add (graphs, &early);
+  g_ptr_array_add (graphs, &late);
+  WylFactOfflineRestoreJournal journal = *durable;
+  journal.graphs = graphs;
+  const WylFactArtifactMainTransitionOp retain =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETAIN;
+  early.transition_state = WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY;
+  early.next_op = retain;
+  g_assert_true (wyl_fact_offline_restore_tenant_commit_step_eligible
+        (&journal, early.graph_id, retain));
+
+  early.attempt = WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN;
+  early.pending_op = retain;
+  g_assert_true (wyl_fact_offline_restore_tenant_commit_step_eligible
+        (&journal, early.graph_id, retain));
+  early.pending_op = WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE;
+  g_assert_false (wyl_fact_offline_restore_tenant_commit_step_eligible
+        (&journal, early.graph_id, retain));
+
+  early.attempt = WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED;
+  late.transition_state = WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY;
+  late.next_op = retain;
+  late.pending_op = retain;
+  late.attempt = WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN;
+  g_assert_false (wyl_fact_offline_restore_tenant_commit_step_eligible
+        (&journal, early.graph_id, retain));
+}
+
+static void
 test_tenant_commit_sync_staged_both (gconstpointer data)
 {
 #ifndef __linux__
@@ -9957,6 +10016,8 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
   return;
 #endif
   const gchar *mode = data;
+  const gboolean interleaved = g_str_equal (mode,
+          "retain-sync-dir-publish-sync-interleaved");
   gboolean reverse = g_str_equal (mode, "reverse")
       || g_str_equal (mode, "retain-reverse")
       || g_str_equal (mode, "retain-sync-reverse")
@@ -9994,6 +10055,9 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
   g_assert_cmpint (wyl_policy_store_create_schema (f.fixture.policy), ==,
       WYRELOG_E_OK);
   guint64 revision = 10;
+  if (interleaved)
+    assert_tenant_step_waits_for_sibling (&f, first, revision,
+        wyl_fact_offline_restore_tenant_commit_retain_run);
   if (g_str_equal (mode, "pending-second")
       || g_str_equal (mode, "restart-pending-second")) {
     WylPolicyOfflineRestoreRecord *raw = NULL, *begun = NULL;
@@ -10138,6 +10202,9 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
         || g_str_equal (mode, "retain-after-rename") ? 13 : 12,
         0, &f.committed), ==, WYRELOG_E_OK);
     g_assert_cmpuint (f.committed.revision, ==, 14);
+    if (interleaved)
+      assert_tenant_step_waits_for_sibling (&f, first, 14,
+          wyl_fact_offline_restore_tenant_commit_sync_rollback_run);
     wyl_fact_offline_restore_journal_clear (&f.committed);
     g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_retain_run
           (f.fixture.policy, f.fixture.root, f.fixture.runtime,
@@ -10213,6 +10280,9 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
           session_operation, first, sync_revision, 0, &f.committed), ==,
           WYRELOG_E_OK);
       g_assert_cmpuint (f.committed.revision, ==, 18);
+      if (interleaved)
+        assert_tenant_step_waits_for_sibling (&f, first, 18,
+            wyl_fact_offline_restore_tenant_commit_sync_retain_dir_run);
       wyl_fact_offline_restore_journal_clear (&f.committed);
       g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_sync_rollback_run
             (f.fixture.policy, f.fixture.root, f.fixture.runtime,
@@ -10299,6 +10369,9 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
             session_operation, first, dir_revision, 0, &f.committed), ==,
             WYRELOG_E_OK);
         g_assert_cmpuint (f.committed.revision, ==, 22);
+        if (interleaved)
+          assert_tenant_step_waits_for_sibling (&f, first, 22,
+              wyl_fact_offline_restore_tenant_commit_publish_run);
         wyl_fact_offline_restore_journal_clear (&f.committed);
         g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_sync_retain_dir_run
               (f.fixture.policy, f.fixture.root, f.fixture.runtime,
@@ -10316,8 +10389,6 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
               WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED);
         }
         if (g_str_has_prefix (mode, "retain-sync-dir-publish-")) {
-          gboolean interleaved = g_str_equal (mode,
-                  "retain-sync-dir-publish-sync-interleaved");
           guint64 publish_revision = 24;
           if (g_str_equal (mode, "retain-sync-dir-publish-after-begin")
               || g_str_equal (mode,
@@ -10395,15 +10466,10 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
               session_operation, first, publish_revision, 0,
               &f.committed), ==, WYRELOG_E_OK);
           g_assert_cmpuint (f.committed.revision, ==, 26);
+          if (interleaved)
+            assert_tenant_step_waits_for_sibling (&f, first, 26,
+                wyl_fact_offline_restore_tenant_commit_sync_publish_dir_run);
           wyl_fact_offline_restore_journal_clear (&f.committed);
-          if (interleaved) {
-            g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_sync_publish_dir_run
-                  (f.fixture.policy, f.fixture.root, f.fixture.runtime,
-                session_operation, first, 26, 0, &f.committed), ==,
-                WYRELOG_E_OK);
-            g_assert_cmpuint (f.committed.revision, ==, 28);
-            wyl_fact_offline_restore_journal_clear (&f.committed);
-          }
           if (g_str_equal (mode,
               "retain-sync-dir-publish-sibling-foreign")) {
             g_autofree gchar *foreign = graph_file_path (&f.fixture, first,
@@ -10419,27 +10485,23 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
           }
           g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_publish_run
                 (f.fixture.policy, f.fixture.root, f.fixture.runtime,
-              session_operation, second, interleaved ? 28 : 26,
+              session_operation, second, 26,
               0, &f.committed), ==,
               WYRELOG_E_OK);
-          g_assert_cmpuint (f.committed.revision, ==, interleaved ? 30 : 28);
+          g_assert_cmpuint (f.committed.revision, ==, 28);
           for (guint i = 0; i < f.committed.graphs->len; i++) {
             const WylFactOfflineRestoreJournalGraph *graph =
                 g_ptr_array_index (f.committed.graphs, i);
             g_assert_cmpint (graph->transition_state, ==,
-                interleaved && g_str_equal (graph->graph_id, first)
-                ? WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED_DURABLE
-                : WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED);
+                WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED);
             g_assert_cmpint (graph->next_op, ==,
-                interleaved && g_str_equal (graph->graph_id, first)
-                ? WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE
-                : WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR);
+                WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR);
             g_assert_cmpint (graph->attempt, ==,
                 WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED);
           }
           if (g_str_has_prefix (mode,
               "retain-sync-dir-publish-sync-")) {
-            guint64 sync_publish_revision = interleaved ? 30 : 28;
+            guint64 sync_publish_revision = 28;
             if (g_str_equal (mode,
                 "retain-sync-dir-publish-sync-after-begin")
                 || g_str_equal (mode,
@@ -10488,15 +10550,13 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
               }
               sync_publish_revision = 29;
             }
-            if (!interleaved) {
-              wyl_fact_offline_restore_journal_clear (&f.committed);
-              g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_sync_publish_dir_run
-                    (f.fixture.policy, f.fixture.root, f.fixture.runtime,
-                  session_operation, first, sync_publish_revision, 0,
-                  &f.committed), ==, WYRELOG_E_OK);
-              g_assert_cmpuint (f.committed.revision, ==, 30);
-              wyl_fact_offline_restore_journal_clear (&f.committed);
-            }
+            wyl_fact_offline_restore_journal_clear (&f.committed);
+            g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_sync_publish_dir_run
+                  (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+                session_operation, first, sync_publish_revision, 0,
+                &f.committed), ==, WYRELOG_E_OK);
+            g_assert_cmpuint (f.committed.revision, ==, 30);
+            wyl_fact_offline_restore_journal_clear (&f.committed);
             g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_sync_publish_dir_run
                   (f.fixture.policy, f.fixture.root, f.fixture.runtime,
                 session_operation, second, 30, 0, &f.committed), ==,
@@ -10512,6 +10572,8 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
               g_assert_cmpint (graph->attempt, ==,
                   WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED);
             }
+            if (interleaved)
+              assert_tenant_step_retry_order (&f.committed);
             if (g_str_equal (mode,
                 "retain-sync-dir-publish-sync-reserve")) {
               WylPolicyOfflineRestoreRecord *raw = NULL, *reserved = NULL;
@@ -18805,9 +18867,7 @@ test_tenant_commit_retain_macos (gconstpointer data)
   g_autofree gchar *rollback_name = g_path_get_basename (alpha_rollback);
   const WylFactArtifactInventoryIdentity old_main =
       darwin_file_identity (alpha_main);
-  /* The steps before op: RETAIN of both graphs, then alpha's rollback-file
-   * sync, in the order the resume dispatcher takes, its lowest-rank step
-   * first. */
+  /* Complete each prerequisite on both graphs before testing op. */
   const gboolean from_both = g_str_equal (mode, "interleaved")
       || g_str_equal (mode, "rollback-closes-retain");
   if (op != R && !from_both) {
@@ -18816,9 +18876,12 @@ test_tenant_commit_retain_macos (gconstpointer data)
     base = darwin_tenant_retain_step (&fixture, operation, R, "zeta", base,
             WYRELOG_E_OK);
   }
-  if (op == RD)
+  if (op == RD) {
     base = darwin_tenant_retain_step (&fixture, operation, RB, "alpha", base,
             WYRELOG_E_OK);
+    base = darwin_tenant_retain_step (&fixture, operation, RB, "zeta", base,
+            WYRELOG_E_OK);
+  }
   guint64 revision = base;
   /* How many two-revision steps complete after base. */
   guint steps = 1;
@@ -18853,12 +18916,13 @@ test_tenant_commit_retain_macos (gconstpointer data)
     (void) darwin_tenant_retain_step (&fixture, operation, op, "alpha", base,
         WYRELOG_E_BUSY);
     if (op == RD) {
-      /* PUBLISH is next, and runs on macOS since #1303 U6-4b while the
-       * sibling still waits to sync its rollback file. */
+      /* Both retain-directory syncs must finish before publishing. */
+      revision = darwin_tenant_retain_step (&fixture, operation, RD, "zeta",
+              revision, WYRELOG_E_OK);
       revision = darwin_tenant_publish_step (&fixture, operation,
               WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH, "alpha", revision,
               WYRELOG_E_OK);
-      steps = 2;
+      steps = 3;
     }
   } else if (g_str_equal (mode, "both-forward")
       || g_str_equal (mode, "both-reverse")) {
@@ -18870,10 +18934,7 @@ test_tenant_commit_retain_macos (gconstpointer data)
             reverse ? "alpha" : "zeta", revision, WYRELOG_E_OK);
     steps = 2;
   } else if (g_str_equal (mode, "interleaved")) {
-    /* The order the resume dispatcher takes, its lowest-rank step first:
-     * no graph's rollback-side sync before every graph is RETAINED.  The
-     * eligibility windows accept other orders too (rollback-closes-retain
-     * below). */
+    /* The resume dispatcher completes each phase for both graphs. */
     const struct
     {
       WylFactArtifactMainTransitionOp op;
@@ -18887,26 +18948,16 @@ test_tenant_commit_retain_macos (gconstpointer data)
               order[i].op, order[i].graph_id, revision, WYRELOG_E_OK);
     steps = G_N_ELEMENTS (order);
   } else if (g_str_equal (mode, "rollback-closes-retain")) {
-    /* Once alpha has synced its rollback file, zeta can never RETAIN:
-     * step_eligible refuses it with the journal byte-identical, while alpha
-     * may still continue to SYNC_RETAIN_DIR and later PUBLISH.  The resume
-     * dispatcher, which takes the lowest-rank step first, never takes this
-     * order; only a direct library caller can reach it.  The asymmetric
-     * windows of step_eligible are pre-existing and platform-neutral, and
-     * the wedge leaves the tenant no way on, so this is its own mode. */
+    /* A premature rollback-file sync must leave zeta able to RETAIN. */
     revision = darwin_tenant_retain_step (&fixture, operation, R, "alpha",
+            revision, WYRELOG_E_OK);
+    (void) darwin_tenant_retain_step (&fixture, operation, RB, "alpha",
+        revision, WYRELOG_E_POLICY);
+    revision = darwin_tenant_retain_step (&fixture, operation, R, "zeta",
             revision, WYRELOG_E_OK);
     revision = darwin_tenant_retain_step (&fixture, operation, RB, "alpha",
             revision, WYRELOG_E_OK);
-    WylFactOfflineRestoreJournal committed = { 0 };
-    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
-          (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
-    g_assert_false (wyl_fact_offline_restore_tenant_commit_step_eligible
-          (&committed, "zeta", R));
-    wyl_fact_offline_restore_journal_clear (&committed);
-    (void) darwin_tenant_retain_step (&fixture, operation, R, "zeta",
-        revision, WYRELOG_E_POLICY);
-    steps = 2;
+    steps = 3;
   } else if (g_str_equal (mode, "rollback-occupied")) {
     /* A stray 0600 file the test owns at the rollback name: the READY_MAIN
      * capture proves the main by evidence, and admit then refuses, its
@@ -19006,11 +19057,13 @@ test_tenant_commit_retain_macos (gconstpointer data)
             revision, WYRELOG_E_OK);
     g_assert_false (wyl_fact_artifact_transition_posix_test_fault_was_consumed
           (fault));
+    revision = darwin_tenant_retain_step (&fixture, operation, RB, "zeta",
+            revision, WYRELOG_E_OK);
     revision = darwin_tenant_retain_faulted (&fixture, operation, RD, "alpha",
             revision, fault);
     revision = darwin_tenant_retain_step (&fixture, operation, RD, "alpha",
             revision, WYRELOG_E_OK);
-    steps = 2;
+    steps = 3;
   } else {
 #ifndef WYL_TEST_HANDLE_SEAMS
     g_test_skip ("needs the tenant step checkpoints and the policy store"
@@ -19210,10 +19263,13 @@ test_tenant_commit_publish_macos (gconstpointer data)
       &bundle);
   guint64 base = darwin_tenant_both_retained (&fixture, &capture, bundle,
           operation);
-  /* SYNC_PUBLISH_DIR starts from alpha published. */
-  if (op == D)
+  /* Both graphs must be published before either directory sync. */
+  if (op == D) {
     base = darwin_tenant_publish_step (&fixture, operation, P, "alpha", base,
             WYRELOG_E_OK);
+    base = darwin_tenant_publish_step (&fixture, operation, P, "zeta", base,
+            WYRELOG_E_OK);
+  }
   g_autofree gchar *alpha_main = graph_file_path (&fixture, "alpha",
           "facts.duckdb");
   g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
