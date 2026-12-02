@@ -68,7 +68,10 @@ operator sealed, or a direct caller degraded, after the restore was
 published: it leaves that graph as it is and records its state there
 (#1569). The JSON is unchanged. Rows written before that column existed
 read `active`, which is what terminalization required of every graph then.
-Both migrations are one-way: an older daemon refuses to open a policy store
+Tenant restore replacement rows also gain a Darwin evidence column, a column
+that lets a macOS tenant restore carry its evidence into each restored
+graph's `ACTIVE` provisioning row (#1303 U6-6); responses do not expose it.
+These migrations are one-way: an older daemon refuses to open a policy store
 that has been upgraded, so going back means restoring a policy-store backup
 taken before the upgrade.
 

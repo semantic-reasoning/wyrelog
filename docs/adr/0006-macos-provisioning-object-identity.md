@@ -1325,3 +1325,119 @@ graph seal bit, so it cannot produce this state.
 | Evidence present, reopened main mismatches it | Fail closed without mutation. |
 | Rollback after evidence was written | The evidence stays on the replacement row until the terminal delete; nothing is promoted and nothing reads it. |
 | `restore_selected` or `ACTIVE`, evidence differs from the replacement row | Unreachable by schema; while the replacement row exists, store open treats it as corruption and refuses. After the terminal delete only the `ACTIVE` row holds the evidence, and nothing compares. |
+
+### Tenant restore replacement evidence
+
+A committed tenant restore selects one replacement per graph, and each
+`restore_selected` provisioning row becomes that graph's `ACTIVE` row, so on
+macOS it must carry version 1 evidence bound to its replacement UUID, as for a
+graph restore. Since #1303 U6-6, `fact_tenant_restore_replacements` has a
+`darwin_operation_evidence` column: a 56-byte BLOB or NULL. The reservation
+inserts with an explicit column list, so a new row carries none. The tenant
+update guard no longer refuses every update. It admits one: the evidence going
+from NULL to bytes on a row that is `reserved` before and after, with the other
+thirteen columns equal under `IS` and `updated_at` not decreasing. Anything
+else, a second write, a reset to NULL, a write on a `companion_synced` row or a
+write that also changes the phase, aborts with `tenant restore replacement is
+immutable`. The phase changes still drop the guard around their one UPDATE and
+set only `phase` and `updated_at`, so they carry the evidence forward; the
+write-once rule against them is the code's, not the guard's.
+
+`wyl_policy_store_tenant_restore_replacement_set_darwin_evidence` writes it.
+Policy never decodes the envelope; callers must decode it against the
+replacement UUID before use. A NULL argument, a graph-scope record or a
+length other than 56 bytes is `INVALID`. Under the coordinator fence it then
+requires, as the companion step does and through the same helper: the stored
+journal equal to the caller's (else `STALE`, or `NOT_FOUND` when absent), the
+claim, a v6 (`TENANT_REPLACEMENTS`) `COMMIT` journal that is not
+policy-published, every graph `PUBLISHED_DURABLE` with `FINALIZE` next and
+the attempt completed, the graph in the journal, the sealed bind authority,
+the replacement rows valid and the update guard canonical. Any precondition
+that does not hold answers `POLICY`, so a journal at another step answers
+`POLICY`, as for the other tenant v6 steps, where the graph twin answers
+`INVALID`; a store or decode error on the way passes through as its own code,
+such as `IO`. A
+`reserved` row without evidence is written by one UPDATE under the live
+guard, pinned by every identity column, then re-read in the same
+transaction and compared before `APPLIED`. A `reserved` or `companion_synced`
+row that already holds the same bytes is `UNCHANGED_REPLAY`; other bytes, or
+a `companion_synced` row without evidence, are `CONFLICT`. Only `APPLIED`
+commits.
+
+`wyl_policy_store_tenant_restore_replacement_rows_load` returns the v6 rows,
+with their evidence, in journal graph order under the phase load's
+preconditions; the phase load is now a view of it. The companion and select
+effects receive the same rows, read by the same scan inside their own
+transactions: the companion callback's `phases` argument became `rows`, and
+select has its own typedef, `WylPolicyTenantRestoreSelectEffectFunc`, while
+finalize and promotion keep theirs. So the macOS companion and select steps
+(#1303 U6-8, U6-9) can require, inside the transaction, that the row's
+evidence is the bytes they compared, as the graph steps do. The fact
+callbacks only changed signature; tenant reserve still refuses on macOS until
+U6-7.
+
+Selection fills each `restore_selected` row's evidence by a subquery on its
+`companion_synced` replacement row, never from a caller's copy. The graph
+twin proves the copy in its replacement update guard, but the tenant guard is
+dropped during selection, so the proof sits in the tenant row validator
+instead: the selected provisioning row's evidence must be the replacement
+row's under `IS`. The validator runs right after selection inside its
+transaction, at every store open while the journal is selected (v7), and in
+the tenant v7 steps. `IS` makes NULL on both sides equal, which is what a
+store selected before this change, or off macOS without evidence, holds.
+Once promoted (v8), the published validator does not compare evidence,
+because the graph may have moved on since (#1569); the provisioning
+immutable trigger is what keeps the `ACTIVE` row's bytes from then on.
+
+On macOS the store refuses with `POLICY`, before the effect, a companion
+step, first run or replay, whose replacement row for that graph has no
+evidence, and a selection in which any row has none. Nothing is written, the
+journal stays byte for byte, and the old `ACTIVE` rows stay. Elsewhere
+evidence is optional; selection carries what the replacement row holds, NULL
+when it has none.
+
+The migration rebuilds the tenant table from any of the four shipped shapes
+(the phase lists of `pre_companion`, `pre_selected`, `pre_verified` and the
+pre-evidence shape), each only with the old immutable guard, copying the
+fifteen columns by name with NULL evidence; the new table with the old guard,
+or an old table with the new guard, stays unowned (`POLICY`). The
+provisioning insert guard's first statement now also admits evidence on a
+`restore_selected` INSERT for an existing tenant replacement, naming only
+columns every shipped tenant shape has, and is upgraded through a chain from
+each released predecessor, `pre_tenant_selected`, `pre_darwin_replacement`
+and `pre_darwin_tenant_replacement`, which the provisioning preflight also
+accepts. The migration is forward-only: an older binary refuses a store this
+version has opened.
+
+Known limitations:
+
+- The guard holds against UPDATE only. A raw `INSERT OR REPLACE` bypasses
+  the update guard (`REPLACE` is a delete and an insert) and the delete
+  guard (the store does not enable `recursive_triggers`); that holds for
+  every column and for the graph twin.
+  The validator still refuses a selected row whose bytes differ from its
+  replacement's.
+- The tenant replacement insert guard does not refuse a row inserted with
+  evidence already set, in any phase; only a raw writer can do that.
+- Open-time validation compares evidence only for a selected journal; it does
+  not check that a v6 row's evidence was written by the setter.
+
+`tenant-evidence/*` in `tests/test-fact-offline-restore-journal-store.c` run
+on every platform from a v6 restore planted in policy: the setter's results
+and refusals, the write-once guard, the insert guard's tenant arm, migration
+with rows, the rows the companion and select effects see, the selected
+copy, three tampers of it (other bytes, NULL against bytes, bytes against
+NULL), and the macOS refusals. `select-carries` also checks that the
+provisioning immutable trigger keeps the evidence across a raw
+`restore_selected -> active` UPDATE and refuses any change to it; that
+probes the trigger only, not promotion. Only the non-Apple branch of
+`select-unevidenced` and the Linux tenant flows in
+`tests/test-fact-offline-backup-source.c` select a row with NULL evidence,
+so only they would catch `=` written for `IS`; macOS never selects one. The
+fact-level tenant companion and selection flows are Linux-only
+(`tests/test-fact-offline-backup-source.c`).
+`tests/test-policy-store.c` pins the four shipped shapes, the unowned pairs
+and the insert-guard steps from `pre_darwin_replacement` and
+`pre_darwin_tenant_replacement`, including a file-backed reopen;
+`tenant-selected-guard-migration` in the journal-store test covers the step
+from `pre_tenant_selected`.
