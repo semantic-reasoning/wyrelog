@@ -1496,7 +1496,7 @@ static const gchar tenant_restore_replacement_table_pre_verified_sql[] =
     "CHECK(old_provisioning_uuid!=replacement_uuid),"
     "FOREIGN KEY(restore_operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT,"
     "FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id));";
-static const gchar tenant_restore_replacement_table_sql[] =
+static const gchar tenant_restore_replacement_table_pre_darwin_evidence_sql[] =
     "CREATE TABLE IF NOT EXISTS fact_tenant_restore_replacements ("
     "restore_operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,"
     "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL UNIQUE,"
@@ -1514,6 +1514,29 @@ static const gchar tenant_restore_replacement_table_sql[] =
     "CHECK(old_provisioning_uuid!=replacement_uuid),"
     "FOREIGN KEY(restore_operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT,"
     "FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id));";
+/* A macOS tenant replacement records its main's Darwin operation evidence
+ * while reserved. Policy keeps the envelope opaque. */
+static const gchar tenant_restore_replacement_table_sql[] =
+    "CREATE TABLE IF NOT EXISTS fact_tenant_restore_replacements ("
+    "restore_operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,"
+    "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL UNIQUE,"
+    "old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,"
+    "tenant_lifecycle_generation INTEGER NOT NULL CHECK(tenant_lifecycle_generation>0),"
+    "tenant_reconciliation_generation INTEGER NOT NULL CHECK(tenant_reconciliation_generation>0),"
+    "graph_lifecycle_generation INTEGER NOT NULL CHECK(graph_lifecycle_generation>0),"
+    "graph_reconciliation_generation INTEGER NOT NULL CHECK(graph_reconciliation_generation>=0),"
+    "journal_revision INTEGER NOT NULL CHECK(journal_revision>0),"
+    "companion_basename TEXT NOT NULL CHECK(companion_basename='provision-' || replacement_uuid || '.sqlite'),"
+    "phase TEXT NOT NULL CHECK(phase IN ('reserved','companion_synced','selected_pending_cleanup','verified')) ,"
+    "created_at INTEGER NOT NULL CHECK(created_at>=0),"
+    "updated_at INTEGER NOT NULL CHECK(updated_at>=created_at),"
+    "darwin_operation_evidence BLOB CHECK(darwin_operation_evidence IS NULL "
+    "OR (typeof(darwin_operation_evidence)='blob' AND "
+    "length(darwin_operation_evidence)=56)),"
+    "PRIMARY KEY(restore_operation_uuid,graph_id),"
+    "CHECK(old_provisioning_uuid!=replacement_uuid),"
+    "FOREIGN KEY(restore_operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT,"
+    "FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id));";
 static const gchar tenant_restore_replacement_insert_guard_sql[] =
     "CREATE TRIGGER IF NOT EXISTS fact_tenant_restore_replacement_insert_guard "
     "BEFORE INSERT ON fact_tenant_restore_replacements BEGIN "
@@ -1523,10 +1546,33 @@ static const gchar tenant_restore_replacement_insert_guard_sql[] =
     "AND j.tenant_id=NEW.tenant_id AND j.scope='tenant' "
     "AND j.revision=NEW.journal_revision) THEN "
     "RAISE(ABORT,'invalid tenant restore replacement') END; END;";
-static const gchar tenant_restore_replacement_update_guard_sql[] =
+static const gchar tenant_restore_replacement_update_guard_pre_darwin_evidence_sql[] =
     "CREATE TRIGGER IF NOT EXISTS fact_tenant_restore_replacement_update_guard "
     "BEFORE UPDATE ON fact_tenant_restore_replacements BEGIN "
     "SELECT RAISE(ABORT,'tenant restore replacement is immutable'); END;";
+/* Phase changes drop and re-create this guard around their own UPDATE. The
+ * only update it admits is the single write of Darwin evidence, alone, on a
+ * reserved row that has none. */
+static const gchar tenant_restore_replacement_update_guard_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS fact_tenant_restore_replacement_update_guard "
+    "BEFORE UPDATE ON fact_tenant_restore_replacements BEGIN "
+    "SELECT CASE WHEN "
+    "NEW.restore_operation_uuid IS NOT OLD.restore_operation_uuid "
+    "OR NEW.tenant_id IS NOT OLD.tenant_id OR NEW.graph_id IS NOT OLD.graph_id "
+    "OR NEW.replacement_uuid IS NOT OLD.replacement_uuid "
+    "OR NEW.old_provisioning_uuid IS NOT OLD.old_provisioning_uuid "
+    "OR NEW.store_uuid IS NOT OLD.store_uuid "
+    "OR NEW.tenant_lifecycle_generation IS NOT OLD.tenant_lifecycle_generation "
+    "OR NEW.tenant_reconciliation_generation IS NOT OLD.tenant_reconciliation_generation "
+    "OR NEW.graph_lifecycle_generation IS NOT OLD.graph_lifecycle_generation "
+    "OR NEW.graph_reconciliation_generation IS NOT OLD.graph_reconciliation_generation "
+    "OR NEW.journal_revision IS NOT OLD.journal_revision "
+    "OR NEW.companion_basename IS NOT OLD.companion_basename "
+    "OR NEW.created_at IS NOT OLD.created_at OR NEW.updated_at<OLD.updated_at "
+    "OR OLD.phase!='reserved' OR NEW.phase!='reserved' "
+    "OR OLD.darwin_operation_evidence IS NOT NULL "
+    "OR NEW.darwin_operation_evidence IS NULL "
+    "THEN RAISE(ABORT,'tenant restore replacement is immutable') END; END;";
 static const gchar tenant_restore_replacement_delete_guard_sql[] =
     "CREATE TRIGGER IF NOT EXISTS fact_tenant_restore_replacement_delete_guard "
     "BEFORE DELETE ON fact_tenant_restore_replacements WHEN NOT EXISTS(SELECT 1 FROM "
@@ -11629,16 +11675,90 @@ static const gchar fact_graph_provisioning_insert_guard_pre_darwin_replacement_s
     "'replacement_selected=1' || char(10))>0)))) "
     "THEN RAISE(ABORT,'provisioning authority mismatch') END; END";
 
-/* Only a graph restore selection may insert evidence, and only for its own
- * replacement. The replacement update guard proves the bytes match; this
- * guard names no replacement column, so it never dangles across a table
- * rebuild. */
+static const gchar fact_graph_provisioning_insert_guard_pre_darwin_tenant_replacement_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS fact_graph_provisioning_insert_guard "
+    "BEFORE INSERT ON fact_graph_provisioning BEGIN "
+    "SELECT CASE WHEN NEW.darwin_operation_evidence IS NOT NULL AND NOT "
+    "(NEW.phase='restore_selected' AND EXISTS(SELECT 1 FROM "
+    "fact_graph_restore_replacements AS e WHERE "
+    "e.replacement_uuid=NEW.op_uuid AND e.tenant_id=NEW.tenant_id "
+    "AND e.graph_id=NEW.graph_id)) "
+    "THEN RAISE(ABORT,'Darwin provisioning evidence requires reservation') END; "
+    "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM fact_graphs AS g "
+    "WHERE g.tenant_id=NEW.tenant_id AND g.graph_id=NEW.graph_id AND "
+    "g.store_uuid=NEW.store_uuid AND "
+    "((NEW.phase IN ('reserved','staged','published','verified') AND "
+    "g.lifecycle_state='provisioning' AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation) OR "
+    "((NEW.phase='active' OR NEW.phase='degraded') AND "
+    "NEW.expected_lifecycle_generation<9223372036854775807 AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation+1 AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation AND "
+    "((NEW.phase='active' AND g.lifecycle_state='active') OR "
+    "(NEW.phase='degraded' AND g.lifecycle_state='degraded'))) OR "
+    "(NEW.phase='restore_selected' AND g.lifecycle_state='sealed' AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation AND "
+    "EXISTS(SELECT 1 FROM fact_graph_restore_replacements AS r "
+    "JOIN fact_offline_restore_journals AS j ON "
+    "j.operation_uuid=r.restore_operation_uuid "
+    "JOIN fact_offline_restore_graph_claims AS c ON "
+    "c.operation_uuid=j.operation_uuid "
+    "JOIN tenants AS t ON t.tenant_id=r.tenant_id WHERE "
+    "r.replacement_uuid=NEW.op_uuid AND r.tenant_id=NEW.tenant_id "
+    "AND r.graph_id=NEW.graph_id AND r.store_uuid=NEW.store_uuid "
+    "AND r.phase='companion_synced' "
+    "AND r.graph_lifecycle_generation=NEW.expected_lifecycle_generation "
+    "AND r.graph_reconciliation_generation=NEW.expected_reconciliation_generation "
+    "AND t.lifecycle_state='sealed' "
+    "AND t.lifecycle_generation=r.tenant_lifecycle_generation "
+    "AND t.reconciliation_generation=r.tenant_reconciliation_generation "
+    "AND c.tenant_id=NEW.tenant_id AND c.graph_id=NEW.graph_id "
+    "AND j.scope='graph' AND j.tenant_id=NEW.tenant_id "
+    "AND j.selected_graph_id=NEW.graph_id "
+    "AND j.revision>r.journal_revision "
+    "AND instr(CAST(j.journal_blob AS TEXT),'version=3' || char(10))>0 "
+    "AND instr(CAST(j.journal_blob AS TEXT),"
+    "'replacement_selected=1' || char(10))>0)) OR "
+    "(NEW.phase='restore_selected' AND NEW.attempt=0 AND "
+    "g.lifecycle_state='sealed' AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation AND "
+    "EXISTS(SELECT 1 FROM fact_tenant_restore_replacements AS r "
+    "JOIN fact_offline_restore_journals AS j ON "
+    "j.operation_uuid=r.restore_operation_uuid "
+    "JOIN fact_offline_restore_tenant_claims AS c ON "
+    "c.operation_uuid=j.operation_uuid AND c.tenant_id=r.tenant_id "
+    "JOIN tenants AS t ON t.tenant_id=r.tenant_id WHERE "
+    "r.replacement_uuid=NEW.op_uuid AND r.tenant_id=NEW.tenant_id "
+    "AND r.graph_id=NEW.graph_id AND r.store_uuid=NEW.store_uuid "
+    "AND r.phase='companion_synced' "
+    "AND r.graph_lifecycle_generation=NEW.expected_lifecycle_generation "
+    "AND r.graph_reconciliation_generation=NEW.expected_reconciliation_generation "
+    "AND t.lifecycle_state='sealed' AND t.sealed=1 "
+    "AND t.lifecycle_generation=r.tenant_lifecycle_generation "
+    "AND t.reconciliation_generation=r.tenant_reconciliation_generation "
+    "AND j.scope='tenant' AND j.tenant_id=NEW.tenant_id "
+    "AND j.revision=r.journal_revision+1 "
+    "AND instr(CAST(j.journal_blob AS TEXT),'version=7' || char(10))>0 "
+    "AND instr(CAST(j.journal_blob AS TEXT),"
+    "'replacement_selected=1' || char(10))>0)))) "
+    "THEN RAISE(ABORT,'provisioning authority mismatch') END; END";
+
+/* Only a graph or tenant restore selection may insert evidence, and only
+ * for its own replacement. This guard does not compare the bytes; it names
+ * only columns every shipped replacement table has, so it never dangles
+ * across a table rebuild. */
 static const gchar fact_graph_provisioning_insert_guard_sql[] =
     "CREATE TRIGGER IF NOT EXISTS fact_graph_provisioning_insert_guard "
     "BEFORE INSERT ON fact_graph_provisioning BEGIN "
     "SELECT CASE WHEN NEW.darwin_operation_evidence IS NOT NULL AND NOT "
     "(NEW.phase='restore_selected' AND EXISTS(SELECT 1 FROM "
     "fact_graph_restore_replacements AS e WHERE "
+    "e.replacement_uuid=NEW.op_uuid AND e.tenant_id=NEW.tenant_id "
+    "AND e.graph_id=NEW.graph_id UNION ALL SELECT 1 FROM "
+    "fact_tenant_restore_replacements AS e WHERE "
     "e.replacement_uuid=NEW.op_uuid AND e.tenant_id=NEW.tenant_id "
     "AND e.graph_id=NEW.graph_id)) "
     "THEN RAISE(ABORT,'Darwin provisioning evidence requires reservation') END; "
@@ -13902,8 +14022,13 @@ migrate_tenant_restore_replacement_schema (sqlite3 *db)
       rc = exec_sql (db, objects[i].sql);
   } else if (graph_authority_object_matches (db, "table", objects[0].name,
       objects[0].sql) != WYRELOG_E_OK) {
+    /* Every shipped shape predates Darwin evidence and was paired with the
+     * immutable update guard. */
     rc = graph_authority_object_matches (db, "table", objects[0].name,
-            tenant_restore_replacement_table_pre_verified_sql);
+            tenant_restore_replacement_table_pre_darwin_evidence_sql);
+    if (rc != WYRELOG_E_OK)
+      rc = graph_authority_object_matches (db, "table", objects[0].name,
+              tenant_restore_replacement_table_pre_verified_sql);
     if (rc != WYRELOG_E_OK)
       rc = graph_authority_object_matches (db, "table", objects[0].name,
               tenant_restore_replacement_table_pre_selected_sql);
@@ -13912,7 +14037,7 @@ migrate_tenant_restore_replacement_schema (sqlite3 *db)
               tenant_restore_replacement_table_pre_companion_sql);
     if (rc == WYRELOG_E_OK)
       rc = graph_authority_object_matches (db, "trigger", objects[2].name,
-              tenant_restore_replacement_update_guard_sql);
+              tenant_restore_replacement_update_guard_pre_darwin_evidence_sql);
     for (guint i = 1; rc == WYRELOG_E_OK && i < G_N_ELEMENTS (objects); i++) {
       if (i == 2)
         continue;
@@ -13938,7 +14063,18 @@ migrate_tenant_restore_replacement_schema (sqlite3 *db)
       rc = exec_sql (db, tenant_restore_replacement_table_sql);
     if (rc == WYRELOG_E_OK)
       rc = exec_sql (db,
-              "INSERT INTO fact_tenant_restore_replacements SELECT * FROM "
+              "INSERT INTO fact_tenant_restore_replacements("
+              "restore_operation_uuid,tenant_id,graph_id,replacement_uuid,"
+              "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+              "tenant_reconciliation_generation,graph_lifecycle_generation,"
+              "graph_reconciliation_generation,journal_revision,"
+              "companion_basename,phase,created_at,updated_at,"
+              "darwin_operation_evidence) SELECT "
+              "restore_operation_uuid,tenant_id,graph_id,replacement_uuid,"
+              "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+              "tenant_reconciliation_generation,graph_lifecycle_generation,"
+              "graph_reconciliation_generation,journal_revision,"
+              "companion_basename,phase,created_at,updated_at,NULL FROM "
               "fact_tenant_restore_replacements_pre_companion;"
               "DROP TABLE fact_tenant_restore_replacements_pre_companion;");
     for (guint i = 1; rc == WYRELOG_E_OK && i < G_N_ELEMENTS (objects); i++)
@@ -14354,6 +14490,11 @@ graph_provisioning_preflight (sqlite3 *db,
     insert_guard_matches = graph_authority_object_matches (db,
             "trigger", "fact_graph_provisioning_insert_guard",
             fact_graph_provisioning_insert_guard_pre_darwin_replacement_sql)
+        == WYRELOG_E_OK;
+  if (!insert_guard_matches && *out_kind == WYL_PROVISIONING_SCHEMA_CANONICAL)
+    insert_guard_matches = graph_authority_object_matches (db,
+            "trigger", "fact_graph_provisioning_insert_guard",
+            fact_graph_provisioning_insert_guard_pre_darwin_tenant_replacement_sql)
         == WYRELOG_E_OK;
   gboolean update_guard_matches = graph_authority_object_matches (db,
           "trigger", "fact_graph_provisioning_update_guard",
@@ -15645,10 +15786,19 @@ migrate_graph_authority_schema_mutations (wyl_policy_store_t *store)
               fact_graph_provisioning_insert_guard_pre_tenant_selected_sql,
               fact_graph_provisioning_insert_guard_pre_darwin_replacement_sql,
               "DROP TRIGGER fact_graph_provisioning_insert_guard;");
-    if (rc == WYRELOG_E_OK)
+    if (rc == WYRELOG_E_OK && graph_authority_object_matches (db, "trigger",
+        "fact_graph_provisioning_insert_guard",
+        fact_graph_provisioning_insert_guard_pre_darwin_replacement_sql)
+        == WYRELOG_E_OK)
       rc = migrate_tenant_authority_guard (db,
               "fact_graph_provisioning_insert_guard",
               fact_graph_provisioning_insert_guard_pre_darwin_replacement_sql,
+              fact_graph_provisioning_insert_guard_pre_darwin_tenant_replacement_sql,
+              "DROP TRIGGER fact_graph_provisioning_insert_guard;");
+    if (rc == WYRELOG_E_OK)
+      rc = migrate_tenant_authority_guard (db,
+              "fact_graph_provisioning_insert_guard",
+              fact_graph_provisioning_insert_guard_pre_darwin_tenant_replacement_sql,
               fact_graph_provisioning_insert_guard_sql,
               "DROP TRIGGER fact_graph_provisioning_insert_guard;");
     if (rc != WYRELOG_E_OK)
@@ -45592,19 +45742,88 @@ tenant_restore_companion_phase_update_locked (sqlite3 *db,
   return rc;
 }
 
+void
+wyl_policy_tenant_restore_replacement_row_free
+  (WylPolicyTenantRestoreReplacementRow *row)
+{
+  if (row == NULL)
+    return;
+  g_free (row->graph_id);
+  g_free (row->phase);
+  g_clear_pointer (&row->darwin_operation_evidence, g_bytes_unref);
+  g_free (row);
+}
+
+/* Read the v6 replacement rows in journal graph order. Each must be reserved
+ * or companion_synced and carry either no evidence or one opaque envelope. */
+static wyrelog_error_t
+tenant_restore_replacement_rows_locked (sqlite3 *db,
+    const WylFactOfflineRestoreJournal *journal, GPtrArray **out_rows)
+{
+  *out_rows = NULL;
+  sqlite3_stmt *stmt = NULL;
+  wyrelog_error_t rc = prepare_stmt (db,
+          "SELECT graph_id,phase,darwin_operation_evidence FROM "
+          "main.fact_tenant_restore_replacements "
+          "WHERE restore_operation_uuid=?1 ORDER BY graph_id;", &stmt);
+  if (rc == WYRELOG_E_OK)
+    rc = bind_text (stmt, 1, journal->operation_uuid);
+  g_autoptr (GPtrArray) rows = g_ptr_array_new_with_free_func
+        ((GDestroyNotify) wyl_policy_tenant_restore_replacement_row_free);
+  for (guint i = 0; rc == WYRELOG_E_OK && i < journal->graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal->graphs, i);
+    int step = sqlite3_step (stmt);
+    if (step != SQLITE_ROW) {
+      rc = step == SQLITE_DONE ? WYRELOG_E_POLICY : WYRELOG_E_IO;
+      break;
+    }
+    const gchar *phase = (const gchar *) sqlite3_column_text (stmt, 1);
+    int evidence_type = sqlite3_column_type (stmt, 2);
+    if (g_strcmp0 ((const gchar *) sqlite3_column_text (stmt, 0),
+        graph->graph_id) != 0 || phase == NULL
+        || (!g_str_equal (phase, "reserved")
+        && !g_str_equal (phase, "companion_synced"))
+        || (evidence_type != SQLITE_NULL
+        && (evidence_type != SQLITE_BLOB || sqlite3_column_bytes (stmt, 2)
+        != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE))) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+    WylPolicyTenantRestoreReplacementRow *row =
+        g_new0 (WylPolicyTenantRestoreReplacementRow, 1);
+    row->graph_id = g_strdup (graph->graph_id);
+    row->phase = g_strdup (phase);
+    if (evidence_type == SQLITE_BLOB)
+      row->darwin_operation_evidence = g_bytes_new (sqlite3_column_blob (stmt,
+              2), WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE);
+    g_ptr_array_add (rows, row);
+  }
+  if (rc == WYRELOG_E_OK) {
+    int step = sqlite3_step (stmt);
+    if (step != SQLITE_DONE)
+      rc = step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
+  }
+  sqlite3_finalize (stmt);
+  if (rc == WYRELOG_E_OK)
+    *out_rows = g_steal_pointer (&rows);
+  return rc;
+}
+
 wyrelog_error_t
-wyl_policy_store_tenant_restore_replacement_phases_load
+wyl_policy_store_tenant_restore_replacement_rows_load
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal,
-    GPtrArray **out_phases)
+    GPtrArray **out_rows)
 {
-  if (out_phases != NULL)
-    *out_phases = NULL;
+  if (out_rows != NULL)
+    *out_rows = NULL;
   if (store == NULL || !offline_restore_record_valid (expected_journal)
       || expected_journal->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT
-      || out_phases == NULL)
+      || out_rows == NULL)
     return WYRELOG_E_INVALID;
-  WylPolicyStoreCoordinatorFence fence = WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
+  WylPolicyStoreCoordinatorFence fence =
+      WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
   wyrelog_error_t rc = wyl_policy_store_coordinator_fence_acquire (store,
           &fence);
   if (rc != WYRELOG_E_OK)
@@ -45618,8 +45837,7 @@ wyl_policy_store_tenant_restore_replacement_phases_load
   g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
   g_autoptr (GBytes) canonical = NULL;
   g_autoptr (GPtrArray) old_uuids = NULL;
-  g_autoptr (GPtrArray) phases = g_ptr_array_new_with_free_func (g_free);
-  sqlite3_stmt *rows = NULL;
+  g_autoptr (GPtrArray) rows = NULL;
   rc = offline_restore_load_locked (store, expected_journal->operation_uuid,
           &current);
   if (rc == WYRELOG_E_OK
@@ -45672,39 +45890,215 @@ wyl_policy_store_tenant_restore_replacement_phases_load
             "fact_tenant_restore_replacement_update_guard",
             tenant_restore_replacement_update_guard_sql);
   if (rc == WYRELOG_E_OK)
-    rc = prepare_stmt (store->db,
-            "SELECT graph_id,phase FROM main.fact_tenant_restore_replacements "
-            "WHERE restore_operation_uuid=?1 ORDER BY graph_id;", &rows);
-  if (rc == WYRELOG_E_OK)
-    rc = bind_text (rows, 1, journal.operation_uuid);
-  for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
-    const WylFactOfflineRestoreJournalGraph *graph =
-        g_ptr_array_index (journal.graphs, i);
-    int step = sqlite3_step (rows);
-    if (step != SQLITE_ROW) {
-      rc = step == SQLITE_DONE ? WYRELOG_E_POLICY : WYRELOG_E_IO;
-      break;
-    }
-    const gchar *phase = (const gchar *) sqlite3_column_text (rows, 1);
-    if (g_strcmp0 ((const gchar *) sqlite3_column_text (rows, 0),
-        graph->graph_id) != 0 || phase == NULL
-        || (!g_str_equal (phase, "reserved")
-        && !g_str_equal (phase, "companion_synced")))
-      rc = WYRELOG_E_POLICY;
-    else
-      g_ptr_array_add (phases, g_strdup (phase));
-  }
-  if (rc == WYRELOG_E_OK) {
-    int step = sqlite3_step (rows);
-    if (step != SQLITE_DONE)
-      rc = step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
-  }
-  sqlite3_finalize (rows);
+    rc = tenant_restore_replacement_rows_locked (store->db, &journal, &rows);
   wyl_policy_offline_restore_record_free (current);
   rc = offline_restore_finish_mutation (store, &fence, rc, FALSE);
   if (rc == WYRELOG_E_OK)
-    *out_phases = g_steal_pointer (&phases);
+    *out_rows = g_steal_pointer (&rows);
   return rc;
+}
+
+wyrelog_error_t
+wyl_policy_store_tenant_restore_replacement_phases_load
+  (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected_journal,
+    GPtrArray **out_phases)
+{
+  if (out_phases != NULL)
+    *out_phases = NULL;
+  if (out_phases == NULL)
+    return WYRELOG_E_INVALID;
+  g_autoptr (GPtrArray) rows = NULL;
+  wyrelog_error_t rc = wyl_policy_store_tenant_restore_replacement_rows_load
+        (store, expected_journal, &rows);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  GPtrArray *phases = g_ptr_array_new_with_free_func (g_free);
+  for (guint i = 0; i < rows->len; i++) {
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index (rows, i);
+    g_ptr_array_add (phases, g_strdup (row->phase));
+  }
+  *out_phases = phases;
+  return WYRELOG_E_OK;
+}
+
+/* Inside the fence and transaction, load the tenant journal and prove the
+ * exact post-PUBLISH v6 COMMIT authority for graph_id: the claim, every graph
+ * PUBLISHED_DURABLE with FINALIZE next, the sealed bind authority, the rows,
+ * and the canonical update guard.  An absent journal answers NOT_FOUND and a
+ * different one STALE through out_result; *out_exact is TRUE only when the
+ * record is exactly the stored journal.  The caller frees *out_current. */
+static wyrelog_error_t
+tenant_restore_v6_published_locked (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected_journal,
+    const gchar *graph_id, WylPolicyOfflineRestoreStoreResult *out_result,
+    WylPolicyOfflineRestoreRecord **out_current, gboolean *out_exact,
+    WylFactOfflineRestoreJournal *journal, GPtrArray **out_active_uuids,
+    const WylFactOfflineRestoreJournalGraph **out_selected,
+    guint *out_selected_index)
+{
+  WylPolicyOfflineRestoreRecord *current = NULL;
+  wyrelog_error_t rc;
+  rc = offline_restore_load_locked (store, expected_journal->operation_uuid,
+          &current);
+  if (rc == WYRELOG_E_NOT_FOUND) {
+    *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_NOT_FOUND;
+    rc = WYRELOG_E_OK;
+  }
+  gboolean exact = rc == WYRELOG_E_OK && current != NULL
+      && offline_restore_record_equal (current, expected_journal);
+  if (rc == WYRELOG_E_OK && current != NULL)
+    rc = offline_restore_claim_matches_locked (store, current);
+  if (rc == WYRELOG_E_OK && current != NULL && !exact)
+    *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_STALE;
+  const WylFactOfflineRestoreJournalGraph *selected = NULL;
+  guint selected_index = 0;
+  if (rc == WYRELOG_E_OK && exact)
+    rc = wyl_fact_offline_restore_journal_decode (current->journal_blob,
+            journal);
+  if (rc == WYRELOG_E_OK && exact
+      && (journal->version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION
+      || journal->scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || journal->decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+      || journal->policy_generation_published
+      || journal->lifecycle_handoff_complete || journal->graphs == NULL
+      || journal->graphs->len == 0))
+    rc = WYRELOG_E_POLICY;
+  for (guint i = 0; rc == WYRELOG_E_OK && exact
+      && i < journal->graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal->graphs, i);
+    if (graph->expected_main_absent || graph->old_provisioning_uuid == NULL
+        || graph->replacement_provisioning_uuid == NULL
+        || graph->transition_state !=
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED_DURABLE
+        || graph->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE
+        || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED)
+      rc = WYRELOG_E_POLICY;
+    if (g_strcmp0 (graph->graph_id, graph_id) == 0) {
+      selected = graph;
+      selected_index = i;
+    }
+  }
+  if (rc == WYRELOG_E_OK && exact && selected == NULL)
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK && exact)
+    rc = tenant_restore_bind_authority_locked (store, journal, graph_id,
+            selected->old_provisioning_uuid, out_active_uuids);
+  if (rc == WYRELOG_E_OK && exact)
+    rc = tenant_restore_replacement_validate_rows (store->db);
+  if (rc == WYRELOG_E_OK && exact)
+    rc = graph_authority_object_matches (store->db, "trigger",
+            "fact_tenant_restore_replacement_update_guard",
+            tenant_restore_replacement_update_guard_sql);
+  *out_current = current;
+  *out_exact = exact;
+  *out_selected = selected;
+  *out_selected_index = selected_index;
+  return rc;
+}
+
+wyrelog_error_t
+wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+  (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected_journal,
+    const gchar *graph_id, GBytes *evidence,
+    WylPolicyOfflineRestoreStoreResult *out_result)
+{
+  if (out_result != NULL)
+    *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  gsize evidence_len = 0;
+  const guint8 *evidence_bytes = evidence != NULL ?
+      g_bytes_get_data (evidence, &evidence_len) : NULL;
+  if (store == NULL || !offline_restore_record_valid (expected_journal)
+      || expected_journal->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT
+      || graph_id == NULL || evidence_bytes == NULL
+      || evidence_len != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE
+      || out_result == NULL)
+    return WYRELOG_E_INVALID;
+  WylPolicyStoreCoordinatorFence fence =
+      WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
+  wyrelog_error_t rc = wyl_policy_store_coordinator_fence_acquire (store,
+          &fence);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  rc = wyl_policy_store_publication_transaction_begin (store);
+  if (rc != WYRELOG_E_OK) {
+    wyl_policy_store_coordinator_fence_clear (&fence);
+    return rc;
+  }
+  WylPolicyOfflineRestoreRecord *current = NULL;
+  gboolean exact = FALSE;
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_autoptr (GPtrArray) active_uuids = NULL;
+  g_autoptr (GPtrArray) rows = NULL;
+  const WylFactOfflineRestoreJournalGraph *selected = NULL;
+  guint selected_index = 0;
+  rc = tenant_restore_v6_published_locked (store, expected_journal, graph_id,
+          out_result, &current, &exact, &journal, &active_uuids, &selected,
+          &selected_index);
+  if (rc == WYRELOG_E_OK && exact)
+    rc = tenant_restore_replacement_rows_locked (store->db, &journal, &rows);
+  const WylPolicyTenantRestoreReplacementRow *row =
+      rc == WYRELOG_E_OK && exact ?
+      g_ptr_array_index (rows, selected_index) : NULL;
+  gboolean applied = FALSE;
+  if (row != NULL && row->darwin_operation_evidence != NULL) {
+    if (restore_replacement_evidence_equal (row->darwin_operation_evidence,
+        evidence))
+      *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY;
+  } else if (row != NULL && g_str_equal (row->phase, "reserved")) {
+    /* The live write-once guard admits exactly this update. */
+    sqlite3_stmt *stmt = NULL;
+    rc = prepare_stmt (store->db,
+            "UPDATE main.fact_tenant_restore_replacements SET "
+            "darwin_operation_evidence=?1,"
+            "updated_at=max(updated_at,unixepoch()) WHERE "
+            "restore_operation_uuid=?2 AND tenant_id=?3 AND graph_id=?4 "
+            "AND replacement_uuid=?5 AND old_provisioning_uuid=?6 "
+            "AND store_uuid=?7 AND journal_revision=?8 AND phase='reserved' "
+            "AND darwin_operation_evidence IS NULL;", &stmt);
+    if (rc == WYRELOG_E_OK
+        && (sqlite3_bind_blob64 (stmt, 1, evidence_bytes, evidence_len,
+        SQLITE_TRANSIENT) != SQLITE_OK
+        || bind_text (stmt, 2, journal.operation_uuid) != WYRELOG_E_OK
+        || bind_text (stmt, 3, journal.tenant_id) != WYRELOG_E_OK
+        || bind_text (stmt, 4, selected->graph_id) != WYRELOG_E_OK
+        || bind_text (stmt, 5, selected->replacement_provisioning_uuid)
+        != WYRELOG_E_OK
+        || bind_text (stmt, 6, selected->old_provisioning_uuid)
+        != WYRELOG_E_OK
+        || bind_text (stmt, 7, selected->store_uuid) != WYRELOG_E_OK
+        || sqlite3_bind_int64 (stmt, 8, journal.revision) != SQLITE_OK))
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
+      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+    if (rc == WYRELOG_E_OK && sqlite3_changes (store->db) != 1)
+      rc = WYRELOG_E_POLICY;
+    sqlite3_finalize (stmt);
+    g_autoptr (GPtrArray) written = NULL;
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_restore_replacement_rows_locked (store->db, &journal,
+              &written);
+    if (rc == WYRELOG_E_OK) {
+      const WylPolicyTenantRestoreReplacementRow *now =
+          g_ptr_array_index (written, selected_index);
+      if (!g_str_equal (now->phase, "reserved")
+          || !restore_replacement_evidence_equal
+            (now->darwin_operation_evidence, evidence))
+        rc = WYRELOG_E_POLICY;
+    }
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_restore_replacement_validate_rows (store->db);
+    applied = rc == WYRELOG_E_OK;
+    if (applied)
+      *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED;
+  }
+  wyl_policy_offline_restore_record_free (current);
+  return offline_restore_finish_mutation (store, &fence, rc, applied);
 }
 
 wyrelog_error_t
@@ -45731,96 +46125,19 @@ wyl_policy_store_tenant_restore_companion_sync_with_effect
     return rc;
   }
   WylPolicyOfflineRestoreRecord *current = NULL;
-  rc = offline_restore_load_locked (store, expected_journal->operation_uuid,
-          &current);
-  if (rc == WYRELOG_E_NOT_FOUND) {
-    *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_NOT_FOUND;
-    rc = WYRELOG_E_OK;
-  }
-  gboolean exact = rc == WYRELOG_E_OK && current != NULL
-      && offline_restore_record_equal (current, expected_journal);
-  if (rc == WYRELOG_E_OK && current != NULL)
-    rc = offline_restore_claim_matches_locked (store, current);
-  if (rc == WYRELOG_E_OK && current != NULL && !exact)
-    *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_STALE;
+  gboolean exact = FALSE;
   g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
   g_autoptr (GPtrArray) active_uuids = NULL;
-  g_autoptr (GPtrArray) phases = g_ptr_array_new_with_free_func (g_free);
+  g_autoptr (GPtrArray) rows = NULL;
   const WylFactOfflineRestoreJournalGraph *selected = NULL;
   guint selected_index = 0;
+  rc = tenant_restore_v6_published_locked (store, expected_journal, graph_id,
+          out_result, &current, &exact, &journal, &active_uuids, &selected,
+          &selected_index);
   if (rc == WYRELOG_E_OK && exact)
-    rc = wyl_fact_offline_restore_journal_decode (current->journal_blob,
-            &journal);
-  if (rc == WYRELOG_E_OK && exact
-      && (journal.version !=
-      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION
-      || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
-      || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
-      || journal.policy_generation_published
-      || journal.lifecycle_handoff_complete || journal.graphs == NULL
-      || journal.graphs->len == 0))
-    rc = WYRELOG_E_POLICY;
-  for (guint i = 0; rc == WYRELOG_E_OK && exact
-      && i < journal.graphs->len; i++) {
-    const WylFactOfflineRestoreJournalGraph *graph =
-        g_ptr_array_index (journal.graphs, i);
-    if (graph->expected_main_absent || graph->old_provisioning_uuid == NULL
-        || graph->replacement_provisioning_uuid == NULL
-        || graph->transition_state !=
-        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED_DURABLE
-        || graph->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE
-        || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
-        || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED)
-      rc = WYRELOG_E_POLICY;
-    if (g_strcmp0 (graph->graph_id, graph_id) == 0) {
-      selected = graph;
-      selected_index = i;
-    }
-  }
-  if (rc == WYRELOG_E_OK && exact && selected == NULL)
-    rc = WYRELOG_E_POLICY;
+    rc = tenant_restore_replacement_rows_locked (store->db, &journal, &rows);
   if (rc == WYRELOG_E_OK && exact)
-    rc = tenant_restore_bind_authority_locked (store, &journal, graph_id,
-            selected->old_provisioning_uuid, &active_uuids);
-  if (rc == WYRELOG_E_OK && exact)
-    rc = tenant_restore_replacement_validate_rows (store->db);
-  if (rc == WYRELOG_E_OK && exact)
-    rc = graph_authority_object_matches (store->db, "trigger",
-            "fact_tenant_restore_replacement_update_guard",
-            tenant_restore_replacement_update_guard_sql);
-  sqlite3_stmt *rows = NULL;
-  if (rc == WYRELOG_E_OK && exact)
-    rc = prepare_stmt (store->db,
-            "SELECT graph_id,phase FROM main.fact_tenant_restore_replacements "
-            "WHERE restore_operation_uuid=?1 ORDER BY graph_id;", &rows);
-  if (rc == WYRELOG_E_OK && exact)
-    rc = bind_text (rows, 1, journal.operation_uuid);
-  for (guint i = 0; rc == WYRELOG_E_OK && exact
-      && i < journal.graphs->len; i++) {
-    const WylFactOfflineRestoreJournalGraph *graph =
-        g_ptr_array_index (journal.graphs, i);
-    int step = sqlite3_step (rows);
-    if (step != SQLITE_ROW) {
-      rc = step == SQLITE_DONE ? WYRELOG_E_POLICY : WYRELOG_E_IO;
-      break;
-    }
-    const gchar *phase = (const gchar *) sqlite3_column_text (rows, 1);
-    if (g_strcmp0 ((const gchar *) sqlite3_column_text (rows, 0),
-        graph->graph_id) != 0 || phase == NULL
-        || (!g_str_equal (phase, "reserved")
-        && !g_str_equal (phase, "companion_synced")))
-      rc = WYRELOG_E_POLICY;
-    else
-      g_ptr_array_add (phases, g_strdup (phase));
-  }
-  if (rc == WYRELOG_E_OK && exact) {
-    int step = sqlite3_step (rows);
-    if (step != SQLITE_DONE)
-      rc = step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
-  }
-  sqlite3_finalize (rows);
-  if (rc == WYRELOG_E_OK && exact)
-    rc = effect (current->journal_blob, phases, selected_index, effect_data);
+    rc = effect (current->journal_blob, rows, selected_index, effect_data);
   g_clear_pointer (&active_uuids, g_ptr_array_unref);
   if (rc == WYRELOG_E_OK && exact)
     rc = tenant_restore_bind_authority_locked (store, &journal, graph_id,
@@ -45831,8 +46148,11 @@ wyl_policy_store_tenant_restore_companion_sync_with_effect
     rc = graph_authority_object_matches (store->db, "trigger",
             "fact_tenant_restore_replacement_update_guard",
             tenant_restore_replacement_update_guard_sql);
-  gboolean changed = rc == WYRELOG_E_OK && exact
-      && g_str_equal (g_ptr_array_index (phases, selected_index), "reserved");
+  const WylPolicyTenantRestoreReplacementRow *selected_row =
+      rc == WYRELOG_E_OK && exact ?
+      g_ptr_array_index (rows, selected_index) : NULL;
+  gboolean changed = selected_row != NULL
+      && g_str_equal (selected_row->phase, "reserved");
   if (changed)
     rc = tenant_restore_companion_phase_update_locked (store->db, &journal,
             selected);

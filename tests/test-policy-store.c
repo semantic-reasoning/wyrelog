@@ -431,6 +431,160 @@ static const gchar fixture_pre_darwin_replacement_fact_graph_provisioning_insert
     "'replacement_selected=1' || char(10))>0)))) "
     "THEN RAISE(ABORT,'provisioning authority mismatch') END; END";
 
+/* Exact shipped tenant replacement shapes immediately before Darwin
+ * replacement evidence; every one is paired with the immutable update guard. */
+static const gchar fixture_pre_companion_tenant_restore_replacement_table_sql[] =
+    "CREATE TABLE IF NOT EXISTS fact_tenant_restore_replacements ("
+    "restore_operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,"
+    "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL UNIQUE,"
+    "old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,"
+    "tenant_lifecycle_generation INTEGER NOT NULL CHECK(tenant_lifecycle_generation>0),"
+    "tenant_reconciliation_generation INTEGER NOT NULL CHECK(tenant_reconciliation_generation>0),"
+    "graph_lifecycle_generation INTEGER NOT NULL CHECK(graph_lifecycle_generation>0),"
+    "graph_reconciliation_generation INTEGER NOT NULL CHECK(graph_reconciliation_generation>=0),"
+    "journal_revision INTEGER NOT NULL CHECK(journal_revision>0),"
+    "companion_basename TEXT NOT NULL CHECK(companion_basename='provision-' || replacement_uuid || '.sqlite'),"
+    "phase TEXT NOT NULL CHECK(phase='reserved'),"
+    "created_at INTEGER NOT NULL CHECK(created_at>=0),"
+    "updated_at INTEGER NOT NULL CHECK(updated_at>=created_at),"
+    "PRIMARY KEY(restore_operation_uuid,graph_id),"
+    "CHECK(old_provisioning_uuid!=replacement_uuid),"
+    "FOREIGN KEY(restore_operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT,"
+    "FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id));";
+
+static const gchar fixture_pre_selected_tenant_restore_replacement_table_sql[] =
+    "CREATE TABLE IF NOT EXISTS fact_tenant_restore_replacements ("
+    "restore_operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,"
+    "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL UNIQUE,"
+    "old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,"
+    "tenant_lifecycle_generation INTEGER NOT NULL CHECK(tenant_lifecycle_generation>0),"
+    "tenant_reconciliation_generation INTEGER NOT NULL CHECK(tenant_reconciliation_generation>0),"
+    "graph_lifecycle_generation INTEGER NOT NULL CHECK(graph_lifecycle_generation>0),"
+    "graph_reconciliation_generation INTEGER NOT NULL CHECK(graph_reconciliation_generation>=0),"
+    "journal_revision INTEGER NOT NULL CHECK(journal_revision>0),"
+    "companion_basename TEXT NOT NULL CHECK(companion_basename='provision-' || replacement_uuid || '.sqlite'),"
+    "phase TEXT NOT NULL CHECK(phase IN ('reserved','companion_synced')),"
+    "created_at INTEGER NOT NULL CHECK(created_at>=0),"
+    "updated_at INTEGER NOT NULL CHECK(updated_at>=created_at),"
+    "PRIMARY KEY(restore_operation_uuid,graph_id),"
+    "CHECK(old_provisioning_uuid!=replacement_uuid),"
+    "FOREIGN KEY(restore_operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT,"
+    "FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id));";
+
+static const gchar fixture_pre_verified_tenant_restore_replacement_table_sql[] =
+    "CREATE TABLE IF NOT EXISTS fact_tenant_restore_replacements ("
+    "restore_operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,"
+    "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL UNIQUE,"
+    "old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,"
+    "tenant_lifecycle_generation INTEGER NOT NULL CHECK(tenant_lifecycle_generation>0),"
+    "tenant_reconciliation_generation INTEGER NOT NULL CHECK(tenant_reconciliation_generation>0),"
+    "graph_lifecycle_generation INTEGER NOT NULL CHECK(graph_lifecycle_generation>0),"
+    "graph_reconciliation_generation INTEGER NOT NULL CHECK(graph_reconciliation_generation>=0),"
+    "journal_revision INTEGER NOT NULL CHECK(journal_revision>0),"
+    "companion_basename TEXT NOT NULL CHECK(companion_basename='provision-' || replacement_uuid || '.sqlite'),"
+    "phase TEXT NOT NULL CHECK(phase IN ('reserved','companion_synced','selected_pending_cleanup')),"
+    "created_at INTEGER NOT NULL CHECK(created_at>=0),"
+    "updated_at INTEGER NOT NULL CHECK(updated_at>=created_at),"
+    "PRIMARY KEY(restore_operation_uuid,graph_id),"
+    "CHECK(old_provisioning_uuid!=replacement_uuid),"
+    "FOREIGN KEY(restore_operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT,"
+    "FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id));";
+
+static const gchar fixture_pre_darwin_evidence_tenant_restore_replacement_table_sql[] =
+    "CREATE TABLE IF NOT EXISTS fact_tenant_restore_replacements ("
+    "restore_operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,"
+    "graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL UNIQUE,"
+    "old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,"
+    "tenant_lifecycle_generation INTEGER NOT NULL CHECK(tenant_lifecycle_generation>0),"
+    "tenant_reconciliation_generation INTEGER NOT NULL CHECK(tenant_reconciliation_generation>0),"
+    "graph_lifecycle_generation INTEGER NOT NULL CHECK(graph_lifecycle_generation>0),"
+    "graph_reconciliation_generation INTEGER NOT NULL CHECK(graph_reconciliation_generation>=0),"
+    "journal_revision INTEGER NOT NULL CHECK(journal_revision>0),"
+    "companion_basename TEXT NOT NULL CHECK(companion_basename='provision-' || replacement_uuid || '.sqlite'),"
+    "phase TEXT NOT NULL CHECK(phase IN ('reserved','companion_synced','selected_pending_cleanup','verified')) ,"
+    "created_at INTEGER NOT NULL CHECK(created_at>=0),"
+    "updated_at INTEGER NOT NULL CHECK(updated_at>=created_at),"
+    "PRIMARY KEY(restore_operation_uuid,graph_id),"
+    "CHECK(old_provisioning_uuid!=replacement_uuid),"
+    "FOREIGN KEY(restore_operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT,"
+    "FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id));";
+
+static const gchar fixture_pre_darwin_evidence_tenant_restore_replacement_update_guard_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS fact_tenant_restore_replacement_update_guard "
+    "BEFORE UPDATE ON fact_tenant_restore_replacements BEGIN "
+    "SELECT RAISE(ABORT,'tenant restore replacement is immutable'); END;";
+
+static const gchar fixture_pre_darwin_tenant_replacement_fact_graph_provisioning_insert_guard_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS fact_graph_provisioning_insert_guard "
+    "BEFORE INSERT ON fact_graph_provisioning BEGIN "
+    "SELECT CASE WHEN NEW.darwin_operation_evidence IS NOT NULL AND NOT "
+    "(NEW.phase='restore_selected' AND EXISTS(SELECT 1 FROM "
+    "fact_graph_restore_replacements AS e WHERE "
+    "e.replacement_uuid=NEW.op_uuid AND e.tenant_id=NEW.tenant_id "
+    "AND e.graph_id=NEW.graph_id)) "
+    "THEN RAISE(ABORT,'Darwin provisioning evidence requires reservation') END; "
+    "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM fact_graphs AS g "
+    "WHERE g.tenant_id=NEW.tenant_id AND g.graph_id=NEW.graph_id AND "
+    "g.store_uuid=NEW.store_uuid AND "
+    "((NEW.phase IN ('reserved','staged','published','verified') AND "
+    "g.lifecycle_state='provisioning' AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation) OR "
+    "((NEW.phase='active' OR NEW.phase='degraded') AND "
+    "NEW.expected_lifecycle_generation<9223372036854775807 AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation+1 AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation AND "
+    "((NEW.phase='active' AND g.lifecycle_state='active') OR "
+    "(NEW.phase='degraded' AND g.lifecycle_state='degraded'))) OR "
+    "(NEW.phase='restore_selected' AND g.lifecycle_state='sealed' AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation AND "
+    "EXISTS(SELECT 1 FROM fact_graph_restore_replacements AS r "
+    "JOIN fact_offline_restore_journals AS j ON "
+    "j.operation_uuid=r.restore_operation_uuid "
+    "JOIN fact_offline_restore_graph_claims AS c ON "
+    "c.operation_uuid=j.operation_uuid "
+    "JOIN tenants AS t ON t.tenant_id=r.tenant_id WHERE "
+    "r.replacement_uuid=NEW.op_uuid AND r.tenant_id=NEW.tenant_id "
+    "AND r.graph_id=NEW.graph_id AND r.store_uuid=NEW.store_uuid "
+    "AND r.phase='companion_synced' "
+    "AND r.graph_lifecycle_generation=NEW.expected_lifecycle_generation "
+    "AND r.graph_reconciliation_generation=NEW.expected_reconciliation_generation "
+    "AND t.lifecycle_state='sealed' "
+    "AND t.lifecycle_generation=r.tenant_lifecycle_generation "
+    "AND t.reconciliation_generation=r.tenant_reconciliation_generation "
+    "AND c.tenant_id=NEW.tenant_id AND c.graph_id=NEW.graph_id "
+    "AND j.scope='graph' AND j.tenant_id=NEW.tenant_id "
+    "AND j.selected_graph_id=NEW.graph_id "
+    "AND j.revision>r.journal_revision "
+    "AND instr(CAST(j.journal_blob AS TEXT),'version=3' || char(10))>0 "
+    "AND instr(CAST(j.journal_blob AS TEXT),"
+    "'replacement_selected=1' || char(10))>0)) OR "
+    "(NEW.phase='restore_selected' AND NEW.attempt=0 AND "
+    "g.lifecycle_state='sealed' AND "
+    "g.lifecycle_generation=NEW.expected_lifecycle_generation AND "
+    "g.reconciliation_generation=NEW.expected_reconciliation_generation AND "
+    "EXISTS(SELECT 1 FROM fact_tenant_restore_replacements AS r "
+    "JOIN fact_offline_restore_journals AS j ON "
+    "j.operation_uuid=r.restore_operation_uuid "
+    "JOIN fact_offline_restore_tenant_claims AS c ON "
+    "c.operation_uuid=j.operation_uuid AND c.tenant_id=r.tenant_id "
+    "JOIN tenants AS t ON t.tenant_id=r.tenant_id WHERE "
+    "r.replacement_uuid=NEW.op_uuid AND r.tenant_id=NEW.tenant_id "
+    "AND r.graph_id=NEW.graph_id AND r.store_uuid=NEW.store_uuid "
+    "AND r.phase='companion_synced' "
+    "AND r.graph_lifecycle_generation=NEW.expected_lifecycle_generation "
+    "AND r.graph_reconciliation_generation=NEW.expected_reconciliation_generation "
+    "AND t.lifecycle_state='sealed' AND t.sealed=1 "
+    "AND t.lifecycle_generation=r.tenant_lifecycle_generation "
+    "AND t.reconciliation_generation=r.tenant_reconciliation_generation "
+    "AND j.scope='tenant' AND j.tenant_id=NEW.tenant_id "
+    "AND j.revision=r.journal_revision+1 "
+    "AND instr(CAST(j.journal_blob AS TEXT),'version=7' || char(10))>0 "
+    "AND instr(CAST(j.journal_blob AS TEXT),"
+    "'replacement_selected=1' || char(10))>0)))) "
+    "THEN RAISE(ABORT,'provisioning authority mismatch') END; END";
+
 
 static gboolean
 pragma_integer_equals (sqlite3 *db, const gchar *sql, gint expected)
@@ -1686,6 +1840,156 @@ check_restore_replacement_darwin_evidence_migration (void)
     if (wyl_policy_store_create_schema (store) != WYRELOG_E_POLICY)
       return 9647;
   }
+  return 0;
+}
+
+/* Install one tenant replacement table shape with the given update guard and
+ * provisioning insert guard, keeping the tenant insert and delete guards
+ * canonical. */
+static gint
+install_tenant_restore_replacement_shape (sqlite3 *db, const gchar *table_sql,
+    const gchar *update_guard_sql, const gchar *provisioning_insert_sql)
+{
+  g_autofree gchar *insert_guard = schema_sql_for_name (db,
+          "fact_tenant_restore_replacement_insert_guard");
+  g_autofree gchar *delete_guard = schema_sql_for_name (db,
+          "fact_tenant_restore_replacement_delete_guard");
+  if (insert_guard == NULL || delete_guard == NULL)
+    return 1;
+  /* Apple's system SQLite defaults legacy_alter_table on; pin the rewriting
+   * mode so the rebuild's RENAME hazard is exercised on every host. */
+  if (sqlite3_exec (db, "PRAGMA legacy_alter_table=OFF;", NULL, NULL, NULL)
+      != SQLITE_OK
+      || sqlite3_exec (db,
+      "DROP TRIGGER fact_graph_provisioning_insert_guard;"
+      "DROP TRIGGER fact_tenant_restore_replacement_insert_guard;"
+      "DROP TRIGGER fact_tenant_restore_replacement_update_guard;"
+      "DROP TRIGGER fact_tenant_restore_replacement_delete_guard;"
+      "DROP TABLE fact_tenant_restore_replacements;",
+      NULL, NULL, NULL) != SQLITE_OK
+      || sqlite3_exec (db, table_sql, NULL, NULL, NULL) != SQLITE_OK
+      || sqlite3_exec (db, insert_guard, NULL, NULL, NULL) != SQLITE_OK
+      || sqlite3_exec (db, update_guard_sql, NULL, NULL, NULL) != SQLITE_OK
+      || sqlite3_exec (db, delete_guard, NULL, NULL, NULL) != SQLITE_OK
+      || sqlite3_exec (db, provisioning_insert_sql, NULL, NULL, NULL)
+      != SQLITE_OK)
+    return 2;
+  return 0;
+}
+
+static gint
+check_tenant_restore_replacement_darwin_evidence_migration (void)
+{
+  const gchar *tables[] = {
+    fixture_pre_companion_tenant_restore_replacement_table_sql,
+    fixture_pre_selected_tenant_restore_replacement_table_sql,
+    fixture_pre_verified_tenant_restore_replacement_table_sql,
+    fixture_pre_darwin_evidence_tenant_restore_replacement_table_sql,
+  };
+  /* Each shipped table opens under both provisioning insert guards that
+   * predate the tenant evidence arm. */
+  const gchar *insert_guards[] = {
+    fixture_pre_darwin_tenant_replacement_fact_graph_provisioning_insert_guard_sql,
+    fixture_pre_darwin_replacement_fact_graph_provisioning_insert_guard_sql,
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (tables); i++) {
+    for (guint j = 0; j < G_N_ELEMENTS (insert_guards); j++) {
+      g_autoptr (wyl_policy_store_t) store = NULL;
+      if (wyl_policy_store_open (NULL, &store) != WYRELOG_E_OK
+          || wyl_policy_store_create_schema (store) != WYRELOG_E_OK)
+        return 9650;
+      sqlite3 *db = wyl_policy_store_get_db (store);
+      if (install_tenant_restore_replacement_shape (db, tables[i],
+          fixture_pre_darwin_evidence_tenant_restore_replacement_update_guard_sql,
+          insert_guards[j]) != 0)
+        return 9651;
+      if (wyl_policy_store_create_schema (store) != WYRELOG_E_OK
+          || wyl_policy_store_create_schema (store) != WYRELOG_E_OK)
+        return 9652;
+      g_autofree gchar *table = schema_sql_for_name (db,
+              "fact_tenant_restore_replacements");
+      g_autofree gchar *update_guard = schema_sql_for_name (db,
+              "fact_tenant_restore_replacement_update_guard");
+      g_autofree gchar *provisioning_insert = schema_sql_for_name (db,
+              "fact_graph_provisioning_insert_guard");
+      if (table == NULL || update_guard == NULL
+          || provisioning_insert == NULL
+          || strstr (table, "darwin_operation_evidence BLOB CHECK(") == NULL
+          || strstr (table, "length(darwin_operation_evidence)=56") == NULL
+          || strstr (update_guard,
+          "OLD.darwin_operation_evidence IS NOT NULL") == NULL
+          || strstr (update_guard,
+          "'tenant restore replacement is immutable'") == NULL
+          || strstr (provisioning_insert,
+          "UNION ALL SELECT 1 FROM fact_tenant_restore_replacements AS e "
+          "WHERE e.replacement_uuid=NEW.op_uuid") == NULL)
+        return 9653;
+    }
+  }
+
+  /* Shapes no release shipped stay unowned: a 55-byte evidence CHECK, the
+   * evidence table with the immutable guard, and the pre-evidence table with
+   * the write-once guard. */
+  for (guint i = 0; i < 3; i++) {
+    g_autoptr (wyl_policy_store_t) store = NULL;
+    if (wyl_policy_store_open (NULL, &store) != WYRELOG_E_OK
+        || wyl_policy_store_create_schema (store) != WYRELOG_E_OK)
+      return 9654;
+    sqlite3 *db = wyl_policy_store_get_db (store);
+    g_autofree gchar *table = schema_sql_for_name (db,
+            "fact_tenant_restore_replacements");
+    g_autofree gchar *update_guard = schema_sql_for_name (db,
+            "fact_tenant_restore_replacement_update_guard");
+    g_autofree gchar *provisioning_insert = schema_sql_for_name (db,
+            "fact_graph_provisioning_insert_guard");
+    const gchar *needle = "length(darwin_operation_evidence)=56";
+    const gchar *at = table == NULL ? NULL : strstr (table, needle);
+    if (at == NULL || update_guard == NULL || provisioning_insert == NULL)
+      return 9655;
+    g_autofree gchar *prefix = g_strndup (table, at - table);
+    g_autofree gchar *short_table = g_strconcat (prefix,
+            "length(darwin_operation_evidence)=55", at + strlen (needle),
+            NULL);
+    const gchar *install_table = i == 0 ? short_table : i == 1 ? table :
+        fixture_pre_darwin_evidence_tenant_restore_replacement_table_sql;
+    const gchar *install_guard = i == 1 ?
+        fixture_pre_darwin_evidence_tenant_restore_replacement_update_guard_sql :
+        update_guard;
+    if (install_tenant_restore_replacement_shape (db, install_table,
+        install_guard, provisioning_insert) != 0)
+      return 9656;
+    if (wyl_policy_store_create_schema (store) != WYRELOG_E_POLICY)
+      return 9657;
+  }
+
+  /* A file-backed store reopens through the open-time provisioning
+   * preflight while it still holds the shipped pre-tenant-evidence shape. */
+  g_autofree gchar *dir = g_dir_make_tmp ("wyl-tenant-evidence-XXXXXX", NULL);
+  if (dir == NULL)
+    return 9658;
+  g_autofree gchar *path = g_build_filename (dir, "policy.db", NULL);
+  wyl_policy_store_t *store = NULL;
+  if (wyl_policy_store_open (path, &store) != WYRELOG_E_OK
+      || wyl_policy_store_create_schema (store) != WYRELOG_E_OK
+      || install_tenant_restore_replacement_shape (wyl_policy_store_get_db
+        (store), fixture_pre_darwin_evidence_tenant_restore_replacement_table_sql,
+      fixture_pre_darwin_evidence_tenant_restore_replacement_update_guard_sql,
+      fixture_pre_darwin_tenant_replacement_fact_graph_provisioning_insert_guard_sql)
+      != 0)
+    return 9658;
+  g_clear_pointer (&store, wyl_policy_store_close);
+  if (wyl_policy_store_open (path, &store) != WYRELOG_E_OK
+      || wyl_policy_store_create_schema (store) != WYRELOG_E_OK)
+    return 9659;
+  g_autofree gchar *reopened = schema_sql_for_name (wyl_policy_store_get_db
+            (store), "fact_graph_provisioning_insert_guard");
+  g_clear_pointer (&store, wyl_policy_store_close);
+  (void) g_unlink (path);
+  (void) g_rmdir (dir);
+  if (reopened == NULL || strstr (reopened,
+      "UNION ALL SELECT 1 FROM fact_tenant_restore_replacements AS e "
+      "WHERE e.replacement_uuid=NEW.op_uuid") == NULL)
+    return 9659;
   return 0;
 }
 
@@ -8375,6 +8679,8 @@ main (void)
   if ((rc = check_restore_promotion_trigger_migration ()) != 0)
     return wyl_test_normalize_exit_status (rc);
   if ((rc = check_restore_replacement_darwin_evidence_migration ()) != 0)
+    return wyl_test_normalize_exit_status (rc);
+  if ((rc = check_tenant_restore_replacement_darwin_evidence_migration ()) != 0)
     return wyl_test_normalize_exit_status (rc);
   if ((rc = check_restore_selected_predecessor_migration ()) != 0)
     return wyl_test_normalize_exit_status (rc);
