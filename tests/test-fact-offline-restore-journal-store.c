@@ -1537,6 +1537,26 @@ assert_provisioning_guards_intact (sqlite3 *db, const gchar *insert_guard,
       NULL), ==, SQLITE_OK);
 }
 
+/* The update guard every shipped tenant replacement table was paired with
+ * before Darwin evidence made the row write-once. */
+#define TENANT_IMMUTABLE_UPDATE_GUARD_SQL \
+  "CREATE TRIGGER fact_tenant_restore_replacement_update_guard " \
+  "BEFORE UPDATE ON fact_tenant_restore_replacements BEGIN " \
+  "SELECT RAISE(ABORT,'tenant restore replacement is immutable'); END;"
+
+/* The live tenant replacement table without its Darwin evidence column. */
+static gchar *
+tenant_table_without_evidence (const gchar *table_sql)
+{
+  const gchar *column = strstr (table_sql, "darwin_operation_evidence BLOB");
+  g_assert_nonnull (column);
+  const gchar *end = strstr (column, "length(darwin_operation_evidence)=56)),");
+  g_assert_nonnull (end);
+  g_autofree gchar *head = g_strndup (table_sql, column - table_sql);
+  return g_strconcat (head,
+             end + strlen ("length(darwin_operation_evidence)=56)),"), NULL);
+}
+
 static void
 tenant_replacement_schema_variant (const gchar *old_phase)
 {
@@ -1577,7 +1597,9 @@ tenant_replacement_schema_variant (const gchar *old_phase)
   g_assert_nonnull (table_sql);
   g_assert_nonnull (insert_sql);
   g_assert_nonnull (delete_sql);
-  g_auto (GStrv) parts = g_strsplit (table_sql,
+  /* Every shipped predecessor predates the Darwin evidence column. */
+  g_autofree gchar *pre_evidence = tenant_table_without_evidence (table_sql);
+  g_auto (GStrv) parts = g_strsplit (pre_evidence,
           "phase TEXT NOT NULL CHECK(phase IN ('reserved','companion_synced','selected_pending_cleanup','verified')) ,",
           2);
   g_assert_nonnull (parts[1]);
@@ -1590,10 +1612,7 @@ tenant_replacement_schema_variant (const gchar *old_phase)
       SQLITE_OK);
   g_assert_cmpint (sqlite3_exec (db, insert_sql, NULL, NULL, NULL), ==,
       SQLITE_OK);
-  g_assert_cmpint (sqlite3_exec (db,
-      "CREATE TRIGGER fact_tenant_restore_replacement_update_guard "
-      "BEFORE UPDATE ON fact_tenant_restore_replacements BEGIN "
-      "SELECT RAISE(ABORT,'tenant restore replacement is immutable'); END;",
+  g_assert_cmpint (sqlite3_exec (db, TENANT_IMMUTABLE_UPDATE_GUARD_SQL,
       NULL, NULL, NULL), ==, SQLITE_OK);
   g_assert_cmpint (sqlite3_exec (db, delete_sql, NULL, NULL, NULL), ==,
       SQLITE_OK);
@@ -1628,6 +1647,8 @@ tenant_replacement_schema_is_atomic (void)
     ("phase TEXT NOT NULL CHECK(phase IN ('reserved','companion_synced')),");
   tenant_replacement_schema_variant
     ("phase TEXT NOT NULL CHECK(phase='reserved'),");
+  tenant_replacement_schema_variant
+    ("phase TEXT NOT NULL CHECK(phase IN ('reserved','companion_synced','selected_pending_cleanup','verified')) ,");
 }
 
 static void
@@ -1793,8 +1814,9 @@ published_schema_digest (wyl_policy_store_t *store, const gchar *graph_id)
   return digest;
 }
 
+/* The tenant journal up to the v6 replacement reservation. */
 static void
-published_tenant_journal (wyl_policy_store_t *store,
+reserved_tenant_journal (wyl_policy_store_t *store,
     WylFactOfflineRestoreJournal *journal)
 {
   g_autofree gchar *alpha_digest = published_schema_digest (store, "alpha");
@@ -1872,6 +1894,15 @@ published_tenant_journal (wyl_policy_store_t *store,
   g_ptr_array_add (bindings, &bindings_data[1]);
   g_assert_cmpint (wyl_fact_offline_restore_journal_bind_tenant_replacements
         (journal, bindings), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal->version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION);
+}
+
+static void
+published_tenant_journal (wyl_policy_store_t *store,
+    WylFactOfflineRestoreJournal *journal)
+{
+  reserved_tenant_journal (store, journal);
   g_assert_cmpint (wyl_fact_offline_restore_journal_mark_tenant_replacements_selected
         (journal), ==, WYRELOG_E_OK);
   for (guint i = 0; i < 2; i++) {
@@ -2248,6 +2279,649 @@ tenant_published_forward_movement (gconstpointer data)
   wyl_policy_offline_restore_record_free (record);
 }
 
+static gchar *
+sql_blob_literal (GBytes *bytes)
+{
+  if (bytes == NULL)
+    return g_strdup ("NULL");
+  gsize length = 0;
+  const guint8 *data = g_bytes_get_data (bytes, &length);
+  GString *literal = g_string_new ("x'");
+  for (gsize i = 0; i < length; i++)
+    g_string_append_printf (literal, "%02x", data[i]);
+  g_string_append_c (literal, '\'');
+  return g_string_free (literal, FALSE);
+}
+
+static GBytes *
+tenant_evidence (guint8 fill, gsize length)
+{
+  guint8 *data = g_malloc (length);
+  memset (data, fill, length);
+  return g_bytes_new_take (data, length);
+}
+
+/* A reserved (v6) tenant restore planted directly in policy, so the tenant
+ * replacement evidence contract is covered on every platform.  Tenant
+ * D=31/R=32 and graphs alpha (D=11/R=12) and zeta (D=21/R=22) are sealed at
+ * their destination generations; each graph keeps its old ACTIVE attempt-0
+ * provisioning row, and each replacement row sits at the journal's revision
+ * with the given phase and evidence. */
+static void
+reserved_tenant_fixture (const gchar *alpha_phase, GBytes *alpha_evidence,
+    const gchar *zeta_phase, GBytes *zeta_evidence,
+    wyl_policy_store_t **out_store, WylPolicyOfflineRestoreRecord **out_record)
+{
+  wyl_policy_store_t *store = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  gboolean created = FALSE;
+  register_test_human (store, "tenant-owner");
+  g_assert_cmpint (wyl_policy_store_create_tenant
+        (store, "tenant-a", "tenant-owner", &created), ==, WYRELOG_E_OK);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  exec_unguarded (db,
+      "INSERT INTO fact_graphs(tenant_id,graph_id,storage_uri,storage_path,"
+      "schema_version,owner_scope,sealed,lifecycle_state,store_uuid,"
+      "format_version,path_encoding_version,lifecycle_generation,"
+      "reconciliation_generation,materialization_state,created_at,"
+      "updated_at) VALUES('tenant-a','alpha','wyl-fact://alpha','alpha',1,"
+      "'tenant-a',1,'sealed','" PUBLISHED_STORE_ALPHA "',1,1,11,12,"
+      "'materialized',unixepoch(),unixepoch()),('tenant-a','zeta',"
+      "'wyl-fact://zeta','zeta',1,'tenant-a',1,'sealed','"
+      PUBLISHED_STORE_ZETA "',1,1,21,22,'materialized',unixepoch(),"
+      "unixepoch());");
+
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  reserved_tenant_journal (store, &journal);
+  g_autoptr (GBytes) blob = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &blob), ==, WYRELOG_E_OK);
+  g_autofree gchar *blob_literal = sql_blob_literal (blob);
+  g_autoptr (GBytes) manifest = g_bytes_new (journal.manifest_sha256, 32);
+  g_autofree gchar *manifest_literal = sql_blob_literal (manifest);
+  g_autofree gchar *alpha_literal = sql_blob_literal (alpha_evidence);
+  g_autofree gchar *zeta_literal = sql_blob_literal (zeta_evidence);
+  gchar *plant = sqlite3_mprintf
+        ("UPDATE tenants SET lifecycle_state='sealed',sealed=1,"
+          "lifecycle_generation=31,reconciliation_generation=32,"
+          "sealed_generation=1 WHERE tenant_id='tenant-a';"
+          "INSERT INTO fact_offline_restore_journals(operation_uuid,"
+          "tenant_id,scope,selected_graph_id,revision,manifest_sha256,"
+          "graph_count,journal_blob,created_at,updated_at) VALUES("
+          "'%q','tenant-a','tenant',NULL,%lld,%s,2,%s,unixepoch(),"
+          "unixepoch());"
+          "INSERT INTO fact_offline_restore_tenant_claims(tenant_id,"
+          "operation_uuid) VALUES('tenant-a','%q');"
+          "INSERT INTO fact_graph_provisioning(op_uuid,tenant_id,graph_id,"
+          "store_uuid,stage_basename,expected_lifecycle_generation,"
+          "expected_reconciliation_generation,phase,attempt,created_at,"
+          "updated_at) VALUES('%q','tenant-a','alpha','%q',"
+          "'provision-%q.sqlite',10,12,'active',0,unixepoch(),unixepoch()),"
+          "('%q','tenant-a','zeta','%q','provision-%q.sqlite',20,22,"
+          "'active',0,unixepoch(),unixepoch());"
+          "INSERT INTO fact_tenant_restore_replacements("
+          "restore_operation_uuid,tenant_id,graph_id,replacement_uuid,"
+          "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+          "tenant_reconciliation_generation,graph_lifecycle_generation,"
+          "graph_reconciliation_generation,journal_revision,"
+          "companion_basename,phase,created_at,updated_at,"
+          "darwin_operation_evidence) VALUES"
+          "('%q','tenant-a','alpha','%q','%q','%q',31,32,11,12,%lld,"
+          "'provision-%q.sqlite','%q',unixepoch(),unixepoch(),%s),"
+          "('%q','tenant-a','zeta','%q','%q','%q',31,32,21,22,%lld,"
+          "'provision-%q.sqlite','%q',unixepoch(),unixepoch(),%s);",
+          OP_A, (long long) journal.revision, manifest_literal, blob_literal,
+          OP_A,
+          OLD_PROVISION, PUBLISHED_STORE_ALPHA, OLD_PROVISION,
+          PUBLISHED_OLD_ZETA, PUBLISHED_STORE_ZETA, PUBLISHED_OLD_ZETA,
+          OP_A, PUBLISHED_NEW_ALPHA, OLD_PROVISION, PUBLISHED_STORE_ALPHA,
+          (long long) journal.revision, PUBLISHED_NEW_ALPHA, alpha_phase,
+          alpha_literal,
+          OP_A, PUBLISHED_NEW_ZETA, PUBLISHED_OLD_ZETA, PUBLISHED_STORE_ZETA,
+          (long long) journal.revision, PUBLISHED_NEW_ZETA, zeta_phase,
+          zeta_literal);
+  exec_unguarded (db, plant);
+  sqlite3_free (plant);
+  g_assert_cmpint (wyl_policy_store_offline_restore_load (store, OP_A,
+      out_record), ==, WYRELOG_E_OK);
+  *out_store = store;
+}
+
+static void
+assert_tenant_rows (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *record, const gchar *alpha_phase,
+    GBytes *alpha_evidence, const gchar *zeta_phase, GBytes *zeta_evidence)
+{
+  g_autoptr (GPtrArray) rows = NULL;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_rows_load
+        (store, record, &rows), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (rows->len, ==, 2);
+  for (guint i = 0; i < rows->len; i++) {
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index (rows, i);
+    GBytes *evidence = i == 0 ? alpha_evidence : zeta_evidence;
+    g_assert_cmpstr (row->graph_id, ==, i == 0 ? "alpha" : "zeta");
+    g_assert_cmpstr (row->phase, ==, i == 0 ? alpha_phase : zeta_phase);
+    if (evidence == NULL)
+      g_assert_null (row->darwin_operation_evidence);
+    else {
+      g_assert_nonnull (row->darwin_operation_evidence);
+      g_assert_true (g_bytes_equal (row->darwin_operation_evidence,
+          evidence));
+    }
+  }
+}
+
+static void
+assert_tenant_journal_unchanged (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *record)
+{
+  WylPolicyOfflineRestoreRecord *now = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_load (store, OP_A,
+      &now), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (now->revision, ==, record->revision);
+  g_assert_true (g_bytes_equal (now->journal_blob, record->journal_blob));
+  wyl_policy_offline_restore_record_free (now);
+}
+
+static void
+tenant_evidence_set (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "reserved", NULL, &store,
+      &record);
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (GBytes) zeta = tenant_evidence (0x2e, 56);
+  assert_tenant_rows (store, record, "reserved", NULL, "reserved", NULL);
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", alpha, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  assert_tenant_rows (store, record, "reserved", alpha, "reserved", NULL);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "zeta", zeta, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  assert_tenant_rows (store, record, "reserved", alpha, "reserved", zeta);
+  /* The phase view its fact callers read is unchanged. */
+  g_autoptr (GPtrArray) phases = NULL;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_phases_load
+        (store, record, &phases), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (phases->len, ==, 2);
+  g_assert_cmpstr (g_ptr_array_index (phases, 0), ==, "reserved");
+  g_assert_cmpstr (g_ptr_array_index (phases, 1), ==, "reserved");
+  assert_tenant_journal_unchanged (store, record);
+  /* The written rows still pass every open. */
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static void
+tenant_evidence_replay (void)
+{
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (GBytes) zeta = tenant_evidence (0x2e, 56);
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", alpha, "companion_synced", zeta,
+      &store, &record);
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", alpha, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==,
+      WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "zeta", zeta, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==,
+      WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY);
+  assert_tenant_rows (store, record, "reserved", alpha, "companion_synced",
+      zeta);
+  assert_tenant_journal_unchanged (store, record);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static void
+tenant_evidence_conflict (void)
+{
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (GBytes) other = tenant_evidence (0x5c, 56);
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", alpha, "companion_synced", NULL,
+      &store, &record);
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  /* Other bytes on an evidenced row, and any bytes on a synced row that
+   * advanced without evidence. */
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", other, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "zeta", other, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT);
+  assert_tenant_rows (store, record, "reserved", alpha, "companion_synced",
+      NULL);
+  assert_tenant_journal_unchanged (store, record);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static void
+tenant_evidence_invalid (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "reserved", NULL, &store,
+      &record);
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (GBytes) short_evidence = tenant_evidence (0xa1, 55);
+  g_autoptr (GBytes) long_evidence = tenant_evidence (0xa1, 57);
+  WylPolicyOfflineRestoreRecord graph_scope = *record;
+  graph_scope.scope = WYL_POLICY_OFFLINE_RESTORE_SCOPE_GRAPH;
+  graph_scope.selected_graph_id = (gchar *) "alpha";
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (NULL, record, "alpha", alpha, &result), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, NULL, "alpha", alpha, &result), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, &graph_scope, "alpha", alpha, &result), ==,
+      WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, NULL, alpha, &result), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", NULL, &result), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", short_evidence, &result), ==,
+      WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", long_evidence, &result), ==,
+      WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", alpha, NULL), ==, WYRELOG_E_INVALID);
+  g_autoptr (GPtrArray) rows = NULL;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_rows_load
+        (store, &graph_scope, &rows), ==, WYRELOG_E_INVALID);
+  g_assert_null (rows);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_rows_load
+        (store, record, NULL), ==, WYRELOG_E_INVALID);
+  /* A graph outside the journal is not this restore's to write. */
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "omega", alpha, &result), ==, WYRELOG_E_POLICY);
+  assert_tenant_rows (store, record, "reserved", NULL, "reserved", NULL);
+  assert_tenant_journal_unchanged (store, record);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static void
+tenant_evidence_stale_not_found (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "reserved", NULL, &store,
+      &record);
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  WylPolicyOfflineRestoreRecord stale = *record;
+  stale.revision++;
+  WylPolicyOfflineRestoreRecord absent = *record;
+  absent.operation_uuid = (gchar *) OP_B;
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, &stale, "alpha", alpha, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_STALE);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, &absent, "alpha", alpha, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_NOT_FOUND);
+  /* The row load refuses a stale journal as the phase load does. */
+  g_autoptr (GPtrArray) rows = NULL;
+  g_autoptr (GPtrArray) phases = NULL;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_rows_load
+        (store, &stale, &rows), ==, WYRELOG_E_BUSY);
+  g_assert_null (rows);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_phases_load
+        (store, &stale, &phases), ==, WYRELOG_E_BUSY);
+  assert_tenant_rows (store, record, "reserved", NULL, "reserved", NULL);
+  assert_tenant_journal_unchanged (store, record);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static gint
+tenant_evidence_rows_written (wyl_policy_store_t *store)
+{
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (store),
+      "SELECT count(*) FROM fact_tenant_restore_replacements WHERE "
+      "darwin_operation_evidence IS NOT NULL OR phase!=(CASE graph_id "
+      "WHEN 'alpha' THEN 'reserved' ELSE 'companion_synced' END);", -1,
+      &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  gint count = sqlite3_column_int (stmt, 0);
+  sqlite3_finalize (stmt);
+  return count;
+}
+
+/* Replace the stored journal with a changed copy, bypassing its guards, and
+ * return the record now stored. */
+static WylPolicyOfflineRestoreRecord *
+replant_tenant_journal (wyl_policy_store_t *store,
+    WylPolicyOfflineRestoreRecord *record,
+    void (*change) (WylFactOfflineRestoreJournal *journal))
+{
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decode
+        (record->journal_blob, &journal), ==, WYRELOG_E_OK);
+  change (&journal);
+  g_autoptr (GBytes) blob = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &blob), ==, WYRELOG_E_OK);
+  g_autofree gchar *literal = sql_blob_literal (blob);
+  gchar *sql = sqlite3_mprintf ("UPDATE fact_offline_restore_journals SET "
+          "revision=%lld,journal_blob=%s WHERE operation_uuid='%q';",
+          (long long) journal.revision, literal, OP_A);
+  exec_unguarded (wyl_policy_store_get_db (store), sql);
+  sqlite3_free (sql);
+  wyl_policy_offline_restore_record_free (record);
+  WylPolicyOfflineRestoreRecord *now = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_load (store, OP_A,
+      &now), ==, WYRELOG_E_OK);
+  return now;
+}
+
+static void
+journal_selected (WylFactOfflineRestoreJournal *journal)
+{
+  g_assert_cmpint (wyl_fact_offline_restore_journal_mark_tenant_replacements_selected
+        (journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal->version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_SELECTED_VERSION);
+}
+
+/* The setter runs only at the exact post-PUBLISH v6 COMMIT journal and under
+ * the canonical write-once guard; anything else is POLICY and writes
+ * nothing.  (A v6 journal with policy published or a graph short of
+ * PUBLISHED_DURABLE cannot be encoded, so it cannot be planted.) */
+static void
+tenant_evidence_policy (void)
+{
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  {
+    g_autoptr (wyl_policy_store_t) store = NULL;
+    WylPolicyOfflineRestoreRecord *record = NULL;
+    reserved_tenant_fixture ("reserved", NULL, "companion_synced", NULL,
+        &store, &record);
+    record = replant_tenant_journal (store, record, journal_selected);
+    g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+          (store, record, "alpha", alpha, &result), ==, WYRELOG_E_POLICY);
+    g_assert_cmpint (tenant_evidence_rows_written (store), ==, 0);
+    wyl_policy_offline_restore_record_free (record);
+  }
+
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "companion_synced", NULL,
+      &store, &record);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  g_autofree gchar *guard = schema_object_sql (db,
+          "fact_tenant_restore_replacement_update_guard");
+  g_autofree gchar *restore_guard = g_strconcat
+        ("DROP TRIGGER fact_tenant_restore_replacement_update_guard;", guard,
+          ";", NULL);
+  /* The immutable predecessor, and a guard that would admit any write. */
+  const gchar *swapped[] = {
+    TENANT_IMMUTABLE_UPDATE_GUARD_SQL,
+    "CREATE TRIGGER fact_tenant_restore_replacement_update_guard "
+    "BEFORE UPDATE ON fact_tenant_restore_replacements WHEN 0 BEGIN "
+    "SELECT RAISE(ABORT,'tenant restore replacement is immutable'); END;",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (swapped); i++) {
+    g_autofree gchar *swap = g_strconcat
+          ("DROP TRIGGER fact_tenant_restore_replacement_update_guard;",
+            swapped[i], NULL);
+    g_assert_cmpint (sqlite3_exec (db, swap, NULL, NULL, NULL), ==,
+        SQLITE_OK);
+    g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+          (store, record, "alpha", alpha, &result), ==, WYRELOG_E_POLICY);
+    g_assert_cmpint (tenant_evidence_rows_written (store), ==, 0);
+    g_assert_cmpint (sqlite3_exec (db, restore_guard, NULL, NULL, NULL), ==,
+        SQLITE_OK);
+  }
+  assert_tenant_rows (store, record, "reserved", NULL, "companion_synced",
+      NULL);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+typedef struct
+{
+  GBytes *canonical_journal;
+  GBytes *alpha_evidence;
+  guint calls;
+} CompanionRowsProbe;
+
+/* The companion effect sees the store's rows, evidence included, in journal
+ * graph order inside the companion transaction. */
+static wyrelog_error_t
+companion_rows_probe (GBytes *canonical_journal, const GPtrArray *rows,
+    guint selected_index, gpointer user_data)
+{
+  CompanionRowsProbe *probe = user_data;
+  probe->calls++;
+  g_assert_true (g_bytes_equal (canonical_journal, probe->canonical_journal));
+  g_assert_cmpuint (selected_index, ==, 0);
+  g_assert_nonnull (rows);
+  g_assert_cmpuint (rows->len, ==, 2);
+  const WylPolicyTenantRestoreReplacementRow *alpha =
+      g_ptr_array_index ((GPtrArray *) rows, 0);
+  const WylPolicyTenantRestoreReplacementRow *zeta =
+      g_ptr_array_index ((GPtrArray *) rows, 1);
+  g_assert_cmpstr (alpha->graph_id, ==, "alpha");
+  g_assert_cmpstr (alpha->phase, ==, "reserved");
+  g_assert_nonnull (alpha->darwin_operation_evidence);
+  g_assert_true (g_bytes_equal (alpha->darwin_operation_evidence,
+      probe->alpha_evidence));
+  g_assert_cmpstr (zeta->graph_id, ==, "zeta");
+  g_assert_cmpstr (zeta->phase, ==, "reserved");
+  g_assert_null (zeta->darwin_operation_evidence);
+  return WYRELOG_E_OK;
+}
+
+static void
+tenant_evidence_companion_rows (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "reserved", NULL, &store,
+      &record);
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", alpha, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  CompanionRowsProbe probe = {
+    .canonical_journal = record->journal_blob,
+    .alpha_evidence = alpha,
+  };
+  g_assert_cmpint (wyl_policy_store_tenant_restore_companion_sync_with_effect
+        (store, record, "alpha", companion_rows_probe, &probe, &result), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpuint (probe.calls, ==, 1);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  /* The phase change carries the evidence forward unchanged. */
+  assert_tenant_rows (store, record, "companion_synced", alpha, "reserved",
+      NULL);
+  g_autoptr (GPtrArray) phases = NULL;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_phases_load
+        (store, record, &phases), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (phases->len, ==, 2);
+  g_assert_cmpstr (g_ptr_array_index (phases, 0), ==, "companion_synced");
+  g_assert_cmpstr (g_ptr_array_index (phases, 1), ==, "reserved");
+  assert_tenant_journal_unchanged (store, record);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static void
+exec_expect_tenant_immutable (sqlite3 *db, const gchar *sql)
+{
+  g_assert_cmpint (sqlite3_exec (db, sql, NULL, NULL, NULL) & 0xff, ==,
+      SQLITE_CONSTRAINT);
+  g_assert_cmpstr (sqlite3_errmsg (db), ==,
+      "tenant restore replacement is immutable");
+}
+
+static void
+tenant_evidence_trigger_write_once (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "companion_synced", NULL,
+      &store, &record);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  /* Evidence may only arrive alone, on a reserved row that stays reserved. */
+  exec_expect_tenant_immutable (db,
+      "UPDATE fact_tenant_restore_replacements SET "
+      "darwin_operation_evidence=zeroblob(56),phase='companion_synced' "
+      "WHERE graph_id='alpha';");
+  exec_expect_tenant_immutable (db,
+      "UPDATE fact_tenant_restore_replacements SET "
+      "darwin_operation_evidence=zeroblob(56),"
+      "journal_revision=journal_revision+1 WHERE graph_id='alpha';");
+  exec_expect_tenant_immutable (db,
+      "UPDATE fact_tenant_restore_replacements SET "
+      "darwin_operation_evidence=zeroblob(56),updated_at=updated_at-1 "
+      "WHERE graph_id='alpha';");
+  exec_expect_tenant_immutable (db,
+      "UPDATE fact_tenant_restore_replacements SET phase=phase "
+      "WHERE graph_id='alpha';");
+  exec_expect_tenant_immutable (db,
+      "UPDATE fact_tenant_restore_replacements SET "
+      "darwin_operation_evidence=zeroblob(56) WHERE graph_id='zeta';");
+  g_assert_cmpint (sqlite3_exec (db,
+      "UPDATE fact_tenant_restore_replacements SET "
+      "darwin_operation_evidence=zeroblob(56) WHERE graph_id='alpha';",
+      NULL, NULL, NULL), ==, SQLITE_OK);
+  /* Once written it never changes, not even back to NULL. */
+  exec_expect_tenant_immutable (db,
+      "UPDATE fact_tenant_restore_replacements SET "
+      "darwin_operation_evidence=randomblob(56) WHERE graph_id='alpha';");
+  exec_expect_tenant_immutable (db,
+      "UPDATE fact_tenant_restore_replacements SET "
+      "darwin_operation_evidence=NULL WHERE graph_id='alpha';");
+  g_autoptr (GBytes) zero = tenant_evidence (0, 56);
+  assert_tenant_rows (store, record, "reserved", zero, "companion_synced",
+      NULL);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static void
+exec_expect_provisioning_refusal (sqlite3 *db, const gchar *op_uuid,
+    const gchar *graph_id, const gchar *phase, const gchar *message)
+{
+  gchar *sql = sqlite3_mprintf
+        ("INSERT INTO fact_graph_provisioning(op_uuid,tenant_id,graph_id,"
+          "store_uuid,stage_basename,expected_lifecycle_generation,"
+          "expected_reconciliation_generation,phase,attempt,created_at,"
+          "updated_at,darwin_operation_evidence) VALUES('%q','tenant-a',"
+          "'%q','%q','provision-%q.sqlite',11,12,'%q',0,unixepoch(),"
+          "unixepoch(),zeroblob(56));", op_uuid, graph_id,
+          PUBLISHED_STORE_ALPHA, op_uuid, phase);
+  g_assert_cmpint (sqlite3_exec (db, sql, NULL, NULL, NULL) & 0xff, ==,
+      SQLITE_CONSTRAINT);
+  g_assert_cmpstr (sqlite3_errmsg (db), ==, message);
+  sqlite3_free (sql);
+}
+
+static void
+tenant_evidence_provisioning_insert_guard (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "reserved", NULL, &store,
+      &record);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  /* Evidence on a restore_selected INSERT for a tenant replacement passes
+   * the first statement; this v6 journal then fails the authority check. */
+  exec_expect_provisioning_refusal (db, PUBLISHED_NEW_ALPHA, "alpha",
+      "restore_selected", "provisioning authority mismatch");
+  exec_expect_provisioning_refusal (db, PUBLISHED_FOREIGN, "alpha",
+      "restore_selected", "Darwin provisioning evidence requires reservation");
+  exec_expect_provisioning_refusal (db, PUBLISHED_NEW_ALPHA, "zeta",
+      "restore_selected", "Darwin provisioning evidence requires reservation");
+  exec_expect_provisioning_refusal (db, PUBLISHED_NEW_ALPHA, "alpha",
+      "active", "Darwin provisioning evidence requires reservation");
+  g_assert_cmpint (row_count (store, "fact_graph_provisioning"), ==, 2);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static void
+tenant_evidence_migration_rows (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "companion_synced", NULL,
+      &store, &record);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  g_autofree gchar *table_sql = schema_object_sql (db,
+          "fact_tenant_restore_replacements");
+  g_autofree gchar *insert_sql = schema_object_sql (db,
+          "fact_tenant_restore_replacement_insert_guard");
+  g_autofree gchar *delete_sql = schema_object_sql (db,
+          "fact_tenant_restore_replacement_delete_guard");
+  g_autofree gchar *provisioning_sql = schema_object_sql (db,
+          "fact_graph_provisioning_insert_guard");
+  g_autofree gchar *predecessor = tenant_table_without_evidence (table_sql);
+  /* The shipped provisioning insert guard admitted evidence only for a
+   * graph replacement. */
+  const gchar *arm = strstr (provisioning_sql,
+          " UNION ALL SELECT 1 FROM fact_tenant_restore_replacements");
+  g_assert_nonnull (arm);
+  const gchar *arm_end = strstr (arm,
+          ")) THEN RAISE(ABORT,'Darwin provisioning evidence");
+  g_assert_nonnull (arm_end);
+  g_autofree gchar *arm_head = g_strndup (provisioning_sql,
+          arm - provisioning_sql);
+  g_autofree gchar *provisioning_predecessor = g_strconcat (arm_head,
+          arm_end, NULL);
+  g_autofree gchar *rebuild = g_strconcat ("BEGIN IMMEDIATE;"
+          "CREATE TEMP TABLE tenant_rows_keep AS SELECT "
+          "restore_operation_uuid,tenant_id,graph_id,replacement_uuid,"
+          "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+          "tenant_reconciliation_generation,graph_lifecycle_generation,"
+          "graph_reconciliation_generation,journal_revision,"
+          "companion_basename,phase,created_at,updated_at FROM "
+          "fact_tenant_restore_replacements;"
+          "DROP TRIGGER fact_graph_provisioning_insert_guard;"
+          "DROP TRIGGER fact_tenant_restore_replacement_insert_guard;"
+          "DROP TRIGGER fact_tenant_restore_replacement_update_guard;"
+          "DROP TRIGGER fact_tenant_restore_replacement_delete_guard;"
+          "DROP TABLE fact_tenant_restore_replacements;",
+          predecessor,
+          ";INSERT INTO fact_tenant_restore_replacements SELECT * FROM "
+          "temp.tenant_rows_keep;DROP TABLE temp.tenant_rows_keep;",
+          insert_sql, ";", TENANT_IMMUTABLE_UPDATE_GUARD_SQL, delete_sql,
+          ";", provisioning_predecessor, ";COMMIT;", NULL);
+  if (sqlite3_exec (db, rebuild, NULL, NULL, NULL) != SQLITE_OK)
+    g_error ("pre-evidence rebuild: %s", sqlite3_errmsg (db));
+  g_assert_cmpint (sqlite3_exec (db, "PRAGMA legacy_alter_table=OFF;", NULL,
+      NULL, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  g_autofree gchar *migrated = schema_object_sql (db,
+          "fact_tenant_restore_replacements");
+  g_assert_cmpstr (migrated, ==, table_sql);
+  g_autofree gchar *provisioning_now = schema_object_sql (db,
+          "fact_graph_provisioning_insert_guard");
+  g_assert_cmpstr (provisioning_now, ==, provisioning_sql);
+  assert_tenant_rows (store, record, "reserved", NULL, "companion_synced",
+      NULL);
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "alpha", alpha, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  assert_tenant_rows (store, record, "reserved", alpha, "companion_synced",
+      NULL);
+  wyl_policy_offline_restore_record_free (record);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -2324,6 +2998,29 @@ main (int argc, char **argv)
             published_cases[i].name, NULL);
     g_test_add_data_func (path, published_cases[i].test_case,
         tenant_published_forward_movement);
+  }
+  static const struct
+  {
+    const gchar *name;
+    GTestFunc func;
+  } evidence_cases[] = {
+    { "set", tenant_evidence_set },
+    { "replay", tenant_evidence_replay },
+    { "conflict", tenant_evidence_conflict },
+    { "invalid", tenant_evidence_invalid },
+    { "stale-not-found", tenant_evidence_stale_not_found },
+    { "policy", tenant_evidence_policy },
+    { "companion-rows", tenant_evidence_companion_rows },
+    { "trigger-write-once", tenant_evidence_trigger_write_once },
+    { "provisioning-insert-guard",
+      tenant_evidence_provisioning_insert_guard },
+    { "migration-rows", tenant_evidence_migration_rows },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (evidence_cases); i++) {
+    g_autofree gchar *path = g_strconcat
+          ("/fact/offline-restore-journal-store/tenant-evidence/",
+            evidence_cases[i].name, NULL);
+    g_test_add_func (path, evidence_cases[i].func);
   }
 #ifndef G_OS_WIN32
   g_test_add_func ("/fact/offline-restore-journal-store/encrypted-abrupt-exit",

@@ -4123,12 +4123,26 @@ wyrelog_error_t wyl_policy_store_tenant_restore_reacquire_v8_prove
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal);
 
+/* One v6 tenant replacement row as the store holds it. */
+typedef struct
+{
+  gchar *graph_id;
+  /* "reserved" or "companion_synced". */
+  gchar *phase;
+  /* Opaque macOS envelope for the replacement main; NULL when absent. */
+  GBytes *darwin_operation_evidence;
+} WylPolicyTenantRestoreReplacementRow;
+
+void wyl_policy_tenant_restore_replacement_row_free
+  (WylPolicyTenantRestoreReplacementRow *row);
+
 /* The callback proves the complete post-publish filesystem vector under a
- * root writer lease and quiescence for every tenant graph. Its phases are in
- * journal graph order. A reserved selected graph may be linked and synced;
- * an already synced graph must be re-synced and proved before replay returns. */
+ * root writer lease and quiescence for every tenant graph. Its rows are
+ * WylPolicyTenantRestoreReplacementRow in journal graph order, read inside
+ * this transaction. A reserved selected graph may be linked and synced; an
+ * already synced graph must be re-synced and proved before replay returns. */
 typedef wyrelog_error_t (*WylPolicyTenantRestoreCompanionEffectFunc)
-  (GBytes *canonical_journal, const GPtrArray *phases,
+  (GBytes *canonical_journal, const GPtrArray *rows,
     guint selected_index, gpointer user_data);
 wyrelog_error_t wyl_policy_store_tenant_restore_companion_sync_with_effect
   (wyl_policy_store_t *store,
@@ -4142,6 +4156,33 @@ wyrelog_error_t wyl_policy_store_tenant_restore_replacement_phases_load
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal,
     GPtrArray **out_phases);
+
+/* Read the exact v6 reservation rows, with their Darwin evidence, in journal
+ * graph order from one fenced policy snapshot, under the same preconditions
+ * as the phase load. The caller owns the returned
+ * WylPolicyTenantRestoreReplacementRow array. */
+wyrelog_error_t wyl_policy_store_tenant_restore_replacement_rows_load
+  (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected_journal,
+    GPtrArray **out_rows);
+
+/* Persist one tenant replacement main's opaque Darwin operation evidence,
+ * write once, while the exact post-PUBLISH v6 COMMIT journal is pinned and
+ * the graph's row is reserved. Policy never decodes the envelope; callers
+ * must decode it against the replacement UUID before use. Results:
+ * - APPLIED: a reserved row without evidence now carries these bytes;
+ * - UNCHANGED_REPLAY: a reserved or companion_synced row already carries
+ *   exactly these bytes;
+ * - CONFLICT: other bytes, or a companion_synced row without evidence;
+ * - STALE or NOT_FOUND: the journal differs from or lacks the record.
+ * A NULL argument, a graph-scope record, or a length other than 56 bytes is
+ * INVALID. A journal that is not v6, or a graph outside it, is POLICY, as
+ * for the other tenant v6 steps. The caller re-reads through rows_load. */
+wyrelog_error_t wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+  (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected_journal,
+    const gchar *graph_id, GBytes *evidence,
+    WylPolicyOfflineRestoreStoreResult *out_result);
 
 /* Select every bound replacement in one fenced policy transaction. The
  * callback proves the complete dual-companion filesystem vector under the

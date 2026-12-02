@@ -2945,24 +2945,25 @@ tenant_companion_open_graph (TenantCompanionEffect *effect,
 
 static wyrelog_error_t
 tenant_companion_effect (GBytes *canonical_journal,
-    const GPtrArray *phases, guint selected_index, gpointer user_data)
+    const GPtrArray *rows, guint selected_index, gpointer user_data)
 {
   TenantCompanionEffect *effect = user_data;
   if (!g_bytes_equal (canonical_journal, effect->encoded)
-      || phases->len != effect->binding.graph_count
-      || selected_index >= phases->len)
+      || rows->len != effect->binding.graph_count
+      || selected_index >= rows->len)
     return WYRELOG_E_POLICY;
   WylFactGraphRestorePostPublishLayout *layouts = g_try_new0
-        (WylFactGraphRestorePostPublishLayout, phases->len);
+        (WylFactGraphRestorePostPublishLayout, rows->len);
   if (layouts == NULL)
     return WYRELOG_E_NOMEM;
   WylFactGraphProvisionedRestoreWitness *selected_witness = NULL;
   wyrelog_error_t rc = WYRELOG_E_OK;
-  for (guint i = 0; rc == WYRELOG_E_OK && i < phases->len; i++) {
+  for (guint i = 0; rc == WYRELOG_E_OK && i < rows->len; i++) {
     WylFactGraphProvisionedRestoreWitness *witness = NULL;
-    rc = tenant_companion_open_graph (effect, i,
-            g_ptr_array_index ((GPtrArray *) phases, i),
-            &layouts[i], &witness);
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index ((GPtrArray *) rows, i);
+    rc = tenant_companion_open_graph (effect, i, row->phase, &layouts[i],
+            &witness);
     if (rc == WYRELOG_E_OK && i == selected_index)
       selected_witness = witness;
     else
@@ -2986,12 +2987,14 @@ tenant_companion_effect (GBytes *canonical_journal,
             &selected->staged_main_identity, layouts[selected_index], &dual);
   wyl_fact_graph_provisioned_restore_witness_free (selected_witness);
   wyl_fact_graph_provisioned_restore_witness_free (dual);
-  for (guint i = 0; rc == WYRELOG_E_OK && i < phases->len; i++) {
+  for (guint i = 0; rc == WYRELOG_E_OK && i < rows->len; i++) {
     WylFactGraphProvisionedRestoreWitness *witness = NULL;
     WylFactGraphRestorePostPublishLayout now =
         WYL_FACT_GRAPH_RESTORE_POST_PUBLISH_INVALID;
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index ((GPtrArray *) rows, i);
     const gchar *required = i == selected_index ? "companion_synced" :
-        g_ptr_array_index ((GPtrArray *) phases, i);
+        row->phase;
     rc = tenant_companion_open_graph (effect, i, required, &now, &witness);
     wyl_fact_graph_provisioned_restore_witness_free (witness);
     if (rc == WYRELOG_E_OK && i != selected_index && now != layouts[i])
