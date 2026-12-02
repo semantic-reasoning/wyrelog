@@ -16,7 +16,7 @@ ROLE_OWNERS = {
     "wyrelog/fact/replay-store-private.c",
 }
 EXPECTED_RAW_INVENTORY = {
-    "wyrelog/fact/store.c": (58, 443, 4, 3),
+    "wyrelog/fact/store.c": (58, 441, 4, 3),
     "wyrelog/fact/compound.c": (0, 63, 8, 0),
     "wyrelog/fact/replay.c": (0, 0, 0, 0),
     "wyrelog/fact/replay-store-private.c": (0, 21, 3, 0),
@@ -95,7 +95,7 @@ EXPECTED_DUCKDB_CALL_FUNCTIONS = {
         "create_hardened_duckdb_config": 2,
         "duckdb_type_for_column": 1,
         "exec_sql": 3,
-        "existing_batch_matches_unlocked": 38,
+        "existing_batch_matches_unlocked": 36,
         "fact_batches_logical_bytes_blockers": 11,
         "fact_batches_shape_is_current": 8,
         "fact_identity_bind_param": 3,
@@ -714,7 +714,7 @@ def validate(files: dict[str, str]) -> None:
                         f"connection session pointer forwarded to helper: {path}: {name}"
                     )
     expected_calls = {
-        "wyrelog/fact/store.c": (19, 4, 26),
+        "wyrelog/fact/store.c": (19, 4, 27),
         "wyrelog/fact/compound.c": (3, 3, 5),
         "wyrelog/fact/replay.c": (2, 0, 2),
         "wyrelog/fact/replay-store-private.c": (1, 1, 1),

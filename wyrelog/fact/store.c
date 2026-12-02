@@ -2581,11 +2581,14 @@ wyl_fact_store_validate_projection (wyl_fact_store_t *store,
 static wyrelog_error_t
 existing_batch_matches_unlocked (wyl_fact_store_t *store,
     const wyl_fact_store_batch_t *batch, const gchar *content_hash,
-    gboolean *out_exists, gint64 *out_row_count, gint64 *out_logical_bytes)
+    gboolean *out_exists, gint64 *out_row_count, gint64 *out_logical_bytes,
+    gboolean *out_exact_absent)
 {
   duckdb_prepared_statement stmt = NULL;
   duckdb_result result = { 0 };
   *out_exists = FALSE;
+  if (out_exact_absent != NULL)
+    *out_exact_absent = FALSE;
   static const gchar *sql =
       "SELECT batch_id, tenant_id, graph_id, namespace_id, relation_name, "
       "schema_version, source, request_id, idempotency_key, op, row_count, "
@@ -2610,13 +2613,14 @@ existing_batch_matches_unlocked (wyl_fact_store_t *store,
     return WYRELOG_E_IO;
   }
   duckdb_destroy_prepare (&stmt);
-  if (duckdb_row_count (&result) == 0) {
+  const idx_t hits = duckdb_row_count (&result);
+  if (hits != 1) {
+    /* Each queried identifier is unique. Two separate hits mean that
+     * neither row has both identifiers. */
+    if (out_exact_absent != NULL)
+      *out_exact_absent = hits == 0 || hits == 2;
     duckdb_destroy_result (&result);
-    return WYRELOG_E_OK;
-  }
-  if (duckdb_row_count (&result) != 1) {
-    duckdb_destroy_result (&result);
-    return WYRELOG_E_POLICY;
+    return hits == 0 ? WYRELOG_E_OK : WYRELOG_E_POLICY;
   }
   *out_exists = TRUE;
   gchar *batch_id = duckdb_value_varchar (&result, 0, 0);
@@ -2627,6 +2631,16 @@ existing_batch_matches_unlocked (wyl_fact_store_t *store,
   gchar *source = duckdb_value_varchar (&result, 6, 0);
   gchar *request = duckdb_value_varchar (&result, 7, 0);
   gchar *key = duckdb_value_varchar (&result, 8, 0);
+  const gboolean source_matches = g_strcmp0 (source, batch->source) == 0;
+  /* A multipart member and a single batch can share both identifiers.
+   * Decoded request IDs from the same source distinguish their origins.
+   * Missing provenance or other metadata mismatches leave absence unproven. */
+  if (out_exact_absent != NULL)
+    *out_exact_absent = (batch_id != NULL
+        && strcmp (batch_id, batch->batch_id) != 0)
+        || (key != NULL && strcmp (key, batch->idempotency_key) != 0)
+        || (source_matches && source != NULL && request != NULL
+        && batch->request_id != NULL && strcmp (request, batch->request_id) != 0);
   gchar *op = duckdb_value_varchar (&result, 9, 0);
   gchar *stored_hash = duckdb_value_varchar (&result, 11, 0);
   const gchar *expected_op = batch_op_name (batch);
@@ -2636,7 +2650,7 @@ existing_batch_matches_unlocked (wyl_fact_store_t *store,
       && g_strcmp0 (namespace_id, batch->namespace_id) == 0
       && g_strcmp0 (relation_name, batch->relation_name) == 0
       && duckdb_value_int64 (&result, 5, 0) == batch->schema_version
-      && g_strcmp0 (source, batch->source) == 0
+      && source_matches
       && g_strcmp0 (request, batch->request_id) == 0
       && g_strcmp0 (key, batch->idempotency_key) == 0
       && g_strcmp0 (op, expected_op) == 0
@@ -3161,9 +3175,12 @@ wyl_fact_store_append_batch_delta (wyl_fact_store_t *store,
             batch->graph_id, FALSE);
   gint64 stored_rows = 0;
   gint64 stored_bytes = 0;
+  gboolean exact_absent = FALSE;
   if (rc == WYRELOG_E_OK)
     rc = existing_batch_matches_unlocked (store, batch, content_hash, &exists,
-            &stored_rows, &stored_bytes);
+            &stored_rows, &stored_bytes, &exact_absent);
+  if (out_delta != NULL && exact_absent)
+    out_delta->error_evidence = WYL_FACT_COMMIT_BATCH_ABSENT;
   if (rc == WYRELOG_E_OK && exists) {
     if (out_inserted != NULL)
       *out_inserted = FALSE;
@@ -3217,14 +3234,15 @@ wyl_fact_store_append_batch_delta (wyl_fact_store_t *store,
     rc = WYRELOG_E_IO;
 #endif
   rc = wyl_fact_store_transaction_finish (&transaction, rc);
+  const gboolean commit_may_have_applied = rc == WYRELOG_E_OK
+      || transaction.commit_outcome_unknown;
   wyl_fact_store_connection_session_end (&session);
 #if defined(WYL_HAS_SECURE_DUCKDB_BRIDGE)
   /* Settled from the observation in every case.  A failure with no COMMIT
    * issued is a definite non-commit for the fallback cancel; a COMMIT whose
    * outcome is unknown (#1499) or that succeeded is not (#1523). */
   wyrelog_error_t physical_rc = fact_store_physical_quota_finish (store, batch,
-          &physical_admission, rc != WYRELOG_E_OK
-          && !transaction.commit_outcome_unknown);
+          &physical_admission, !commit_may_have_applied);
   if (rc == WYRELOG_E_OK && physical_rc != WYRELOG_E_OK)
     rc = physical_rc;
   g_clear_pointer (&physical_admission.reservation_evidence,
@@ -3237,7 +3255,10 @@ wyl_fact_store_append_batch_delta (wyl_fact_store_t *store,
       out_delta->inserted = TRUE;
       out_delta->committed_row_delta = (gint64) batch->n_rows;
       out_delta->logical_byte_delta = logical_bytes;
+      out_delta->error_evidence = WYL_FACT_COMMIT_UNVERIFIED;
     }
+  } else if (commit_may_have_applied && out_delta != NULL) {
+    out_delta->error_evidence = WYL_FACT_COMMIT_MAY_HAVE_APPLIED;
   }
   return rc;
 }
@@ -3446,21 +3467,39 @@ wyl_fact_store_update_graph_batches_delta (wyl_fact_store_t *store,
   if (rc == WYRELOG_E_OK)
     rc = validate_store_scope_unlocked (store, first->tenant_id,
             first->graph_id, FALSE);
+  if (rc != WYRELOG_E_OK) {
+    wyl_fact_store_connection_session_end (&session);
+    return rc;
+  }
   gsize n_existing = 0;
+  gsize n_absent = 0;
   gint64 stored_rows_total = 0;
   gint64 stored_bytes_total = 0;
-  for (gsize i = 0; rc == WYRELOG_E_OK && i < n_parts; i++) {
+  for (gsize i = 0; i < n_parts; i++) {
     gboolean exists = FALSE;
+    gboolean exact_absent = FALSE;
     gint64 stored_rows = 0;
     gint64 stored_bytes = 0;
-    rc = existing_batch_matches_unlocked (store, parts[i].batch, hashes[i],
-            &exists, &stored_rows, &stored_bytes);
-    if (rc == WYRELOG_E_OK && exists) {
+    wyrelog_error_t part_rc = existing_batch_matches_unlocked (store,
+            parts[i].batch, hashes[i], &exists, &stored_rows, &stored_bytes,
+            &exact_absent);
+    if (exact_absent)
+      n_absent++;
+    if (part_rc != WYRELOG_E_OK) {
+      if (rc == WYRELOG_E_OK)
+        rc = part_rc;
+      /* A verified collision rules out this part. Still verify later
+       * parts before an earlier reservation can be released. */
+      if (!exact_absent)
+        break;
+    } else if (exists) {
       n_existing++;
       stored_rows_total += stored_rows;
       stored_bytes_total += stored_bytes;
     }
   }
+  if (out_delta != NULL && n_absent == n_parts)
+    out_delta->error_evidence = WYL_FACT_COMMIT_BATCH_ABSENT;
   if (rc == WYRELOG_E_OK && n_existing == n_parts) {
     /* Every part is stored as offered: the whole update replays, reporting
      * what it consumed (#1013). */
@@ -3472,9 +3511,8 @@ wyl_fact_store_update_graph_batches_delta (wyl_fact_store_t *store,
     wyl_fact_store_connection_session_end (&session);
     return WYRELOG_E_OK;
   }
-  /* Otherwise no part is stored: a stored part's hash binds the whole
-   * member list, so a part whose identifiers are stored either matched above
-   * together with every other part or refused with WYRELOG_E_POLICY. */
+  /* A matching part's hash binds the whole member list. Only a complete
+   * match replays; an incomplete match does not justify releasing quota. */
   if (rc != WYRELOG_E_OK) {
     wyl_fact_store_connection_session_end (&session);
     return rc;
@@ -3520,14 +3558,15 @@ wyl_fact_store_update_graph_batches_delta (wyl_fact_store_t *store,
     rc = WYRELOG_E_IO;
 #endif
   rc = wyl_fact_store_transaction_finish (&transaction, rc);
+  const gboolean commit_may_have_applied = rc == WYRELOG_E_OK
+      || transaction.commit_outcome_unknown;
   wyl_fact_store_connection_session_end (&session);
 #if defined(WYL_HAS_SECURE_DUCKDB_BRIDGE)
   /* Settled from the observation in every case.  A failure with no COMMIT
    * issued is a definite non-commit for the fallback cancel; a COMMIT whose
    * outcome is unknown (#1499) or that succeeded is not (#1523). */
   wyrelog_error_t physical_rc = fact_store_physical_quota_finish (store, first,
-          &physical_admission, rc != WYRELOG_E_OK
-          && !transaction.commit_outcome_unknown);
+          &physical_admission, !commit_may_have_applied);
   if (rc == WYRELOG_E_OK && physical_rc != WYRELOG_E_OK)
     rc = physical_rc;
   g_clear_pointer (&physical_admission.reservation_evidence,
@@ -3540,7 +3579,10 @@ wyl_fact_store_update_graph_batches_delta (wyl_fact_store_t *store,
       out_delta->inserted = TRUE;
       out_delta->committed_row_delta = total_rows;
       out_delta->logical_byte_delta = total_bytes;
+      out_delta->error_evidence = WYL_FACT_COMMIT_UNVERIFIED;
     }
+  } else if (commit_may_have_applied && out_delta != NULL) {
+    out_delta->error_evidence = WYL_FACT_COMMIT_MAY_HAVE_APPLIED;
   }
   return rc;
 }
@@ -3889,7 +3931,7 @@ wyl_fact_store_retract_by_batch_id (wyl_fact_store_t *store,
   }
 
   rc = existing_batch_matches_unlocked (store, &batch_meta, content_hash,
-          &existing, NULL, NULL);
+          &existing, NULL, NULL, NULL);
   if (rc != WYRELOG_E_OK)
     goto unlock_return;
   if (existing) {

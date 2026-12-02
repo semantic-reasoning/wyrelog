@@ -64,12 +64,21 @@ G_BEGIN_DECLS;
  * Reading inserted == TRUE as "something was retracted" is therefore wrong;
  * it means "a row was written".
  */
+/* Evidence about the exact batch when submission returned an error. */
+typedef enum
+{
+  WYL_FACT_COMMIT_UNVERIFIED = 0,
+  WYL_FACT_COMMIT_BATCH_ABSENT,
+  WYL_FACT_COMMIT_MAY_HAVE_APPLIED,
+} WylFactCommitErrorEvidence;
+
 typedef struct
 {
   gboolean inserted;
   gint64 committed_row_delta;
   gint64 logical_byte_delta;
   gboolean quota_exceeded;
+  WylFactCommitErrorEvidence error_evidence;
 } wyl_fact_commit_delta_t;
 
 /*
@@ -94,15 +103,18 @@ typedef enum
    * and the engine catches up when the graph is unsealed.  Appended so the
    * existing values keep their numbers. */
   WYL_FACT_MUTATION_COMMITTED_BARRIER,
+  /* The store returned an error after a known or possible COMMIT. A retry
+   * must consult the stored batch before publishing or releasing quota. */
+  WYL_FACT_MUTATION_COMMIT_UNCONFIRMED,
 } wyl_fact_mutation_class_t;
 
 /*
  * Full mutation outcome assembled at the orchestration layer.
  *
  * Invariants:
- *   - mutation_class == PRECOMMIT_FAILED implies delta is zero-valued and
- *     every engine field below is unset (engine_queryable FALSE,
- *     engine_generation 0, no reconciliation need);
+ *   - PRECOMMIT_FAILED and COMMIT_UNCONFIRMED carry no cost or engine
+ *     state. On these errors delta may carry quota refusal or evidence about
+ *     the batch, including whether this attempt may have committed;
  *   - the degraded_class, engine_queryable, and engine_generation fields are a
  *     projection of the graph's WylFactGraphRuntimeStatus and are meaningful
  *     only when mutation_class == COMMITTED_DEGRADED (degraded_class) or when
@@ -139,6 +151,7 @@ wyl_fact_commit_delta_init (wyl_fact_commit_delta_t *delta)
     delta->committed_row_delta = 0;
     delta->logical_byte_delta = 0;
     delta->quota_exceeded = FALSE;
+    delta->error_evidence = WYL_FACT_COMMIT_UNVERIFIED;
   }
 }
 
@@ -176,6 +189,8 @@ wyl_fact_mutation_class_name (wyl_fact_mutation_class_t mutation_class)
       return "committed_degraded";
     case WYL_FACT_MUTATION_COMMITTED_BARRIER:
       return "committed_barrier";
+    case WYL_FACT_MUTATION_COMMIT_UNCONFIRMED:
+      return "commit_unconfirmed";
   }
   return "unknown";
 }

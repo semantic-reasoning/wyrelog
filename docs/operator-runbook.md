@@ -3272,10 +3272,11 @@ with HTTP `429` and a JSON body of the form
 A refusal commits nothing: no graph artifacts (`graph_count`), no schema row
 (`schema_count`), no batch and no logical operation (`write_rate`,
 `concurrent_opens`), and no store commit (`logical_bytes`, `physical_bytes`). A
-write refused by `write_rate` consumes no token. A refusal at commit
-(`physical_bytes`, or a store error) leaves the request's logical operation
-`cancelled` and visible in `/facts/quota/operation-status`; the identical retry
-reopens it.
+write refused by `write_rate` consumes no token. A definite non-commit,
+such as a `physical_bytes` refusal, can leave the logical operation
+`cancelled` and visible in `/facts/quota/operation-status`. A store error
+after a possible commit leaves the operation `pending` for the same-key
+retry.
 
 ### Per-dimension notes
 
@@ -3411,20 +3412,28 @@ request converges the operation without repeating the digest: while the
 operation is `pending`, the retry deduplicates the batch, settles the
 reservation, and answers `200` with `duplicate`.
 
-A mutation refused at commit, for example by a `physical_bytes` `429`, a `409
-fact_batch_conflict`, or a store error, cancels its logical reservation and
-leaves the operation `cancelled`. The identical request later reopens that
-reservation under the same limit check and, once the cause has cleared, commits
-and settles it, so the retry answers `200` and is charged exactly once; a cause
-that has not cleared refuses and cancels it again, and if the reservation no
-longer fits, the retry answers `429` for `logical_bytes` and commits nothing.
+When the daemon knows a mutation did not commit, it can cancel its logical
+reservation. An identical retry reopens a cancelled reservation under the
+current limit. If it no longer fits, the retry answers `429` for
+`logical_bytes`.
+
+A store error can return `500` after DuckDB may have committed. The logical
+reservation stays `pending` and holds its rows and bytes against the limit.
+An identical retry uses that reservation. If it finds the batch, it settles
+the stored cost. If it confirms the batch is absent, it can commit and settle
+on the same reservation. If a retry fails before it can establish whether
+the earlier batch exists, it keeps the reservation pending. A conflict
+with another operation's batch can release the reservation when the
+lookup proves the exact batch or every part of the update is absent.
+Operations already cancelled by older versions still go through quota
+admission on retry.
 
 Convergence of a logical operation is retry-driven. There is no startup sweep
 of pending logical operations and no route or command that cancels one. If
 the daemon stops between the reservation and its settlement, the pending row
-keeps charging `pending_rows` and `pending_bytes` until the identical request
-is retried; the operator remedy is to retry that request, or to raise the
-limit. This fails closed and does not weaken enforcement.
+keeps charging `pending_rows` and `pending_bytes`. Retry the identical request
+to settle or release the reservation. Raising the limit can provide headroom
+for other writes while the reservation remains pending.
 
 ### Inspecting one operation
 

@@ -2153,6 +2153,207 @@ count_graph_update_audit (WylHandle *handle, const gchar *batch_id)
 }
 #endif
 
+#ifdef WYL_HAS_SECURE_DUCKDB_BRIDGE
+typedef enum
+{
+  QUOTA_DURABLE_COMMIT_ERROR,
+  QUOTA_REVERTED_COMMIT_ERROR,
+  QUOTA_PRECOMMIT_ERROR,
+  QUOTA_UNVERIFIED_RETRY_ERROR,
+} LogicalQuotaCommitFault;
+
+static wyrelog_error_t
+arm_logical_quota_commit_fault (wyl_fact_store_t *store, gpointer data)
+{
+  LogicalQuotaCommitFault fault = GPOINTER_TO_INT (data);
+  if (fault == QUOTA_UNVERIFIED_RETRY_ERROR)
+    return WYRELOG_E_IO;
+  if (fault == QUOTA_PRECOMMIT_ERROR) {
+    wyl_fact_store_set_batch_fault_once_for_test (store,
+        WYL_FACT_STORE_BATCH_FAULT_BEFORE_COMMIT);
+    return WYRELOG_E_OK;
+  }
+  if (fault == QUOTA_REVERTED_COMMIT_ERROR) {
+    g_assert_cmpint (wyl_fact_store_test_exec_sql (store,
+        "SET debug_force_commit_failure=true"), ==, WYRELOG_E_OK);
+    return WYRELOG_E_OK;
+  }
+  const gchar *settings[] = {
+    "SET auto_checkpoint_skip_wal_threshold=9999999999",
+    "SET wal_autocheckpoint_entries=1",
+    "SET debug_checkpoint_abort='before_header'",
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (settings); i++)
+    g_assert_cmpint (wyl_fact_store_test_exec_sql (store, settings[i]), ==,
+        WYRELOG_E_OK);
+  return WYRELOG_E_OK;
+}
+
+static void
+check_logical_quota_after_commit_error (wyl_policy_store_t *store,
+    SoupServer *server, SoupSession *session, const gchar *base_url,
+    const gchar *token, const gchar *root, gboolean multipart, gboolean durable)
+{
+  const gchar *id = durable
+      ? (multipart ? "quota-durable-update" : "quota-durable-append")
+      : (multipart ? "quota-reverted-update" : "quota-reverted-append");
+  const gchar *route = multipart ? "/facts/__wr_default/gupd:update"
+      : "/facts/__wr_default/gupd/kv:append";
+  const gchar *payload = multipart
+      ? "assert\tkv\t1\tq\t1\nassert\tst\t1\tq\t2\n" : "q\t1\n";
+  const guint64 rows = multipart ? 2 : 1;
+  const guint64 bytes = rows * 2;
+  const gchar *failure = multipart ? "fact_update_failed" : "fact_append_failed";
+  g_autofree gchar *query = multipart ? gupd_graph_query (id)
+      : gupd_relation_query (id);
+  g_autofree gchar *sql = g_strdup_printf (
+    "SELECT batch_id || ':' || CAST(row_count AS VARCHAR) || ':' || "
+    "CAST(logical_bytes AS VARCHAR) FROM fact_batches "
+    "WHERE batch_id IN ('%s', '%s#kv', '%s#st') ORDER BY batch_id;",
+    id, id, id);
+  g_autofree gchar *expected = multipart ? g_strdup_printf ("%s#kv:1:2,%s#st:1:2",
+          id, id) : g_strdup_printf ("%s:1:2", id);
+  WylPolicyFactLogicalQuotaStatus before = { 0 }, after = { 0 };
+  g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+      WYL_TENANT_DEFAULT, &before), ==, WYRELOG_E_OK);
+  wyl_daemon_http_set_next_fact_store_setup_for_test (server,
+      arm_logical_quota_commit_fault, GINT_TO_POINTER (durable
+          ? QUOTA_DURABLE_COMMIT_ERROR : QUOTA_REVERTED_COMMIT_ERROR));
+  tsv_post (session, base_url, token, route, query, payload, strlen (payload),
+      500, failure);
+  g_autofree gchar *observed = graph_store_rows (root, "gupd", &gupd_kv_schema,
+          sql);
+  g_assert_cmpstr (observed, ==, durable ? expected : "");
+  g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+      WYL_TENANT_DEFAULT, &after), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (after.committed_rows, ==, before.committed_rows);
+  g_assert_cmpuint (after.committed_bytes, ==, before.committed_bytes);
+  g_assert_cmpuint (after.pending_rows, ==, before.pending_rows + rows);
+  g_assert_cmpuint (after.pending_bytes, ==, before.pending_bytes + bytes);
+
+  if (durable) {
+    /* A cancelled operation cannot be readmitted under these limits. */
+    const WylPolicyFactLogicalQuotaConfig tight = {
+      .has_limit = TRUE,
+      .logical_row_limit = before.committed_rows,
+      .logical_byte_limit = before.committed_bytes,
+    };
+    g_assert_cmpint (wyl_policy_store_set_fact_logical_quota (store,
+        WYL_TENANT_DEFAULT, &tight), ==, WYRELOG_E_OK);
+    /* This retry fails without inspecting the batch. Its error cannot
+     * establish that the earlier request did not commit. */
+    wyl_daemon_http_set_next_fact_store_setup_for_test (server,
+        arm_logical_quota_commit_fault,
+        GINT_TO_POINTER (QUOTA_UNVERIFIED_RETRY_ERROR));
+    tsv_post (session, base_url, token, route, query, payload, strlen (payload),
+        500, failure);
+    g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+        WYL_TENANT_DEFAULT, &after), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (after.pending_rows, ==, before.pending_rows + rows);
+    g_assert_cmpuint (after.pending_bytes, ==, before.pending_bytes + bytes);
+  } else if (multipart) {
+    /* This retry verifies every part is absent and then fails before COMMIT.
+     * It can release the reservation. */
+    wyl_daemon_http_set_next_fact_store_setup_for_test (server,
+        arm_logical_quota_commit_fault, GINT_TO_POINTER (QUOTA_PRECOMMIT_ERROR));
+    tsv_post (session, base_url, token, route, query, payload, strlen (payload),
+        500, failure);
+    g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+        WYL_TENANT_DEFAULT, &after), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (after.pending_rows, ==, before.pending_rows);
+    g_assert_cmpuint (after.pending_bytes, ==, before.pending_bytes);
+  }
+
+  for (guint replay = 0; replay < 2; replay++) {
+    tsv_post (session, base_url, token, route, query, payload, strlen (payload),
+        200, durable || replay > 0 ? "\"inserted\":false" : "\"inserted\":true");
+    g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+        WYL_TENANT_DEFAULT, &after), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (after.committed_rows, ==, before.committed_rows + rows);
+    g_assert_cmpuint (after.committed_bytes, ==, before.committed_bytes + bytes);
+    g_assert_cmpuint (after.pending_rows, ==, before.pending_rows);
+    g_assert_cmpuint (after.pending_bytes, ==, before.pending_bytes);
+  }
+  g_clear_pointer (&observed, g_free);
+  observed = graph_store_rows (root, "gupd", &gupd_kv_schema, sql);
+  g_assert_cmpstr (observed, ==, expected);
+
+  const WylPolicyFactLogicalQuotaConfig restored = {
+    .has_limit = before.has_limit,
+    .logical_row_limit = before.logical_row_limit,
+    .logical_byte_limit = before.logical_byte_limit,
+  };
+  g_assert_cmpint (wyl_policy_store_set_fact_logical_quota (store,
+      WYL_TENANT_DEFAULT, &restored), ==, WYRELOG_E_OK);
+}
+
+static void
+check_logical_quota_commit_conflict (wyl_policy_store_t *store,
+    SoupServer *server, SoupSession *session, const gchar *base_url,
+    const gchar *token, gboolean multipart, gboolean shared_identifiers)
+{
+  g_autofree gchar *id = g_strdup_printf ("quota-conflict-%s-%s",
+          multipart ? "update" : "append", shared_identifiers ? "shared" : "split");
+  g_autofree gchar *member_id = g_strconcat (id, "%23kv", NULL);
+  const gchar *append = "/facts/__wr_default/gupd/kv:append";
+  const gchar *update = "/facts/__wr_default/gupd:update";
+  const gchar *route = multipart ? update : append;
+  const gchar *payload = multipart
+      ? "assert\tkv\t1\tr\t1\nassert\tst\t1\tr\t2\n" : "r\t1\n";
+  g_autofree gchar *query = multipart ? gupd_graph_query (id)
+      : gupd_relation_query (shared_identifiers ? member_id : id);
+  WylPolicyFactLogicalQuotaStatus before = { 0 }, after = { 0 };
+  g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+      WYL_TENANT_DEFAULT, &before), ==, WYRELOG_E_OK);
+  wyl_daemon_http_set_next_fact_store_setup_for_test (server,
+      arm_logical_quota_commit_fault, GINT_TO_POINTER (QUOTA_REVERTED_COMMIT_ERROR));
+  tsv_post (session, base_url, token, route, query, payload, strlen (payload),
+      500, multipart ? "fact_update_failed" : "fact_append_failed");
+  g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+      WYL_TENANT_DEFAULT, &after), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (after.pending_rows, ==, before.pending_rows + (multipart ? 2 : 1));
+
+  const gchar *other_payload = "c\t5\n";
+  if (shared_identifiers) {
+    /* A single write and an update member can share both identifiers while
+     * their original HTTP request IDs differ. Test both origins. */
+    g_autofree gchar *other_query = multipart ? gupd_relation_query (member_id)
+        : gupd_graph_query (id);
+    const gchar *other_route = multipart ? append : update;
+    if (!multipart)
+      other_payload = "assert\tkv\t1\tc\t5\n";
+    tsv_post (session, base_url, token, other_route, other_query, other_payload,
+        strlen (other_payload), 200, "\"inserted\":true");
+  } else {
+    g_autofree gchar *other_query = g_strdup_printf (
+      "tenant=%s&namespace=shop&schema_version=1&batch_id=%s&"
+      "idempotency_key=%s-other&%s", WYL_TENANT_DEFAULT,
+      multipart ? member_id : id, id, FACT_GUARD);
+    tsv_post (session, base_url, token, append, other_query, other_payload,
+        strlen (other_payload), 200, "\"inserted\":true");
+  }
+  const gboolean split_member_identifiers = multipart && !shared_identifiers;
+  if (split_member_identifiers) {
+    /* A second write claims that member's key under a different batch ID.
+     * The two lookup hits exclude an exact match on both identifiers. */
+    g_autofree gchar *other_key_query = g_strdup_printf (
+      "tenant=%s&namespace=shop&schema_version=1&batch_id=%s-other&"
+      "idempotency_key=%s%%23kv&%s", WYL_TENANT_DEFAULT, id, id, FACT_GUARD);
+    tsv_post (session, base_url, token, append, other_key_query, other_payload,
+        strlen (other_payload), 200, "\"inserted\":true");
+  }
+  tsv_post (session, base_url, token, route, query, payload, strlen (payload),
+      409, "fact_batch_conflict");
+  g_assert_cmpint (wyl_policy_store_get_fact_logical_quota_status (store,
+      WYL_TENANT_DEFAULT, &after), ==, WYRELOG_E_OK);
+  const guint64 other_rows = split_member_identifiers ? 2 : 1;
+  g_assert_cmpuint (after.committed_rows, ==, before.committed_rows + other_rows);
+  g_assert_cmpuint (after.committed_bytes, ==, before.committed_bytes + 2 * other_rows);
+  g_assert_cmpuint (after.pending_rows, ==, before.pending_rows);
+  g_assert_cmpuint (after.pending_bytes, ==, before.pending_bytes);
+}
+#endif
+
 /* #1393: POST /facts/{tenant}/{graph}:update retracts and asserts rows of
  * several relations of one graph in one commit.  Each body row carries its
  * op, its relation and that relation's schema version before the relation's
@@ -2163,8 +2364,9 @@ count_graph_update_audit (WylHandle *handle, const gchar *batch_id)
  * relation.  The logical quota is charged for every row of every relation
  * before the commit. */
 static void
-check_fact_graph_update_route (WylHandle *handle, SoupSession *session,
-    const gchar *base_url, const gchar *token, const gchar *root)
+check_fact_graph_update_route (WylHandle *handle, SoupServer *server,
+    SoupSession *session, const gchar *base_url, const gchar *token,
+    const gchar *root)
 {
   const gchar *create = "tenant=__wr_default&graph=gupd&" FACT_GUARD;
   tsv_post (session, base_url, token, "/graphs/create", create, "", 0,
@@ -2334,6 +2536,21 @@ check_fact_graph_update_route (WylHandle *handle, SoupSession *session,
   };
   g_assert_cmpint (wyl_policy_store_set_fact_logical_quota (store,
       WYL_TENANT_DEFAULT, &restore), ==, WYRELOG_E_OK);
+
+#ifdef WYL_HAS_SECURE_DUCKDB_BRIDGE
+  for (guint multipart = 0; multipart < 2; multipart++) {
+    check_logical_quota_after_commit_error (store, server, session, base_url,
+        token, root, multipart, TRUE);
+    check_logical_quota_after_commit_error (store, server, session, base_url,
+        token, root, multipart, FALSE);
+    check_logical_quota_commit_conflict (store, server, session, base_url,
+        token, multipart, FALSE);
+    check_logical_quota_commit_conflict (store, server, session, base_url,
+        token, multipart, TRUE);
+  }
+#else
+  (void) server;
+#endif
 
   /* A sealed graph refuses the graph-level update as it refuses any write. */
   g_autofree gchar *seal_query = g_strdup_printf ("tenant=%s&graph=gupd&%s",
@@ -4657,8 +4874,8 @@ check_fact_http_contract (WylHandle *handle, SoupServer *server,
   if (rc != 0)
     return rc;
   check_fact_update_route (handle, session, base_url, admin_token, fact_root);
-  check_fact_graph_update_route (handle, session, base_url, admin_token,
-      fact_root);
+  check_fact_graph_update_route (handle, server, session, base_url,
+      admin_token, fact_root);
 
   g_clear_pointer (&body, g_free);
   g_autofree gchar *seal_query = g_strdup_printf ("tenant=%s&graph=orders&%s",

@@ -1903,6 +1903,8 @@ test_physical_quota_settle_busy (gconstpointer data)
     g_assert_cmpuint (status.committed_bytes, ==, (guint64) graph_charge (fx.policy_store));
     g_assert_cmpuint (status.reconciling_bytes, ==, 0);
     if (exhausted) {
+      g_assert_cmpint (delta.error_evidence, ==,
+          WYL_FACT_COMMIT_MAY_HAVE_APPLIED);
       g_assert_cmpuint (status.pending_bytes, >, 0);
       g_assert_cmpint (delta.committed_row_delta, ==, 0);
       g_assert_cmpint (delta.logical_byte_delta, ==, 0);
