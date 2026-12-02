@@ -4184,16 +4184,24 @@ wyrelog_error_t wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
     const gchar *graph_id, GBytes *evidence,
     WylPolicyOfflineRestoreStoreResult *out_result);
 
+/* The finalize and promote callbacks prove file shape only. */
+typedef wyrelog_error_t (*WylPolicyTenantRestoreSelectionEffectFunc)
+  (GBytes *canonical_journal, gpointer user_data);
+
 /* Select every bound replacement in one fenced policy transaction. The
  * callback proves the complete dual-companion filesystem vector under the
  * caller's root writer lease and all-graph quiescence; it must not mutate
- * files or reenter the policy store. */
-typedef wyrelog_error_t (*WylPolicyTenantRestoreSelectionEffectFunc)
-  (GBytes *canonical_journal, gpointer user_data);
+ * files or reenter the policy store. Its rows are
+ * WylPolicyTenantRestoreReplacementRow in journal graph order, read inside
+ * this transaction; each selected provisioning row carries its replacement
+ * row's evidence. On macOS a replacement without evidence is refused before
+ * the callback. */
+typedef wyrelog_error_t (*WylPolicyTenantRestoreSelectEffectFunc)
+  (GBytes *canonical_journal, const GPtrArray *rows, gpointer user_data);
 wyrelog_error_t wyl_policy_store_tenant_restore_select_with_effect
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal,
-    WylPolicyTenantRestoreSelectionEffectFunc effect, gpointer effect_data,
+    WylPolicyTenantRestoreSelectEffectFunc effect, gpointer effect_data,
     WylPolicyOfflineRestoreStoreResult *out_result,
     WylPolicyOfflineRestoreRecord **out_committed);
 

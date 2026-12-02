@@ -13565,7 +13565,12 @@ tenant_selected_provisioning_valid (sqlite3 *db,
           "AND g.store_uuid=?5 AND g.lifecycle_state='sealed' AND g.sealed=1 "
           "AND g.lifecycle_generation=?7 AND g.reconciliation_generation=?8 "
           "AND t.lifecycle_state='sealed' AND t.sealed=1 "
-          "AND t.lifecycle_generation=?9 AND t.reconciliation_generation=?10) "
+          "AND t.lifecycle_generation=?9 AND t.reconciliation_generation=?10 "
+          "AND p.darwin_operation_evidence IS (SELECT "
+          "r.darwin_operation_evidence FROM "
+          "main.fact_tenant_restore_replacements AS r WHERE "
+          "r.restore_operation_uuid=?1 AND r.graph_id=?3 "
+          "AND r.replacement_uuid=?4)) "
           "AND NOT EXISTS(SELECT 1 FROM main.fact_graph_provisioning "
           "WHERE op_uuid=?11);", &stmt);
   g_autofree gchar *basename = g_strdup_printf ("provision-%s.sqlite",
@@ -46114,7 +46119,8 @@ wyl_policy_store_tenant_restore_companion_sync_with_effect
       || expected_journal->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT
       || graph_id == NULL || effect == NULL || out_result == NULL)
     return WYRELOG_E_INVALID;
-  WylPolicyStoreCoordinatorFence fence = WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
+  WylPolicyStoreCoordinatorFence fence =
+      WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
   wyrelog_error_t rc = wyl_policy_store_coordinator_fence_acquire (store,
           &fence);
   if (rc != WYRELOG_E_OK)
@@ -46136,6 +46142,15 @@ wyl_policy_store_tenant_restore_companion_sync_with_effect
           &selected_index);
   if (rc == WYRELOG_E_OK && exact)
     rc = tenant_restore_replacement_rows_locked (store->db, &journal, &rows);
+#ifdef __APPLE__
+  /* A macOS replacement must already carry the setter's evidence before it
+   * advances, and a synced row without it cannot be selected. Refuse before
+   * the effect, on replay too. */
+  if (rc == WYRELOG_E_OK && exact
+      && ((const WylPolicyTenantRestoreReplacementRow *) g_ptr_array_index
+        (rows, selected_index))->darwin_operation_evidence == NULL)
+    rc = WYRELOG_E_POLICY;
+#endif
   if (rc == WYRELOG_E_OK && exact)
     rc = effect (current->journal_blob, rows, selected_index, effect_data);
   g_clear_pointer (&active_uuids, g_ptr_array_unref);
@@ -46509,8 +46524,14 @@ tenant_restore_select_row_locked (sqlite3 *db,
           "INSERT INTO main.fact_graph_provisioning("
           "op_uuid,tenant_id,graph_id,store_uuid,stage_basename,"
           "expected_lifecycle_generation,expected_reconciliation_generation,"
-          "phase,attempt,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,"
-          "?6,?7,'restore_selected',0,unixepoch(),unixepoch());", &stmt);
+          "phase,attempt,created_at,updated_at,darwin_operation_evidence) "
+          "VALUES(?1,?2,?3,?4,?5,?6,?7,'restore_selected',0,unixepoch(),"
+          "unixepoch(),(SELECT r.darwin_operation_evidence FROM "
+          "main.fact_tenant_restore_replacements AS r WHERE "
+          "r.restore_operation_uuid=?8 AND r.graph_id=?3 "
+          "AND r.replacement_uuid=?1 AND r.phase='companion_synced'));",
+          &stmt);
+  /* Carry the replacement row's evidence in SQL, never a caller copy. */
   g_autofree gchar *basename = g_strdup_printf ("provision-%s.sqlite",
           graph->replacement_provisioning_uuid);
   if (rc == WYRELOG_E_OK
@@ -46523,7 +46544,8 @@ tenant_restore_select_row_locked (sqlite3 *db,
       || sqlite3_bind_int64 (stmt, 6,
       graph->destination_lifecycle_generation) != SQLITE_OK
       || sqlite3_bind_int64 (stmt, 7,
-      graph->destination_reconciliation_generation) != SQLITE_OK))
+      graph->destination_reconciliation_generation) != SQLITE_OK
+      || bind_text (stmt, 8, journal->operation_uuid) != WYRELOG_E_OK))
     rc = WYRELOG_E_IO;
   if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
     rc = graph_authority_sqlite_error (sqlite3_extended_errcode (db));
@@ -46586,7 +46608,7 @@ wyrelog_error_t
 wyl_policy_store_tenant_restore_select_with_effect
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal,
-    WylPolicyTenantRestoreSelectionEffectFunc effect, gpointer effect_data,
+    WylPolicyTenantRestoreSelectEffectFunc effect, gpointer effect_data,
     WylPolicyOfflineRestoreStoreResult *out_result,
     WylPolicyOfflineRestoreRecord **out_committed)
 {
@@ -46598,7 +46620,8 @@ wyl_policy_store_tenant_restore_select_with_effect
       || expected_journal->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT
       || effect == NULL || out_result == NULL || out_committed == NULL)
     return WYRELOG_E_INVALID;
-  WylPolicyStoreCoordinatorFence fence = WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
+  WylPolicyStoreCoordinatorFence fence =
+      WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
   wyrelog_error_t rc = wyl_policy_store_coordinator_fence_acquire (store,
           &fence);
   if (rc != WYRELOG_E_OK)
@@ -46682,8 +46705,21 @@ wyl_policy_store_tenant_restore_select_with_effect
       || sqlite3_column_int (count, 0) != (int) journal.graphs->len))
     rc = count_step == SQLITE_ROW ? WYRELOG_E_POLICY : WYRELOG_E_IO;
   sqlite3_finalize (count);
+  g_autoptr (GPtrArray) rows = NULL;
   if (rc == WYRELOG_E_OK && exact)
-    rc = effect (current->journal_blob, effect_data);
+    rc = tenant_restore_replacement_rows_locked (store->db, &journal, &rows);
+#ifdef __APPLE__
+  /* A macOS ACTIVE row without evidence cannot be opened again, and no
+   * later transition can add it. Refuse before the effect or any write. */
+  for (guint i = 0; rc == WYRELOG_E_OK && exact && i < rows->len; i++) {
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index (rows, i);
+    if (row->darwin_operation_evidence == NULL)
+      rc = WYRELOG_E_POLICY;
+  }
+#endif
+  if (rc == WYRELOG_E_OK && exact)
+    rc = effect (current->journal_blob, rows, effect_data);
   g_clear_pointer (&old_uuids, g_ptr_array_unref);
   if (rc == WYRELOG_E_OK && exact)
     rc = tenant_restore_bind_authority_locked (store, &journal,

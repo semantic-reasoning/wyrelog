@@ -2693,9 +2693,29 @@ tenant_evidence_policy (void)
 typedef struct
 {
   GBytes *canonical_journal;
+  guint selected_index;
+  const gchar *alpha_phase;
   GBytes *alpha_evidence;
+  const gchar *zeta_phase;
+  GBytes *zeta_evidence;
   guint calls;
 } CompanionRowsProbe;
+
+static void
+assert_companion_row (const GPtrArray *rows, guint index,
+    const gchar *graph_id, const gchar *phase, GBytes *evidence)
+{
+  const WylPolicyTenantRestoreReplacementRow *row =
+      g_ptr_array_index ((GPtrArray *) rows, index);
+  g_assert_cmpstr (row->graph_id, ==, graph_id);
+  g_assert_cmpstr (row->phase, ==, phase);
+  if (evidence == NULL)
+    g_assert_null (row->darwin_operation_evidence);
+  else {
+    g_assert_nonnull (row->darwin_operation_evidence);
+    g_assert_true (g_bytes_equal (row->darwin_operation_evidence, evidence));
+  }
+}
 
 /* The companion effect sees the store's rows, evidence included, in journal
  * graph order inside the companion transaction. */
@@ -2706,24 +2726,19 @@ companion_rows_probe (GBytes *canonical_journal, const GPtrArray *rows,
   CompanionRowsProbe *probe = user_data;
   probe->calls++;
   g_assert_true (g_bytes_equal (canonical_journal, probe->canonical_journal));
-  g_assert_cmpuint (selected_index, ==, 0);
+  g_assert_cmpuint (selected_index, ==, probe->selected_index);
   g_assert_nonnull (rows);
   g_assert_cmpuint (rows->len, ==, 2);
-  const WylPolicyTenantRestoreReplacementRow *alpha =
-      g_ptr_array_index ((GPtrArray *) rows, 0);
-  const WylPolicyTenantRestoreReplacementRow *zeta =
-      g_ptr_array_index ((GPtrArray *) rows, 1);
-  g_assert_cmpstr (alpha->graph_id, ==, "alpha");
-  g_assert_cmpstr (alpha->phase, ==, "reserved");
-  g_assert_nonnull (alpha->darwin_operation_evidence);
-  g_assert_true (g_bytes_equal (alpha->darwin_operation_evidence,
-      probe->alpha_evidence));
-  g_assert_cmpstr (zeta->graph_id, ==, "zeta");
-  g_assert_cmpstr (zeta->phase, ==, "reserved");
-  g_assert_null (zeta->darwin_operation_evidence);
+  assert_companion_row (rows, 0, "alpha", probe->alpha_phase,
+      probe->alpha_evidence);
+  assert_companion_row (rows, 1, "zeta", probe->zeta_phase,
+      probe->zeta_evidence);
   return WYRELOG_E_OK;
 }
 
+/* Two companion steps.  The first syncs alpha while only alpha carries
+ * evidence; the second syncs zeta once it has its own, while the already
+ * synced alpha still carries its bytes. */
 static void
 tenant_evidence_companion_rows (void)
 {
@@ -2732,13 +2747,16 @@ tenant_evidence_companion_rows (void)
   reserved_tenant_fixture ("reserved", NULL, "reserved", NULL, &store,
       &record);
   g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (GBytes) zeta = tenant_evidence (0x2e, 56);
   WylPolicyOfflineRestoreStoreResult result = 0;
   g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
         (store, record, "alpha", alpha, &result), ==, WYRELOG_E_OK);
   g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
   CompanionRowsProbe probe = {
     .canonical_journal = record->journal_blob,
-    .alpha_evidence = alpha,
+    .selected_index = 0,
+    .alpha_phase = "reserved", .alpha_evidence = alpha,
+    .zeta_phase = "reserved", .zeta_evidence = NULL,
   };
   g_assert_cmpint (wyl_policy_store_tenant_restore_companion_sync_with_effect
         (store, record, "alpha", companion_rows_probe, &probe, &result), ==,
@@ -2748,12 +2766,329 @@ tenant_evidence_companion_rows (void)
   /* The phase change carries the evidence forward unchanged. */
   assert_tenant_rows (store, record, "companion_synced", alpha, "reserved",
       NULL);
+
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+        (store, record, "zeta", zeta, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  probe = (CompanionRowsProbe) {
+    .canonical_journal = record->journal_blob,
+    .selected_index = 1,
+    .alpha_phase = "companion_synced", .alpha_evidence = alpha,
+    .zeta_phase = "reserved", .zeta_evidence = zeta,
+  };
+  g_assert_cmpint (wyl_policy_store_tenant_restore_companion_sync_with_effect
+        (store, record, "zeta", companion_rows_probe, &probe, &result), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpuint (probe.calls, ==, 1);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  assert_tenant_rows (store, record, "companion_synced", alpha,
+      "companion_synced", zeta);
   g_autoptr (GPtrArray) phases = NULL;
   g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_phases_load
         (store, record, &phases), ==, WYRELOG_E_OK);
   g_assert_cmpuint (phases->len, ==, 2);
   g_assert_cmpstr (g_ptr_array_index (phases, 0), ==, "companion_synced");
-  g_assert_cmpstr (g_ptr_array_index (phases, 1), ==, "reserved");
+  g_assert_cmpstr (g_ptr_array_index (phases, 1), ==, "companion_synced");
+  assert_tenant_journal_unchanged (store, record);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+/* The provisioning row selection wrote for one replacement: its phase and
+ * evidence, or NULL phase when there is none. */
+static void
+selected_provisioning (wyl_policy_store_t *store, const gchar *op_uuid,
+    gchar **out_phase, GBytes **out_evidence)
+{
+  sqlite3_stmt *stmt = NULL;
+  *out_phase = NULL;
+  *out_evidence = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (store),
+      "SELECT phase,darwin_operation_evidence FROM fact_graph_provisioning "
+      "WHERE op_uuid=?1;", -1, &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (stmt, 1, op_uuid, -1, SQLITE_STATIC),
+      ==, SQLITE_OK);
+  if (sqlite3_step (stmt) == SQLITE_ROW) {
+    *out_phase = g_strdup ((const gchar *) sqlite3_column_text (stmt, 0));
+    if (sqlite3_column_type (stmt, 1) == SQLITE_BLOB)
+      *out_evidence = g_bytes_new (sqlite3_column_blob (stmt, 1),
+              sqlite3_column_bytes (stmt, 1));
+  }
+  sqlite3_finalize (stmt);
+}
+
+static void
+assert_selected_evidence (wyl_policy_store_t *store, const gchar *op_uuid,
+    GBytes *expected)
+{
+  g_autofree gchar *phase = NULL;
+  g_autoptr (GBytes) evidence = NULL;
+  selected_provisioning (store, op_uuid, &phase, &evidence);
+  g_assert_cmpstr (phase, ==, "restore_selected");
+  if (expected == NULL)
+    g_assert_null (evidence);
+  else {
+    g_assert_nonnull (evidence);
+    g_assert_true (g_bytes_equal (evidence, expected));
+  }
+}
+
+typedef struct
+{
+  GBytes *canonical_journal;
+  GBytes *alpha_evidence;
+  GBytes *zeta_evidence;
+  guint calls;
+} SelectRowsProbe;
+
+static void
+assert_probe_row (const GPtrArray *rows, guint index, const gchar *graph_id,
+    GBytes *evidence)
+{
+  const WylPolicyTenantRestoreReplacementRow *row =
+      g_ptr_array_index ((GPtrArray *) rows, index);
+  g_assert_cmpstr (row->graph_id, ==, graph_id);
+  g_assert_cmpstr (row->phase, ==, "companion_synced");
+  if (evidence == NULL)
+    g_assert_null (row->darwin_operation_evidence);
+  else {
+    g_assert_nonnull (row->darwin_operation_evidence);
+    g_assert_true (g_bytes_equal (row->darwin_operation_evidence, evidence));
+  }
+}
+
+/* The select effect sees the store's companion_synced rows, evidence
+ * included, in journal graph order inside the select transaction. */
+static wyrelog_error_t
+select_rows_probe (GBytes *canonical_journal, const GPtrArray *rows,
+    gpointer user_data)
+{
+  SelectRowsProbe *probe = user_data;
+  probe->calls++;
+  g_assert_true (g_bytes_equal (canonical_journal, probe->canonical_journal));
+  g_assert_nonnull (rows);
+  g_assert_cmpuint (rows->len, ==, 2);
+  assert_probe_row (rows, 0, "alpha", probe->alpha_evidence);
+  assert_probe_row (rows, 1, "zeta", probe->zeta_evidence);
+  return WYRELOG_E_OK;
+}
+
+/* Select both synced replacements of the planted v6 journal. */
+static wyrelog_error_t
+select_synced_fixture (GBytes *alpha, GBytes *zeta,
+    wyl_policy_store_t **out_store, WylPolicyOfflineRestoreRecord **out_record,
+    SelectRowsProbe *probe, WylPolicyOfflineRestoreStoreResult *out_result,
+    WylPolicyOfflineRestoreRecord **out_committed)
+{
+  reserved_tenant_fixture ("companion_synced", alpha, "companion_synced",
+      zeta, out_store, out_record);
+  *probe = (SelectRowsProbe) {
+    .canonical_journal = (*out_record)->journal_blob,
+    .alpha_evidence = alpha,
+    .zeta_evidence = zeta,
+  };
+  return wyl_policy_store_tenant_restore_select_with_effect (*out_store,
+             *out_record, select_rows_probe, probe, out_result,
+             out_committed);
+}
+
+static void
+tenant_evidence_select_carries (void)
+{
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (GBytes) zeta = tenant_evidence (0x2e, 56);
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  WylPolicyOfflineRestoreRecord *committed = NULL;
+  SelectRowsProbe probe;
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  g_assert_cmpint (select_synced_fixture (alpha, zeta, &store, &record,
+      &probe, &result, &committed), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  g_assert_cmpuint (probe.calls, ==, 1);
+  /* Each selected row carries its own replacement's bytes. */
+  assert_selected_evidence (store, PUBLISHED_NEW_ALPHA, alpha);
+  assert_selected_evidence (store, PUBLISHED_NEW_ZETA, zeta);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  WylPolicyOfflineRestoreRecord *begun = NULL;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_selected_finalize_step
+        (store, committed, "alpha",
+      WYL_POLICY_TENANT_RESTORE_SELECTED_FINALIZE_BEGIN, NULL, NULL,
+      &result, &begun), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  wyl_policy_offline_restore_record_free (begun);
+
+  /* The provisioning identity trigger keeps the evidence across a raw
+   * restore_selected -> active UPDATE and refuses any change to it.  This
+   * probes the trigger only, not the promotion code. */
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  g_autofree gchar *update_guard = schema_object_sql (db,
+          "fact_graph_provisioning_update_guard");
+  g_assert_cmpint (sqlite3_exec (db,
+      "DROP TRIGGER fact_graph_provisioning_update_guard;"
+      "UPDATE fact_graph_provisioning SET phase='active' WHERE op_uuid='"
+      PUBLISHED_NEW_ALPHA "';", NULL, NULL, NULL), ==, SQLITE_OK);
+  g_autofree gchar *phase = NULL;
+  g_autoptr (GBytes) evidence = NULL;
+  selected_provisioning (store, PUBLISHED_NEW_ALPHA, &phase, &evidence);
+  g_assert_cmpstr (phase, ==, "active");
+  g_assert_nonnull (evidence);
+  g_assert_true (g_bytes_equal (evidence, alpha));
+  g_assert_cmpint (sqlite3_exec (db,
+      "UPDATE fact_graph_provisioning SET darwin_operation_evidence="
+      "zeroblob(56) WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';", NULL, NULL,
+      NULL) & 0xff, ==, SQLITE_CONSTRAINT);
+  g_assert_cmpstr (sqlite3_errmsg (db), ==,
+      "immutable graph provisioning identity");
+  g_assert_cmpint (sqlite3_exec (db,
+      "UPDATE fact_graph_provisioning SET darwin_operation_evidence=NULL "
+      "WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';", NULL, NULL, NULL) & 0xff,
+      ==, SQLITE_CONSTRAINT);
+  g_assert_cmpstr (sqlite3_errmsg (db), ==,
+      "immutable graph provisioning identity");
+  g_assert_cmpint (sqlite3_exec (db, update_guard, NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  wyl_policy_offline_restore_record_free (committed);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+/* A selected row whose bytes are not exactly its replacement's is refused
+ * at open and by the next tenant step: other bytes, no bytes while the
+ * replacement has some, and bytes while the replacement has none.  The last
+ * is planted by clearing the replacement's evidence after selection, since a
+ * macOS selection never carries an unevidenced row. */
+static void
+tenant_evidence_select_tamper (void)
+{
+  static const gchar *tampers[] = {
+    "UPDATE fact_graph_provisioning SET darwin_operation_evidence="
+    "zeroblob(56) WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';",
+    "UPDATE fact_graph_provisioning SET darwin_operation_evidence=NULL "
+    "WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';",
+    "UPDATE fact_tenant_restore_replacements SET "
+    "darwin_operation_evidence=NULL WHERE graph_id='zeta';",
+  };
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (GBytes) zeta = tenant_evidence (0x2e, 56);
+  for (guint i = 0; i < G_N_ELEMENTS (tampers); i++) {
+    g_autoptr (wyl_policy_store_t) store = NULL;
+    WylPolicyOfflineRestoreRecord *record = NULL;
+    WylPolicyOfflineRestoreRecord *committed = NULL;
+    SelectRowsProbe probe;
+    WylPolicyOfflineRestoreStoreResult result = 0;
+    g_assert_cmpint (select_synced_fixture (alpha, zeta, &store, &record,
+        &probe, &result, &committed), ==, WYRELOG_E_OK);
+    g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+    exec_unguarded (wyl_policy_store_get_db (store), tampers[i]);
+    g_assert_cmpint (wyl_policy_store_create_schema (store), ==,
+        WYRELOG_E_POLICY);
+    WylPolicyOfflineRestoreRecord *begun = NULL;
+    g_assert_cmpint (wyl_policy_store_tenant_restore_selected_finalize_step
+          (store, committed, "alpha",
+        WYL_POLICY_TENANT_RESTORE_SELECTED_FINALIZE_BEGIN, NULL, NULL,
+        &result, &begun), ==, WYRELOG_E_POLICY);
+    g_assert_null (begun);
+    wyl_policy_offline_restore_record_free (committed);
+    wyl_policy_offline_restore_record_free (record);
+  }
+}
+
+static gint
+provisioning_count (wyl_policy_store_t *store, const gchar *phase)
+{
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (store),
+      "SELECT count(*) FROM fact_graph_provisioning WHERE phase=?1;", -1,
+      &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (stmt, 1, phase, -1, SQLITE_STATIC),
+      ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  gint count = sqlite3_column_int (stmt, 0);
+  sqlite3_finalize (stmt);
+  return count;
+}
+
+/* On macOS a selected ACTIVE row without evidence could never be opened, so
+ * selection refuses before its effect and writes nothing; elsewhere the
+ * evidence is optional and selection carries NULL. */
+static void
+tenant_evidence_select_unevidenced (void)
+{
+  g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  WylPolicyOfflineRestoreRecord *committed = NULL;
+  SelectRowsProbe probe;
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  wyrelog_error_t rc = select_synced_fixture (alpha, NULL, &store, &record,
+          &probe, &result, &committed);
+#ifdef __APPLE__
+  g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
+  g_assert_cmpuint (probe.calls, ==, 0);
+  g_assert_null (committed);
+  assert_tenant_journal_unchanged (store, record);
+  g_assert_cmpint (provisioning_count (store, "restore_selected"), ==, 0);
+  g_assert_cmpint (provisioning_count (store, "active"), ==, 2);
+  assert_tenant_rows (store, record, "companion_synced", alpha,
+      "companion_synced", NULL);
+#else
+  g_assert_cmpint (rc, ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  g_assert_cmpuint (probe.calls, ==, 1);
+  assert_selected_evidence (store, PUBLISHED_NEW_ALPHA, alpha);
+  assert_selected_evidence (store, PUBLISHED_NEW_ZETA, NULL);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+#endif
+  wyl_policy_offline_restore_record_free (committed);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+static wyrelog_error_t
+companion_count_probe (GBytes *canonical_journal, const GPtrArray *rows,
+    guint selected_index, gpointer user_data)
+{
+  (void) canonical_journal;
+  (void) rows;
+  (void) selected_index;
+  (*(guint *) user_data)++;
+  return WYRELOG_E_OK;
+}
+
+/* On macOS a companion step, first run or replay, refuses a selected row
+ * without evidence before its effect. */
+static void
+tenant_evidence_companion_unevidenced (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  reserved_tenant_fixture ("reserved", NULL, "companion_synced", NULL,
+      &store, &record);
+  guint calls = 0;
+  WylPolicyOfflineRestoreStoreResult result = 0;
+  wyrelog_error_t first;
+  first = wyl_policy_store_tenant_restore_companion_sync_with_effect (store,
+          record, "alpha", companion_count_probe, &calls, &result);
+#ifdef __APPLE__
+  g_assert_cmpint (first, ==, WYRELOG_E_POLICY);
+#else
+  g_assert_cmpint (first, ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+#endif
+  wyrelog_error_t replay;
+  replay = wyl_policy_store_tenant_restore_companion_sync_with_effect (store,
+          record, "zeta", companion_count_probe, &calls, &result);
+#ifdef __APPLE__
+  g_assert_cmpint (replay, ==, WYRELOG_E_POLICY);
+  g_assert_cmpuint (calls, ==, 0);
+  assert_tenant_rows (store, record, "reserved", NULL, "companion_synced",
+      NULL);
+#else
+  g_assert_cmpint (replay, ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==,
+      WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY);
+  g_assert_cmpuint (calls, ==, 2);
+  assert_tenant_rows (store, record, "companion_synced", NULL,
+      "companion_synced", NULL);
+#endif
   assert_tenant_journal_unchanged (store, record);
   wyl_policy_offline_restore_record_free (record);
 }
@@ -3011,6 +3346,10 @@ main (int argc, char **argv)
     { "stale-not-found", tenant_evidence_stale_not_found },
     { "policy", tenant_evidence_policy },
     { "companion-rows", tenant_evidence_companion_rows },
+    { "companion-unevidenced", tenant_evidence_companion_unevidenced },
+    { "select-carries", tenant_evidence_select_carries },
+    { "select-tamper", tenant_evidence_select_tamper },
+    { "select-unevidenced", tenant_evidence_select_unevidenced },
     { "trigger-write-once", tenant_evidence_trigger_write_once },
     { "provisioning-insert-guard",
       tenant_evidence_provisioning_insert_guard },
