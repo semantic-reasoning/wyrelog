@@ -27,14 +27,15 @@ function that dispatches the next one, so a renamed dispatcher fails instead
 of reading as "not dispatched".  HTTP_ONLY and UNSUPPORTED routes must be
 named in the runbook's "Routes Without a wyctl Command" section.
 
-The route-to-command mapping is maintained by hand: the gate proves that
-the command exists and is dispatched, not that it calls that route.  A
-dispatch line is read textually, so one disabled by `#if 0` or `&& FALSE`
-still counts as dispatched.
+With --wyctl, the gate also runs the compiled command for each COVERAGE
+entry against a loopback observer and compares the actual request path
+with the daemon route. This catches an incorrect mapping or a command
+that cannot dispatch at runtime. PENDING is still checked in the source.
 """
 
 from __future__ import annotations
 
+import argparse
 import ast
 import functools
 import importlib.util
@@ -42,6 +43,8 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+
+from _wyctl_route_probes import ProbeError, observe
 
 
 FACT_OPERATION_ROUTE = "/facts/{tenant}/{graph}/{relation}:{op}"
@@ -381,6 +384,45 @@ def check(root: Path, coverage=COVERAGE, http_only=HTTP_ONLY,
     return errors
 
 
+def request_matches(route: str, method: str, path: str) -> bool:
+    """Match exact paths or the concrete shape of a registered route family."""
+    families = {
+        "/datalog": ("POST", "/datalog/{tenant}/{graph}/query"),
+        "/service-principals": ("POST", "/service-principals"),
+        "/service-credentials": ("DELETE", "/service-credentials/{credential_id}"),
+    }
+    if route in families:
+        expected_method, template = families[route]
+    elif route.startswith("/facts/{tenant}/"):
+        expected_method = "DELETE" if route.endswith(":forget") else "POST"
+        template = route
+    else:
+        return route == path
+
+    # The probes use unreserved identifiers. A placeholder fills exactly the
+    # named segment, and operation suffixes and subpaths remain literal.
+    pattern = re.sub(r"\\\{[a-z_]+\\\}", "[A-Za-z0-9._~-]+", re.escape(template))
+    return method == expected_method and re.fullmatch(pattern, path) is not None
+
+
+def check_requests(executable: Path, coverage=COVERAGE) -> list[str]:
+    observed = {}
+    for command in dict.fromkeys(coverage.values()):
+        try:
+            observed[command] = observe(executable, command)
+        except (ProbeError, OSError) as error:
+            return [str(error)]
+
+    errors = []
+    for route, command in coverage.items():
+        requests = observed[command]
+        if not any(request_matches(route, method, path)
+                   for method, path in requests):
+            targets = ", ".join(f"{path} ({method})" for method, path in requests)
+            errors.append(f"{route}: wyctl {' '.join(command)} requested {targets}")
+    return errors
+
+
 def summary(http_only=HTTP_ONLY, unsupported=UNSUPPORTED,
             pending=PENDING) -> str:
     lines = ["daemon routes without a wyctl command:"]
@@ -421,7 +463,7 @@ def expect(errors: list[str], fragment: str, label: str) -> None:
                         f"{errors}")
 
 
-def self_test(root: Path) -> None:
+def self_test(root: Path, executable: Path | None = None) -> None:
     baseline = check(root)
     if baseline:
         raise GateError("self-test needs a passing tree: " + "; ".join(
@@ -556,33 +598,64 @@ def self_test(root: Path) -> None:
             "no definition of run_graph")
 
 
+    for route, method, path in (
+        ("/graphs", "GET", "/graphs/create"),
+        ("/graphs", "GET", "/elsewhere"),
+        ("/datalog", "POST", "/datalog/tenant/graph/other"),
+        ("/service-credentials", "DELETE", "/service-credentials-elsewhere/id"),
+        ("/service-credentials", "POST", "/service-credentials/id"),
+        ("/service-credential-operations", "GET", "/service-credential-operations/recover"),
+        ("/facts/{tenant}/{graph}:update", "POST", "/facts/tenant/graph/rows:update"),
+    ):
+        if request_matches(route, method, path):
+            raise GateError(f"self-test matched {method} {path} to {route}")
+    if executable is not None:
+        baseline = check_requests(executable)
+        if baseline:
+            raise GateError("self-test needs passing request probes: " + "; ".join(baseline))
+        # The structural check accepts this valid, dispatched command. The
+        # same runtime checker used by the gate must see its different route.
+        remapped = with_entry(COVERAGE, "/graphs", ("graph", "create"))
+        if check(root, coverage=remapped):
+            raise GateError("self-test remap must pass the source checks")
+        expect(check_requests(executable, remapped),
+               "/graphs: wyctl graph create requested /graphs/create (POST)",
+               "valid command requests a different route")
+        # The interpreter rejects the wyctl arguments and never sends HTTP.
+        expect(check_requests(Path(sys.executable), {"/healthz": ("status",)}),
+               "captured 0 request(s)", "command made no request")
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) == 3 and argv[1] == "--self-test":
-        root = Path(argv[2]).resolve()
-        try:
-            self_test(root)
-        except GateError as error:
-            print(f"wyctl route coverage self-test: {error}", file=sys.stderr)
-            return 1
-        print("wyctl route coverage self-test: OK")
-        return 0
-    if len(argv) not in (2, 3) or (len(argv) == 3 and argv[2] != "--list"):
-        print(f"usage: {argv[0]} SOURCE_ROOT [--list] | --self-test "
-              "SOURCE_ROOT", file=sys.stderr)
-        return 2
-    root = Path(argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("source_root", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true")
+    mode.add_argument("--self-test", action="store_true")
+    parser.add_argument("--wyctl", type=Path,
+                        help="observe requests from this compiled wyctl")
+    args = parser.parse_args(argv[1:])
+    root = args.source_root.resolve()
+    executable = args.wyctl.resolve() if args.wyctl is not None else None
     try:
-        errors = check(root)
+        if args.self_test:
+            self_test(root, executable)
+            print("wyctl route coverage self-test: OK")
+            return 0
+        errors = check(root, coverage=COVERAGE)
+        if executable is not None and not errors:
+            errors = check_requests(executable, coverage=COVERAGE)
     except GateError as error:
         errors = [str(error)]
-    if len(argv) == 3:
-        print(summary())
     if errors:
         for error in errors:
             print(f"wyctl route coverage: {error}", file=sys.stderr)
         return 1
-    if len(argv) == 2:
-        print(summary())
+    if executable is not None:
+        print(f"wyctl requests verified for {len(COVERAGE)} routes")
+    elif not args.list:
+        print("wyctl route inventory verified from source. Use --wyctl to verify requests.")
+    print(summary())
     return 0
 
 
