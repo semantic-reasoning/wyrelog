@@ -515,13 +515,14 @@ if get_option('enable_fact_store').allowed() and \
   # inside the full run on one Apple M2 Max; 29 at #1303 U6-4b, which
   # dropped the interim mode: 45.3 seconds alone and 112.0 inside the full
   # run there, and 79.6 seconds on the macos-latest CI runner.  The
-  # excluded macos/tenant/retain, macos/tenant/publish and macos/tenant/v5
-  # cases show as SKIP here.
+  # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5 and
+  # macos/tenant/reserve cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
             '-x', '/fact-offline-backup-source/macos/tenant/publish',
-            '-x', '/fact-offline-backup-source/macos/tenant/v5'],
+            '-x', '/fact-offline-backup-source/macos/tenant/v5',
+            '-x', '/fact-offline-backup-source/macos/tenant/reserve'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -581,6 +582,19 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/v5/dispatch'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant replacement reservation (#1303 U6-7), one child
+  # component of the first suite above, which excludes it, with one -r
+  # prefix and one TAP plan, since every case first takes twelve steps to
+  # bring both graphs to PUBLISHED_DURABLE.  11 cases: 35.7 seconds alone
+  # and 107.7 inside the full run on one Apple M2 Max; the macos-latest CI
+  # runner has not measured it yet.
+  test('fact-offline-restore-macos-tenant-reserve',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/reserve'],
     protocol : 'tap',
     timeout : 300,
   )

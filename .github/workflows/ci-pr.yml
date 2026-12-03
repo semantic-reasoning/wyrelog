@@ -387,6 +387,7 @@ jobs:
             fact-offline-restore-macos-tenant-publish-dir \
             fact-offline-restore-macos-tenant-v5-prove \
             fact-offline-restore-macos-tenant-v5-dispatch \
+            fact-offline-restore-macos-tenant-reserve \
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \
