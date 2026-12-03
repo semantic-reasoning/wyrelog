@@ -4127,14 +4127,22 @@ check_wyctl_route_coverage = find_program(
   '../tools/check-wyctl-route-coverage.py',
 )
 
+wyctl_route_coverage_args = [meson.project_source_root()]
+# The behavioral probes use POSIX owner-only token files and run wyctl
+# directly. Keep the route inventory check on every build.
+if build_client and not meson.is_cross_build() and host_machine.system() != 'windows'
+  wyctl_route_coverage_args += ['--wyctl', wyctl_exe]
+endif
+
 test('check-wyctl-route-coverage',
   check_wyctl_route_coverage,
-  args : [meson.project_source_root()],
+  args : wyctl_route_coverage_args,
+  timeout : 60,
 )
 
 test('check-wyctl-route-coverage-self-test',
   check_wyctl_route_coverage,
-  args : ['--self-test', meson.project_source_root()],
+  args : ['--self-test'] + wyctl_route_coverage_args,
   timeout : 60,
 )
 

@@ -3630,8 +3630,11 @@ The daemon's error code is printed on stderr for every remote failure.
 
 Almost every daemon route an operator uses has a `wyctl` command.
 The `check-wyctl-route-coverage` test fails the test suite when a route has
-neither a command nor a recorded reason. To print the routes below and any
-command still being added, run from the source tree:
+neither a command nor a recorded reason. In native POSIX client builds it
+also verifies each mapped route against requests sent by the built `wyctl`
+to a loopback test server. You can run that check from the source tree with
+`python3 tools/check-wyctl-route-coverage.py . --wyctl BUILD/wyrelog/wyctl`.
+To print the routes below and any command still being added:
 
 ```sh
 python3 tools/check-wyctl-route-coverage.py . --list
