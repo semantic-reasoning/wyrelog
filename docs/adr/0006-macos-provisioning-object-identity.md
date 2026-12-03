@@ -520,11 +520,14 @@ publication; U6-2 to U6-4b ship together for that reason. A decided macOS
 tenant journal is still reachable only by a direct library caller, because
 tenant admission still refuses (#1303 U6-12). Since #1303 U6-5 the
 completion proof and the v5 resume dispatcher run there (see "macOS tenant
-completion proof and resume"), and since #1303 U6-7 the replacement
-reservation too (see "macOS tenant replacement reservation"), so a direct
-caller stops at a v6 journal with every replacement row `reserved`; the
-companion sync and the later steps (U6-8 to U6-11) and the later tenant
-resume dispatchers stay Linux-only.
+completion proof and resume"), since #1303 U6-7 the replacement
+reservation (see "macOS tenant replacement reservation") and since #1303
+U6-8 the companion step (see "macOS tenant companion step"), so a direct
+caller can bring every graph's replacement row to `companion_synced`
+with its evidence, still at v6. Selection through promotion (U6-9 to
+U6-11) and the later tenant resume dispatchers stay Linux-only, and bind-all,
+tenant admission and `wyl_fact_offline_restore_tenant_commit_resume_one` wait
+for U6-12.
 
 The guard pins the step's gate and the form and position of an interim
 refusal, and couples such a refusal to porting: an admitted step may reach
@@ -738,9 +741,10 @@ which reaches the reservation, the companion sync and selection; the
 selected-cleanup dispatcher, which reaches `FINALIZE` and promotion; and
 `wyl_fact_offline_restore_tenant_commit_resume_one`, which the daemon's
 tenant resume calls. The reservation itself runs on macOS since #1303
-U6-7, by direct call only (see "macOS tenant replacement reservation"),
-and bind-all and tenant admission refuse until U6-12 (see "Commit
-admission (macOS)").
+U6-7 and the companion sync since #1303 U6-8, each by direct call only
+(see "macOS tenant replacement reservation" and "macOS tenant companion
+step"), and bind-all and tenant admission refuse until U6-12 (see
+"Commit admission (macOS)").
 
 The guard pins the proof's gate (E_TENANT_V5_PROVE_GATE); its three
 Darwin arms, the shape's arguments and refusal mapping, its order
@@ -841,16 +845,17 @@ it. A lost commit response differs: the run answers
 caller reloads the journal before it re-issues anything.
 
 On macOS no dispatcher reaches the reservation yet. The replacements
-dispatcher runs it and then the companion sync and selection, so opened
-there it would commit v6 and then refuse at the companion sync; it opens
-with selection (#1303 U6-9).
+dispatcher runs it, then the companion step for one `reserved` row at a
+time and then selection. The companion step runs on macOS since #1303
+U6-8, so opened there the dispatcher would now commit v6, sync every row
+and then refuse at selection; it opens with selection (#1303 U6-9).
 `wyl_fact_offline_restore_tenant_commit_resume_one`, bind-all and tenant
 admission stay closed until U6-12, so a macOS tenant journal reaches the
 reservation only through a direct library call, and then stops at v6 with
-every row `reserved` and no evidence, a state no macOS run continues until
-the companion step (U6-8); U6-7 ships with U6-8 for that reason. The
-completion proof, the v5 dispatcher and every tenant step refuse a v6
-journal on its version.
+every row `reserved` and no evidence until a direct call of the companion
+step binds each row (see "macOS tenant companion step"); U6-7 ships with
+U6-8 for that reason. The completion proof, the v5 dispatcher and every
+tenant step refuse a v6 journal on its version.
 
 The guard pins the run's gate (E_TENANT_RESERVE_GATE); that the effect is
 compiled for macOS, its one Darwin arm, the shape's arguments and refusal
@@ -877,9 +882,8 @@ before the first pass and before the second, which pins the closed
 inventory there, not the shape choice; a lost commit response with a store
 restart; the transition lock; and the v6 boundary: a replay, the
 completion proof, the v5 dispatcher and one tenant step refuse it, and
-the companion sync and the replacements dispatcher stay closed. They run
-in their own meson suite,
-`fact-offline-restore-macos-tenant-reserve`, which
+the replacements dispatcher stays closed. They run in their own meson
+suite, `fact-offline-restore-macos-tenant-reserve`, which
 `fact-offline-restore-macos-tenant` excludes. On macOS the effect's own
 `ACTIVE` compare is unreachable, since the read and the bind authority
 refuse first, so only the guard and the Linux suites cover it; no case
@@ -888,6 +892,248 @@ holds a graph open in the runtime or reaches an `WYRELOG_E_IO` or
 the lock: only the graph restore's `old-main-as-lock` cases refuse the
 old main at the lock, through the same inventory, and no macOS case
 covers a lock of the wrong type, link count, owner or mode.
+
+### macOS tenant companion step
+
+The tenant companion step,
+`wyl_fact_offline_restore_tenant_companion_sync_run`, runs on macOS by
+evidence (#1303 U6-8), opened in place: its gate now refuses only off
+Linux and macOS. It is the tenant form of the graph companion step (see
+"Restore replacement evidence"): for the one graph the caller names it
+binds the replacement main by evidence and advances that graph's
+replacement row from `reserved` to `companion_synced`. The journal never
+changes, and the run returns the stored v6 journal at the same revision.
+
+Its shared prologue is unchanged. It takes the root writer lease and binds
+the fact root, then answers `WYRELOG_E_POLICY` unless the journal is at
+the expected revision, the stored record holds its canonical bytes, and it
+is a decided tenant `COMMIT` at the `TENANT_REPLACEMENTS` (v6) version
+with at least one graph. A stale revision therefore answers
+`WYRELOG_E_POLICY`, where the reservation answers `WYRELOG_E_BUSY`; that
+is Linux parity, and unifying the two is a follow-up candidate. The
+prologue checks no graph's state, next step or attempt; the store does,
+both in `wyl_policy_store_tenant_restore_replacement_rows_load`, which the
+step runs first, and in `tenant_restore_v6_published_locked`, which the
+evidence setter and the companion transaction each run: every graph
+`PUBLISHED_DURABLE` with `FINALIZE` next, nothing pending and its attempt
+completed. After the held allocation the Apple-only read,
+`tenant_darwin_provenance_load_all`, loads every graph's `ACTIVE` record
+and evidence before any graph is quiesced or opened, as in the other
+tenant runs. Then, graph by graph, the drain
+deadline, `tenant_commit_v6_quiesce`, now compiled for macOS as well as
+Linux, and the directory open.
+
+Under the lease and every graph's quiescence, and before the store call,
+the Apple-only `tenant_darwin_companion_evidence` binds the named graph.
+It selects the first journal graph with that ID, so a graph the journal
+does not name answers `WYRELOG_E_POLICY` before the rows are loaded or any
+main is read. It loads the v6 rows by
+`wyl_policy_store_tenant_restore_replacement_rows_load` and requires the
+selected row to be that graph's. Then `check_runtime` for the graph, and
+the published namespace by
+`wyl_fact_graph_restore_darwin_post_publish_shape_open`, the graph shape,
+with the held `ACTIVE` operation and evidence, the restore operation, the
+graph's replacement, the old and new mains and the logical size. The
+shape proves the pins only; the capture or the compare proves the bytes.
+The selected row starts in one of four states, or carries, in either
+phase, evidence that is not this main's:
+
+- `reserved` without evidence: the step captures, decodes, sets, re-reads
+  and compares, as below, and the transaction advances the row
+  (`APPLIED`).
+- `reserved` with evidence, after a crash past the setter or a lost
+  setter response: no recapture; the stored bytes are compared and the
+  transaction advances the row (`APPLIED`).
+- `companion_synced` with evidence: the stored bytes are compared again,
+  and the transaction runs the effect and writes nothing
+  (`UNCHANGED_REPLAY`); the run answers `WYRELOG_E_OK`.
+- `companion_synced` without evidence: `WYRELOG_E_POLICY` before the
+  shape, so the main is never read, and nothing is recaptured; an
+  operator wedge.
+- Evidence of either phase that is not this main's, such as another
+  graph's bytes written through the setter, which does not decode them:
+  `WYRELOG_E_POLICY` at the compare, before the transaction; an operator
+  wedge, since the evidence is write-once.
+
+Only while the row has no evidence, the step captures it by
+`wyl_fact_graph_directory_capture_darwin_replacement_evidence` against the
+journal's staged identity, logical size and checksum, decodes it by
+`wyl_fact_graph_darwin_evidence_decode` against the graph's replacement,
+writes it once by
+`wyl_policy_store_tenant_restore_replacement_set_darwin_evidence` and
+re-reads the rows, requiring the row still the graph's, still `reserved`
+and holding exactly the bytes it set. On both paths it then compares the
+row's stored evidence, 56 bytes, by
+`wyl_fact_graph_directory_compare_darwin_replacement_evidence` on a fresh
+descriptor, and hands out a reference to the bytes the store loaded, never
+the run's own copy. A capturing run therefore reads the main twice, by the
+capture and by the compare; the double read is kept, as in the graph
+companion step, so the compare always proves the bytes the store holds.
+
+The shape, the capture, the decode and the compare are each wrapped in
+`darwin_post_publish_refusal`, so their `WYRELOG_E_NOT_FOUND`,
+`WYRELOG_E_BUSY` and `WYRELOG_E_INVALID` answer `WYRELOG_E_POLICY`,
+including a transient busy while the main is hashed: after
+`SYNC_PUBLISH_DIR` every locator refusal is an operator wedge. The
+setter's `WYRELOG_E_INVALID` and `WYRELOG_E_NOT_FOUND`, and a `STALE`,
+`NOT_FOUND` or `CONFLICT` result, answer `WYRELOG_E_POLICY` under the
+held lease and quiescence; its other errors pass through. The rows load's
+`WYRELOG_E_BUSY` for a changed record passes through; under the held
+lease no case reaches it. Every other refusal passes through with its own
+code: the lease, the drain and deadline `WYRELOG_E_BUSY`, the runtime and
+authority checks, and the evidence read's `WYRELOG_E_POLICY`,
+`WYRELOG_E_IO` and `WYRELOG_E_NOMEM`. On macOS the store refuses with
+`WYRELOG_E_POLICY`, before the effect, a selected row without evidence
+(see "Tenant restore replacement evidence"), and a store result other
+than `APPLIED` or `UNCHANGED_REPLAY` answers `WYRELOG_E_BUSY`.
+
+The store call,
+`wyl_policy_store_tenant_restore_companion_sync_with_effect`, runs the
+effect, `tenant_companion_effect`, inside the policy transaction, on a
+replay too. Its Apple arm refuses with `WYRELOG_E_POLICY` unless the
+selected row carries evidence equal to the bytes the run compared. Then,
+for every row: the row and the held graph must be the journal's graph at
+that position, a row without evidence must be `reserved`, and evidence a
+row carries must decode against that graph's own replacement, so bytes
+copied from a sibling refuse. It then proves every graph's published
+namespace in two passes, each graph by `wyl_fact_root_writer_lease_verify`,
+`wyl_fact_graph_resolver_revalidate`,
+`wyl_fact_root_writer_lease_authorizes_resolver`, `check_runtime` and the
+graph shape, wrapped as above, as the reservation proves it. The held
+operation is the journal's by construction, so there is no
+stale-operation `WYRELOG_E_BUSY`. A sibling's evidence is decoded, not
+hashed again: its own companion step compared it. So the effect does not
+prove that a sibling's evidence still names its main, and the macOS
+selection step (#1303 U6-9) is required to compare every row's stored
+evidence on a fresh descriptor before it deletes the old `ACTIVE`
+records. The `#else` keeps the Linux body.
+
+Nothing on disk changes: the step renames, links and unlinks nothing, and
+the transition lock stays in place. The transaction changes only the
+selected row's phase and `updated_at`, and only from `reserved`.
+
+The crash windows each leave a state the same call resumes:
+
+- before the capture: the row stays `reserved` without evidence, and the
+  rerun captures;
+- after the evidence is stored: the row is `reserved` with evidence, and
+  the rerun compares it without recapture;
+- a lost setter response, durable but answered `WYRELOG_E_IO`: after a
+  store restart the row is `reserved` with evidence, and the rerun
+  compares it without recapture;
+- a lost sync response, durable but answered `WYRELOG_E_IO`: after a
+  store restart the row is `companion_synced`, and the rerun is the
+  store's `UNCHANGED_REPLAY` and answers `WYRELOG_E_OK`.
+
+The dispatchers stay closed: the replacements dispatcher, the
+selected-cleanup dispatcher and
+`wyl_fact_offline_restore_tenant_commit_resume_one` refuse behind
+`#ifndef __linux__`, so a macOS caller reaches the step only by a direct
+call, one graph at a time. With every row `companion_synced`, selection,
+the tenant `FINALIZE`, promotion, the replacements dispatcher and
+`wyl_fact_offline_restore_tenant_commit_resume_one` each refuse with
+`WYRELOG_E_POLICY` and leave the journal byte for byte.
+
+The guard pins the run's gate, and that no store call precedes it
+(E_TENANT_COMPANION_GATE). It pins the effect: compiled for macOS, its one
+Darwin arm, the equality of the selected row's evidence with the compared
+bytes, the per-row synced check and decode against the row's own
+replacement, the four authority calls and the shape in each of the two
+passes, the shape's arguments and refusal mapping, and no
+`WYRELOG_E_BUSY` (E_TENANT_COMPANION_ARM). It pins the helper: Apple-only,
+the synced-without-evidence refusal before any read of the main,
+`check_runtime` before the shape, the capture, decode, setter and re-read
+once each and in that order only while the row has no evidence, the
+setter mapping, the re-read's still-`reserved` and equal-bytes checks, the
+one compare after that branch, the replacement UUID passed to the
+capture, decode and compare, the wrapped calls, the hand-out by
+`g_bytes_ref` of the store-loaded row after the compare, and one call of
+the helper on macOS, after the first directory open and before the store
+call (E_TENANT_COMPANION_EVIDENCE). It pins one store call, made on
+macOS, naming the effect (E_TENANT_COMPANION_EFFECTS), and that nothing
+the run or the effect reaches on macOS names an unported call or a Linux
+companion shape outside an `#else` (E_TENANT_COMPANION_PORTED). The run
+is the fifth entry of the evidence read's order rule
+(E_TENANT_RUN_PROVENANCE_ORDER), and `tenant_commit_v6_quiesce` is one of
+its quiesce calls. The self-test holds 36 mutants under these five codes,
+and four more for the run under E_TENANT_RUN_PROVENANCE_ORDER and
+E_TENANT_HELD_ALLOC.
+
+`macos/tenant/companion/*` in `tests/test-fact-offline-backup-source.c`
+cover the step from a v6 journal with both graphs, alpha and zeta,
+reserved. Most refusals end with the same step for alpha committing once
+the damage is undone. They run in their own meson suite,
+`fact-offline-restore-macos-tenant-companion`, which
+`fact-offline-restore-macos-tenant` excludes: 19 cases, 61.1 seconds alone
+and 166.2 inside the full run on one Apple M2 Max.
+
+- `step/applied`: a stale revision either way, a held lease and a spent
+  drain refuse; alpha and then zeta sync, every main, rollback name and
+  lock keeps its identity, and no provisioning name appears; selection,
+  `FINALIZE`, promotion, the replacements dispatcher and `resume_one`
+  stay closed.
+- `step/replay`: a synced row compares again and replays with the same
+  bytes, without recapture.
+- `step/crash-before-capture`, `step/resume-after-evidence`,
+  `step/lost-setter-response` and `step/lost-sync-response`: the four
+  crash windows above.
+- `step/lock`: the lock is admitted and left in place, and the effect
+  passes each graph once on its first pass.
+- `refuse/substituted-main`: a same-bytes main on a new inode, before the
+  capture and at the compare.
+- `refuse/intruder`: the replacement's own provisioning name.
+- `refuse/second-pass`: a stray placed in alpha after the first pass has
+  proved alpha, refused by the second pass.
+- `refuse/rollback-missing`: a parked rollback name on the selected graph
+  and on its sibling.
+- `refuse/wrong-phase`: a v5 journal, refused by the version check before
+  any graph is read.
+- `refuse/synced-without-evidence`: refused before the main is read.
+- `refuse/foreign-evidence`: zeta's evidence written to alpha through the
+  setter.
+- `refuse/evidence-swapped`: the stored bytes replaced after the capture by
+  bytes that still decode; the compare passes on the bytes the run
+  re-read before the swap, and the effect's equality refuses.
+- `refuse/tampered-evidence`: stored bytes that still decode against the
+  replacement but name another file; only the compare refuses, before the
+  transaction.
+- `refuse/sibling-damaged`: zeta's main substituted, zeta synced without
+  evidence and zeta synced with alpha's bytes, each refused by the effect.
+- `refuse/unknown-graph`: a graph the journal does not name.
+- `refuse/capture-busy`: the locator's busy while it hashes the main.
+
+Residual risks and known gaps:
+
+- The effect proves each main's pins, not its bytes. A rewrite in place
+  that keeps the inode, size, link count, owner and mode between the
+  compare and the transaction is excluded only by the root writer lease
+  and every graph's quiescence.
+- Foreign evidence and a synced row without evidence are permanent
+  operator wedges: the evidence is write-once and a synced row takes
+  none, so only a raw write clears either.
+- Two checks are covered by the guard only: the re-read's
+  still-`reserved` check, since no other writer can advance the row under
+  the held lease, and the setter's mapping, since no case drives the
+  setter to one of the mapped answers inside the run.
+- Some defensive checks are covered by neither the guard nor a test: the
+  effect's NULL tests, of the selected row's evidence and of the bytes the
+  run handed it, and its per-row identity check against the journal graph
+  and the held key; and the helper's graph-identity checks on both rows
+  loads and its re-read NULL test. They are unreachable: the store's row
+  scan already enforces journal order and graph IDs, the store refuses a
+  row without evidence before the effect, and the helper always hands out
+  bytes on success. Were the NULL tests removed, `g_bytes_equal` would
+  still refuse a NULL argument through its `g_return_val_if_fail`,
+  logging a critical, unless GLib is built with `G_DISABLE_CHECKS`.
+- No case holds a graph open in the runtime or reaches an `WYRELOG_E_IO`
+  or `WYRELOG_E_NOMEM` pass-through from the shape, the capture or the
+  compare.
+- The store's in-transaction checks of the `ACTIVE` records are not
+  reached on macOS: the evidence read refuses a changed record first, and
+  no case changes one.
+- `step/lock` checks the lock's identity before and after the step, not
+  its presence inside the effect.
+- The suite's time on the macos-latest CI runner is not measured yet.
 
 ## Restore replacement evidence
 
@@ -1435,9 +1681,9 @@ graph seal bit, so it cannot produce this state.
 | `HANDOFF`, bound, row `reserved`, no decision | Status exposes the reservation. Retry commit at the bound revision or abort. Once rollback proves the stage is absent, release removes the untouched reservation and records the aborted receipt in the same transaction (#1570). A remount or changed active pair can still prevent proof. |
 | `TENANT_BOUND`, no decision (bind-all interrupted or tenant admission refused) | Abort decides ROLLBACK through the bound-rollback writer, retires each stage and releases; the bindings are deleted with the journal and the `ACTIVE` provisioning rows are untouched (#1575). Commit at the bound revision remains the forward action until then. |
 | `HANDOFF`, `COMMIT` decided (macOS) | Abort is barred (403 at the handler, `POLICY` at rollback) with the journal byte-identical; resume is the only forward action. |
-| Published, replacement `reserved`, evidence absent | Capture only under the journal-pin match above; otherwise fail closed (capture, write-once, re-read, compare, advance). |
-| `reserved`, evidence present | Re-read exactly and advance; never recapture. |
-| `companion_synced`, evidence absent (macOS) | Fail closed at the companion step, at mark and at selection; no recapture; operator wedge. |
+| Published, replacement `reserved`, evidence absent | At the graph and tenant companion steps, capture only under the journal-pin match above; otherwise fail closed (capture, write-once, re-read, compare, advance). |
+| `reserved`, evidence present | At the graph and tenant companion steps, re-read exactly, compare and advance; never recapture. |
+| `companion_synced`, evidence absent (macOS) | Fail closed at the graph and tenant companion steps, at mark and at selection; no recapture; operator wedge. |
 | `companion_synced`, evidence present, the old evidence rebuilds from it, the namespace and compare hold (macOS) | Select: copy the evidence into `restore_selected`, delete the old `ACTIVE` record and advance the row, in one transaction. |
 | `companion_synced`, the old `ACTIVE` evidence does not rebuild from the replacement evidence and the journal (macOS) | Fail closed at selection before the namespace is read; the old record stays; operator wedge. |
 | `selected_pending_cleanup`, `FINALIZE` not begun, replayed by the select resume dispatcher (macOS) | Read-only: `DUAL` and the replacement compare, then the stored journal returned byte for byte; `TERMINAL`, a mismatch or a row without evidence is `POLICY`, and a journal or row changed during the proof is `BUSY`. |
@@ -1497,12 +1743,16 @@ preconditions; the phase load is now a view of it. The companion and select
 effects receive the same rows, read by the same scan inside their own
 transactions: the companion callback's `phases` argument became `rows`, and
 select has its own typedef, `WylPolicyTenantRestoreSelectEffectFunc`, while
-finalize and promotion keep theirs. So the macOS companion and select steps
-(#1303 U6-8, U6-9) can require, inside the transaction, that the row's
-evidence is the bytes they compared, as the graph steps do. The fact
-callbacks only changed signature; since #1303 U6-7 tenant reserve runs on
+finalize and promotion keep theirs. The macOS companion step requires
+(#1303 U6-8), inside the transaction, that the selected row's evidence is
+the bytes it compared, as the graph steps do, and that any evidence a row
+carries decodes against its own replacement (see "macOS tenant companion
+step"). The macOS select step (U6-9) is required to compare every row's
+stored evidence on a fresh descriptor, not only one row's, before it
+deletes the old `ACTIVE` records; the rows it receives also let it require
+the same inside its transaction. Since #1303 U6-7 tenant reserve runs on
 macOS and inserts every row without evidence, which the companion step
-(U6-8) captures.
+captures since U6-8.
 
 Selection fills each `restore_selected` row's evidence by a subquery on its
 `companion_synced` replacement row, never from a caller's copy. The graph
@@ -1562,8 +1812,10 @@ probes the trigger only, not promotion. Only the non-Apple branch of
 `select-unevidenced` and the Linux tenant flows in
 `tests/test-fact-offline-backup-source.c` select a row with NULL evidence,
 so only they would catch `=` written for `IS`; macOS never selects one. The
-fact-level tenant companion and selection flows are Linux-only
-(`tests/test-fact-offline-backup-source.c`).
+fact-level tenant selection flows are Linux-only; the fact-level tenant
+companion step also runs on macOS since #1303 U6-8, under
+`macos/tenant/companion/*` (`tests/test-fact-offline-backup-source.c`; see
+"macOS tenant companion step").
 `tests/test-policy-store.c` pins the four shipped shapes, the unowned pairs
 and the insert-guard steps from `pre_darwin_replacement` and
 `pre_darwin_tenant_replacement`, including a file-backed reopen;
