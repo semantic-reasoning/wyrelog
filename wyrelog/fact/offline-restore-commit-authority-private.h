@@ -157,9 +157,13 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_reserve_replacements_run
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed);
 
-/* Prove the entire v6 tenant post-publish vector, durably link the selected
- * replacement companion, then advance only its scoped policy phase. A retry
- * reopens and re-syncs an exact dual pair before reporting unchanged replay. */
+/* Prove the entire v6 tenant post-publish vector, then advance only the
+ * selected graph's scoped policy phase. On Linux it durably links the
+ * selected replacement companion, and a retry reopens and re-syncs an exact
+ * dual pair before reporting unchanged replay. On macOS it binds the
+ * replacement main by write-once evidence, captured while the row is
+ * reserved and compared on a fresh descriptor on every run, replay included
+ * (ADR 0006). */
 wyrelog_error_t wyl_fact_offline_restore_tenant_companion_sync_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
