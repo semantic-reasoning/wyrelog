@@ -563,8 +563,8 @@ if get_option('enable_fact_store').allowed() and \
   # the first suite above, which excludes it, with one -r prefix and one
   # TAP plan, since every case first takes twelve steps to bring both
   # graphs to PUBLISHED_DURABLE.  7 cases: 23.8 seconds alone and 65.1
-  # inside the full run on one Apple M2 Max; the macos-latest CI runner
-  # has not measured it yet.
+  # inside the full run on one Apple M2 Max; 34.3 seconds on the
+  # macos-latest CI runner.
   test('fact-offline-restore-macos-tenant-v5-prove',
     test_offline_backup_source,
     args : ['--tap', '-r',
@@ -575,8 +575,8 @@ if get_option('enable_fact_store').allowed() and \
   # The macOS tenant v5 dispatcher (#1303 U6-5), the other child of
   # macos/tenant/v5, in its own suite since a case drives up to twelve
   # steps from the decision.  9 cases: 29.8 seconds alone and 91.3 inside
-  # the full run on one Apple M2 Max; the macos-latest CI runner has not
-  # measured it yet.
+  # the full run on one Apple M2 Max; 45.5 seconds on the macos-latest CI
+  # runner.
   test('fact-offline-restore-macos-tenant-v5-dispatch',
     test_offline_backup_source,
     args : ['--tap', '-r',
