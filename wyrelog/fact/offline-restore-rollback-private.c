@@ -332,7 +332,13 @@ cas_change (GraphRollback *rollback, RollbackChange change)
       && (change == ROLLBACK_DECIDE || change == ROLLBACK_ADMIT_ORPHAN))
     rc = run_checkpoint (WYL_FACT_OFFLINE_RESTORE_ROLLBACK_BEFORE_DECISION_CAS);
 #endif
-  if (rc == WYRELOG_E_OK)
+  /* A TENANT_BOUND journal is past the general writer's reach (#1575); its
+   * rollback steps go through the writer scoped to exactly that shape. */
+  if (rc == WYRELOG_E_OK && rollback->journal.version ==
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION)
+    rc = wyl_fact_offline_restore_journal_store_tenant_bound_rollback
+          (rollback->policy, &rollback->journal, &desired, &result, &committed);
+  else if (rc == WYRELOG_E_OK)
     rc = wyl_fact_offline_restore_journal_store_cas (rollback->policy,
             rollback->journal.revision, &desired, &result, &committed);
   if (rc == WYRELOG_E_OK && result != WYL_FACT_OFFLINE_RESTORE_STORE_APPLIED)

@@ -468,12 +468,17 @@ bind with the journal byte-identical. As on Linux, each bind re-reads every
 graph's stage.
 
 Bind-all still refuses on macOS, so the daemon still answers a tenant
-commit with 403 and the journal byte-identical. A journal bound graph by
-graph cannot be aborted on any host: rollback decides through the journal
-store CAS, which takes no journal at or past
-`WYL_FACT_OFFLINE_RESTORE_JOURNAL_SELECTED_VERSION`, and `TENANT_BOUND` is
-past it. On macOS only a direct caller of the per-graph bind can leave such
-a journal until bind-all opens in #1303 U6-12. The guard pins the gate,
+commit with 403 and the journal byte-identical. A `TENANT_BOUND` journal
+that has not reached the COMMIT decision can be aborted on every host
+(#1575). The general journal store CAS takes no journal at or past
+`WYL_FACT_OFFLINE_RESTORE_JOURNAL_SELECTED_VERSION`, so rollback writes each
+of its steps through a writer scoped to that one shape
+(`wyl_policy_store_offline_restore_tenant_bound_rollback_guarded`): a
+ROLLBACK successor of the exact stored `TENANT_BOUND` record, with no
+replacement row for the operation. The `ACTIVE` provisioning rows the bind
+proved are never written; release deletes the bindings with the journal. On
+macOS only a direct caller of the per-graph bind can leave such a journal
+until bind-all opens in #1303 U6-12. The guard pins the gate,
 the Darwin arm and its stale-operation `WYRELOG_E_BUSY`, the Apple-only
 capture helper and evidence read, and the read's order (E_TENANT_BIND_GATE,
 E_TENANT_BIND_ARM, E_TENANT_CAPTURE_HELPER, E_TENANT_PROVENANCE,
@@ -1302,6 +1307,7 @@ graph seal bit, so it cannot produce this state.
 | --- | --- |
 | `HANDOFF`, bound, commit refused after the bind (macOS) | The journal stays at the bound revision (4 in the daemon), byte-identical; the handler answers 403 (`POLICY`), 409 `restore_conflict` (`BUSY` with the revision moved) or 500 (`IO`). The forward action is `commit` at the bound revision: the bind replays and admission proceeds. Abort remains available before the COMMIT decision. |
 | `HANDOFF`, bound, row `reserved`, no decision | Status exposes the reservation. Retry commit at the bound revision or abort. Once rollback proves the stage is absent, release removes the untouched reservation and records the aborted receipt in the same transaction (#1570). A remount or changed active pair can still prevent proof. |
+| `TENANT_BOUND`, no decision (bind-all interrupted or tenant admission refused) | Abort decides ROLLBACK through the bound-rollback writer, retires each stage and releases; the bindings are deleted with the journal and the `ACTIVE` provisioning rows are untouched (#1575). Commit at the bound revision remains the forward action until then. |
 | `HANDOFF`, `COMMIT` decided (macOS) | Abort is barred (403 at the handler, `POLICY` at rollback) with the journal byte-identical; resume is the only forward action. |
 | Published, replacement `reserved`, evidence absent | Capture only under the journal-pin match above; otherwise fail closed (capture, write-once, re-read, compare, advance). |
 | `reserved`, evidence present | Re-read exactly and advance; never recapture. |

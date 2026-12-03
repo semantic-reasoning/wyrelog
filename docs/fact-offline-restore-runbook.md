@@ -143,7 +143,7 @@ handoff for this graph.
 
 ## Restart and response-loss recovery
 
-The durable journal records the operation tuple, revision, per-graph progress, selected schema, and decision. States exposed by status include `PREPARING`, `PREPARED`, `COMMITTING`, `ACTIVE`, `ABORTING`, `ABORTED`, `COMMITTED`, and `UNKNOWN`. `PREPARING` means BEGIN was durably recorded and preparation can continue. `PREPARED` has no commit decision yet. Once COMMIT is durable, `COMMITTING` must be resumed; it cannot be aborted. A terminal receipt remains after the live journal and claim are removed, so status can still confirm a completed operation by UUID.
+The durable journal records the operation tuple, revision, per-graph progress, selected schema, and decision. States exposed by status include `PREPARING`, `PREPARED`, `COMMITTING`, `ACTIVE`, `ABORTING`, `ABORTED`, `COMMITTED`, and `UNKNOWN`. `PREPARING` means BEGIN was durably recorded and preparation can continue. `PREPARED` has no commit decision yet and can be aborted, including a tenant journal already bound to its old provisioning operations whose commit admission was refused. Once COMMIT is durable, `COMMITTING` must be resumed; it cannot be aborted. A terminal receipt remains after the live journal and claim are removed, so status can still confirm a completed operation by UUID.
 
 ### Restart immediately before COMMIT
 

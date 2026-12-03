@@ -39,6 +39,14 @@ wyrelog_error_t wyl_fact_offline_restore_journal_store_decide_tenant_commit
     const WylFactOfflineRestoreJournal *expected,
     WylFactOfflineRestoreStoreResult *out_result,
     WylFactOfflineRestoreJournal *out_committed);
+/* Writes one rollback step of a TENANT_BOUND journal (#1575): the general
+ * CAS refuses every journal at or past the selected version. */
+wyrelog_error_t wyl_fact_offline_restore_journal_store_tenant_bound_rollback
+  (wyl_policy_store_t *store,
+    const WylFactOfflineRestoreJournal *expected,
+    const WylFactOfflineRestoreJournal *desired,
+    WylFactOfflineRestoreStoreResult *out_result,
+    WylFactOfflineRestoreJournal *out_committed);
 wyrelog_error_t wyl_fact_offline_restore_journal_store_decide_graph_commit
   (wyl_policy_store_t *store,
     const WylFactOfflineRestoreJournal *expected,

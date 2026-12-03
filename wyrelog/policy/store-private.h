@@ -3912,6 +3912,16 @@ wyrelog_error_t wyl_policy_store_offline_restore_tenant_decide_guarded
     const WylPolicyOfflineRestoreRecord *desired,
     WylPolicyOfflineRestoreStoreResult *out_result,
     WylPolicyOfflineRestoreRecord **out_committed);
+/* Fenced tenant ROLLBACK of a journal bound to its old provisioning
+ * operations (#1575).  Only a ROLLBACK successor of the exact stored
+ * TENANT_BOUND record, with no replacement row for the operation, is
+ * written. */
+wyrelog_error_t wyl_policy_store_offline_restore_tenant_bound_rollback_guarded
+  (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected,
+    const WylPolicyOfflineRestoreRecord *desired,
+    WylPolicyOfflineRestoreStoreResult *out_result,
+    WylPolicyOfflineRestoreRecord **out_committed);
 /* Graph COMMIT admission has already replayed the selected stage while
  * holding publication authority. This callback runs inside the scoped writer
  * transaction and may only revalidate held filesystem/runtime authority; it

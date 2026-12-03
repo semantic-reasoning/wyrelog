@@ -43292,6 +43292,142 @@ wyl_policy_store_offline_restore_tenant_decide_guarded
   return WYRELOG_E_OK;
 }
 
+/* #1575: the tenant rollback of a journal bound to its old provisioning
+ * operations.  The general writer refuses every tenant-binding record, so
+ * this writer admits exactly one shape: a ROLLBACK successor of the stored
+ * TENANT_BOUND journal that never reached COMMIT, before any replacement
+ * row exists.  The ACTIVE provisioning rows the bind proved are never
+ * written; release deletes the bindings with the journal. */
+wyrelog_error_t
+wyl_policy_store_offline_restore_tenant_bound_rollback_guarded
+  (wyl_policy_store_t *store, const WylPolicyOfflineRestoreRecord *expected,
+    const WylPolicyOfflineRestoreRecord *desired,
+    WylPolicyOfflineRestoreStoreResult *out_result,
+    WylPolicyOfflineRestoreRecord **out_committed)
+{
+  if (out_result != NULL)
+    *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  if (out_committed != NULL)
+    *out_committed = NULL;
+  if (store == NULL || !offline_restore_record_valid (expected)
+      || !offline_restore_record_valid (desired) || out_result == NULL
+      || out_committed == NULL || expected->scope !=
+      WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT
+      || desired->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT
+      || desired->revision != expected->revision + 1
+      || g_strcmp0 (expected->operation_uuid, desired->operation_uuid) != 0
+      || g_strcmp0 (expected->tenant_id, desired->tenant_id) != 0
+      || memcmp (expected->manifest_sha256, desired->manifest_sha256, 32) != 0
+      || expected->graph_count != desired->graph_count)
+    return WYRELOG_E_INVALID;
+
+  g_auto (WylFactOfflineRestoreJournal) old = { 0 };
+  g_auto (WylFactOfflineRestoreJournal) next = { 0 };
+  if (wyl_fact_offline_restore_journal_decode (expected->journal_blob, &old)
+      != WYRELOG_E_OK || wyl_fact_offline_restore_journal_decode
+        (desired->journal_blob, &next) != WYRELOG_E_OK
+      || old.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || next.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || old.version != WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION
+      || next.version != WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION
+      || (old.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_NONE
+      && old.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK)
+      || next.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK
+      || old.policy_generation_published || next.policy_generation_published
+      || old.lifecycle_handoff_complete || next.lifecycle_handoff_complete
+      || old.replacement_selected_pending_cleanup
+      || next.replacement_selected_pending_cleanup
+      || !wyl_fact_offline_restore_journal_is_legal_successor (&old, &next)
+      || next.revision != expected->revision + 1
+      || old.graphs == NULL || old.graphs->len == 0
+      || old.graphs->len != expected->graph_count)
+    return WYRELOG_E_POLICY;
+  for (guint i = 0; i < old.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *old_graph =
+        g_ptr_array_index (old.graphs, i);
+    const WylFactOfflineRestoreJournalGraph *next_graph =
+        g_ptr_array_index (next.graphs, i);
+    if (old_graph->replacement_provisioning_uuid != NULL
+        || next_graph->replacement_provisioning_uuid != NULL)
+      return WYRELOG_E_POLICY;
+  }
+
+  WylPolicyStoreCoordinatorFence fence = WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
+  wyrelog_error_t rc = wyl_policy_store_coordinator_fence_acquire (store,
+          &fence);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  rc = wyl_policy_store_publication_transaction_begin (store);
+  if (rc != WYRELOG_E_OK) {
+    wyl_policy_store_coordinator_fence_clear (&fence);
+    return rc;
+  }
+  WylPolicyOfflineRestoreRecord *current = NULL;
+  rc = offline_restore_load_locked (store, expected->operation_uuid, &current);
+  if (rc == WYRELOG_E_OK)
+    rc = offline_restore_claim_matches_locked (store, current);
+  if (rc == WYRELOG_E_OK && !offline_restore_record_equal (current, expected)) {
+    *out_result = current->revision == expected->revision
+        ? WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT
+        : WYL_POLICY_OFFLINE_RESTORE_STORE_STALE;
+    *out_committed = current;
+    return offline_restore_finish_mutation (store, &fence, WYRELOG_E_OK,
+               FALSE);
+  }
+  wyl_policy_offline_restore_record_free (current);
+  if (rc == WYRELOG_E_OK) {
+    sqlite3_stmt *stmt = NULL;
+    rc = prepare_stmt (store->db,
+            "SELECT EXISTS(SELECT 1 FROM main.fact_tenant_restore_replacements "
+            "WHERE restore_operation_uuid=?1) OR EXISTS(SELECT 1 FROM "
+            "main.fact_graph_restore_replacements "
+            "WHERE restore_operation_uuid=?1);", &stmt);
+    if (rc == WYRELOG_E_OK
+        && bind_text (stmt, 1, old.operation_uuid) != WYRELOG_E_OK)
+      rc = WYRELOG_E_IO;
+    int step = rc == WYRELOG_E_OK ? sqlite3_step (stmt) : SQLITE_ERROR;
+    if (rc == WYRELOG_E_OK && step != SQLITE_ROW)
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK && sqlite3_column_int (stmt, 0) != 0)
+      rc = WYRELOG_E_POLICY;
+    sqlite3_finalize (stmt);
+  }
+  if (rc == WYRELOG_E_OK) {
+    sqlite3_stmt *stmt = NULL;
+    rc = prepare_stmt (store->db,
+            "UPDATE main.fact_offline_restore_journals SET revision=?1,"
+            "journal_blob=?2,updated_at=unixepoch() WHERE operation_uuid=?3 "
+            "AND revision=?4 AND journal_blob=?5;", &stmt);
+    gsize next_len = 0, old_len = 0;
+    const guint8 *next_blob = g_bytes_get_data (desired->journal_blob, &next_len);
+    const guint8 *old_blob = g_bytes_get_data (expected->journal_blob, &old_len);
+    if (rc == WYRELOG_E_OK
+        && (sqlite3_bind_int64 (stmt, 1, desired->revision) != SQLITE_OK
+        || sqlite3_bind_blob64 (stmt, 2, next_blob, next_len, SQLITE_TRANSIENT) != SQLITE_OK
+        || bind_text (stmt, 3, desired->operation_uuid) != WYRELOG_E_OK
+        || sqlite3_bind_int64 (stmt, 4, expected->revision) != SQLITE_OK
+        || sqlite3_bind_blob64 (stmt, 5, old_blob, old_len, SQLITE_TRANSIENT) != SQLITE_OK))
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK && sqlite3_changes (store->db) != 1)
+      rc = WYRELOG_E_CONFLICT;
+    sqlite3_finalize (stmt);
+  }
+  WylPolicyOfflineRestoreRecord *committed = rc == WYRELOG_E_OK
+      ? offline_restore_record_copy (desired) : NULL;
+  if (rc == WYRELOG_E_OK && committed == NULL)
+    rc = WYRELOG_E_NOMEM;
+  rc = offline_restore_finish_mutation (store, &fence, rc, rc == WYRELOG_E_OK);
+  if (rc != WYRELOG_E_OK) {
+    wyl_policy_offline_restore_record_free (committed);
+    return rc;
+  }
+  *out_result = WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED;
+  *out_committed = committed;
+  return WYRELOG_E_OK;
+}
+
 static wyrelog_error_t restore_replacement_load_locked
   (wyl_policy_store_t *store, const gchar *operation_uuid,
     WylPolicyGraphRestoreReplacementRecord **out_record);

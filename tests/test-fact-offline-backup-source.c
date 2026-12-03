@@ -7708,6 +7708,350 @@ test_tenant_provisioned_binding_all (gconstpointer data)
   session_fixture_clear (&f);
 }
 
+/* #1575: a journal bound to its old provisioning operations (TENANT_BOUND)
+ * that never reached the COMMIT decision aborts like a prepared one.  The
+ * ACTIVE provisioning rows the bind proved are never written, so they are
+ * exactly as they were before the bind once the abort is released. */
+static void
+tenant_bound_abort_active (SessionFixture *f, gchar *out_ops[2])
+{
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    g_autoptr (GPtrArray) rows = NULL;
+    g_assert_cmpint (wyl_policy_store_graph_provisioning_list_for_graph
+          (f->fixture.policy, "tenant-a", graphs[i], &rows), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpuint (rows->len, ==, 1);
+    const WylPolicyGraphProvisioningRecord *row = g_ptr_array_index (rows, 0);
+    g_assert_cmpint (row->phase, ==, WYL_POLICY_GRAPH_PROVISIONING_ACTIVE);
+    out_ops[i] = g_strdup (row->op_uuid);
+  }
+}
+
+static wyrelog_error_t
+tenant_bound_abort_graph_row (const wyl_policy_fact_graph_info_t *info,
+    gpointer data)
+{
+  g_string_append_printf (data, "graph %s/%s %s %s %u %s %d\n",
+      info->tenant_id, info->graph_id, info->storage_uri, info->storage_path,
+      info->schema_version, info->owner_scope, info->sealed);
+  return WYRELOG_E_OK;
+}
+
+/* Every policy row the abort must leave as it was before begin: the tenant's
+ * fact graph rows, each graph's authority and its provisioning rows, field by
+ * field. */
+static gchar *
+tenant_bound_abort_state (SessionFixture *f)
+{
+  GString *state = g_string_new (NULL);
+  g_assert_cmpint (wyl_policy_store_foreach_fact_graph (f->fixture.policy,
+      "tenant-a", tenant_bound_abort_graph_row, state), ==, WYRELOG_E_OK);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    WylPolicyGraphAuthorityRecord *authority = NULL;
+    g_assert_cmpint (wyl_policy_store_read_graph_authority (f->fixture.policy,
+        "tenant-a", graphs[i], &authority), ==, WYRELOG_E_OK);
+    g_string_append_printf (state, "authority %s/%s %d %s %"
+        G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %"
+        G_GUINT64_FORMAT " %d %d %d %d\n", authority->tenant_id,
+        authority->graph_id, (int) authority->lifecycle_state,
+        authority->store_uuid != NULL ? authority->store_uuid : "-",
+        authority->format_version, authority->path_encoding_version,
+        authority->lifecycle_generation, authority->reconciliation_generation,
+        (int) authority->last_error_class,
+        (int) authority->materialization_state, authority->has_store_identity,
+        authority->sealed_compatibility);
+    wyl_policy_graph_authority_record_free (authority);
+    g_autoptr (GPtrArray) rows = NULL;
+    g_assert_cmpint (wyl_policy_store_graph_provisioning_list_for_graph
+          (f->fixture.policy, "tenant-a", graphs[i], &rows), ==,
+        WYRELOG_E_OK);
+    for (guint j = 0; j < rows->len; j++) {
+      const WylPolicyGraphProvisioningRecord *row =
+          g_ptr_array_index (rows, j);
+      g_autofree gchar *evidence = row->darwin_operation_evidence == NULL
+          ? g_strdup ("-") : g_compute_checksum_for_bytes (G_CHECKSUM_SHA256,
+              row->darwin_operation_evidence);
+      g_string_append_printf (state, "provisioning %s %s/%s %s %s "
+          "%" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %d %" G_GUINT64_FORMAT
+          " %" G_GINT64_FORMAT " %" G_GINT64_FORMAT " %s\n", row->op_uuid,
+          row->tenant_id, row->graph_id, row->store_uuid,
+          row->stage_basename != NULL ? row->stage_basename : "-",
+          row->expected_lifecycle_generation,
+          row->expected_reconciliation_generation, (int) row->phase,
+          row->attempt, row->created_at, row->updated_at, evidence);
+    }
+  }
+  return g_string_free (state, FALSE);
+}
+
+/* The graph directories before begin, without the restore stages that
+ * the abort must remove. */
+static GHashTable *
+tenant_bound_abort_files (SessionFixture *f)
+{
+  GHashTable *files = session_graph_files (f);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    g_autofree gchar *stage = session_stage_path (f, graphs[i]);
+    g_hash_table_remove (files, stage);
+  }
+  return files;
+}
+
+static void
+tenant_bound_abort_finish (SessionFixture *f, guint64 revision,
+    gchar *active[2], gboolean zeta_bound, const gchar *state_before,
+    GHashTable *files_before)
+{
+  g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+        (f->fixture.policy, f->fixture.root, f->fixture.runtime,
+      session_operation, 0, &committed), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (committed.revision, ==, revision);
+  g_assert_cmpuint (committed.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION);
+  g_assert_cmpint (committed.decision, ==,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_recovery (&committed), ==,
+      WYL_FACT_OFFLINE_RESTORE_RECOVERY_COMPLETE);
+  g_assert_cmpuint (committed.graphs->len, ==, 2);
+  for (guint i = 0; i < committed.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (committed.graphs, i);
+    g_assert_cmpint (graph->transition_state, ==,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_ABANDONED);
+    if (i == 0 || zeta_bound)
+      g_assert_cmpstr (graph->old_provisioning_uuid, ==, active[i]);
+    else
+      g_assert_null (graph->old_provisioning_uuid);
+  }
+  g_autofree gchar *alpha_stage = session_stage_path (f, "alpha");
+  g_autofree gchar *zeta_stage = session_stage_path (f, "zeta");
+  g_assert_false (g_file_test (alpha_stage, G_FILE_TEST_EXISTS));
+  g_assert_false (g_file_test (zeta_stage, G_FILE_TEST_EXISTS));
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_release_run
+        (f->fixture.policy, f->fixture.root, f->fixture.runtime,
+      session_operation, revision, 0), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_release_run
+        (f->fixture.policy, f->fixture.root, f->fixture.runtime,
+      session_operation, revision, 0), ==, WYRELOG_E_NOT_FOUND);
+  assert_restore_operation_aborted (f->fixture.policy, session_operation, 2);
+  gchar *after[2] = { NULL, NULL };
+  tenant_bound_abort_active (f, after);
+  for (guint i = 0; i < 2; i++) {
+    g_assert_cmpstr (after[i], ==, active[i]);
+    g_free (after[i]);
+  }
+  g_autofree gchar *state_after = tenant_bound_abort_state (f);
+  g_assert_cmpstr (state_after, ==, state_before);
+  session_assert_files_unchanged (f, files_before);
+  g_clear_pointer (&f->journal_before, g_bytes_unref);
+}
+
+static void
+tenant_bound_abort_reopen (SessionFixture *f)
+{
+  g_clear_pointer (&f->fixture.policy, wyl_policy_store_close);
+  g_autofree gchar *path = g_build_filename (f->fixture.root, "policy.db",
+          NULL);
+  g_assert_cmpint (wyl_policy_store_open (path, &f->fixture.policy), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (f->fixture.policy), ==,
+      WYRELOG_E_OK);
+}
+
+static void
+tenant_bound_abort_clone (const WylFactOfflineRestoreJournal *source,
+    WylFactOfflineRestoreJournal *out_clone)
+{
+  g_autoptr (GBytes) bytes = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (source, &bytes),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decode (bytes,
+      out_clone), ==, WYRELOG_E_OK);
+}
+
+/* The bound-rollback writer accepts only a ROLLBACK successor of the exact
+ * stored TENANT_BOUND journal, and the general writer stays closed to it. */
+static void
+tenant_bound_abort_writer_refusals (SessionFixture *f)
+{
+  g_auto (WylFactOfflineRestoreJournal) bound = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (f->fixture.policy, session_operation, &bound), ==, WYRELOG_E_OK);
+  g_autoptr (GBytes) before = session_journal_bytes (f);
+  WylFactOfflineRestoreStoreResult result = 0;
+
+  g_auto (WylFactOfflineRestoreJournal) commit = { 0 };
+  tenant_bound_abort_clone (&bound, &commit);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decide (&commit,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT), ==, WYRELOG_E_OK);
+  g_auto (WylFactOfflineRestoreJournal) out = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_tenant_bound_rollback
+        (f->fixture.policy, &bound, &commit, &result, &out), ==,
+      WYRELOG_E_POLICY);
+  g_assert_null (out.graphs);
+
+  g_auto (WylFactOfflineRestoreJournal) rollback = { 0 };
+  tenant_bound_abort_clone (&bound, &rollback);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decide (&rollback,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK), ==, WYRELOG_E_OK);
+  g_auto (WylFactOfflineRestoreJournal) unbound = { 0 };
+  tenant_bound_abort_clone (&rollback, &unbound);
+  unbound.version = WYL_FACT_OFFLINE_RESTORE_JOURNAL_VERSION;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_tenant_bound_rollback
+        (f->fixture.policy, &bound, &unbound, &result, &out), ==,
+      WYRELOG_E_POLICY);
+  g_assert_null (out.graphs);
+
+  g_auto (WylFactOfflineRestoreJournal) prepared = { 0 };
+  tenant_bound_abort_clone (&bound, &prepared);
+  prepared.version = WYL_FACT_OFFLINE_RESTORE_JOURNAL_VERSION;
+  g_auto (WylFactOfflineRestoreJournal) prepared_rollback = { 0 };
+  tenant_bound_abort_clone (&rollback, &prepared_rollback);
+  prepared_rollback.version = WYL_FACT_OFFLINE_RESTORE_JOURNAL_VERSION;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_tenant_bound_rollback
+        (f->fixture.policy, &prepared, &prepared_rollback, &result, &out), ==,
+      WYRELOG_E_POLICY);
+  g_assert_null (out.graphs);
+
+  g_auto (WylFactOfflineRestoreJournal) stale = { 0 };
+  tenant_bound_abort_clone (&bound, &stale);
+  stale.revision--;
+  g_auto (WylFactOfflineRestoreJournal) stale_rollback = { 0 };
+  tenant_bound_abort_clone (&stale, &stale_rollback);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decide (&stale_rollback,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_tenant_bound_rollback
+        (f->fixture.policy, &stale, &stale_rollback, &result, &out), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_FACT_OFFLINE_RESTORE_STORE_STALE);
+  g_assert_cmpuint (out.revision, ==, bound.revision);
+  wyl_fact_offline_restore_journal_clear (&out);
+
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_cas
+        (f->fixture.policy, bound.revision, &rollback, &result, &out), ==,
+      WYRELOG_E_POLICY);
+  g_assert_null (out.graphs);
+
+  g_autoptr (GBytes) after = session_journal_bytes (f);
+  g_assert_true (g_bytes_equal (before, after));
+}
+
+#ifdef WYL_TEST_HANDLE_SEAMS
+static wyrelog_error_t
+tenant_bound_abort_fault (WylFactOfflineRestoreRollbackCheckpoint point,
+    gpointer data)
+{
+  guint *fired = data;
+  if (point != WYL_FACT_OFFLINE_RESTORE_ROLLBACK_AFTER_BEGIN || *fired > 0)
+    return WYRELOG_E_OK;
+  (*fired)++;
+  return WYRELOG_E_IO;
+}
+#endif
+
+static void
+test_tenant_bound_abort (gconstpointer data)
+{
+#ifndef __linux__
+  /* macOS pins the same abort from a per-graph bind in macos/tenant/bind;
+   * bind-all is refused there until #1303 U6-12. */
+  g_test_skip ("tenant bind-all is Linux-only");
+  return;
+#endif
+  const gchar *mode = data;
+  gboolean partial = g_str_equal (mode, "partial");
+  SessionFixture f = { 0 };
+  session_fixture_init (&f, "success");
+  for (guint i = 0; i < 2; i++)
+    g_clear_pointer (&f.snapshots[i], wyl_fact_graph_snapshot_unref);
+  g_clear_pointer (&f.fixture.runtime,
+      wyl_fact_graph_runtime_manager_unref);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_new (&f.fixture.runtime),
+      ==, WYRELOG_E_OK);
+  gchar *active[2] = { NULL, NULL };
+  tenant_bound_abort_active (&f, active);
+  g_autofree gchar *state_before = tenant_bound_abort_state (&f);
+  g_autoptr (GHashTable) files_before = tenant_bound_abort_files (&f);
+  TenantPreflightTestJob job = { &f, 3, f.capture.manifest };
+  g_assert_cmpint (tenant_preflight_test_worker (&job), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (f.committed.revision, ==, 5);
+  wyl_fact_offline_restore_journal_clear (&f.committed);
+  if (partial)
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_bind_provisioned_old_run
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, "alpha", 5, 0, &f.committed), ==, WYRELOG_E_OK);
+  else
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, 5, 0, &f.committed), ==, WYRELOG_E_OK);
+  guint64 bound_revision = partial ? 6 : 7;
+  g_assert_cmpuint (f.committed.revision, ==, bound_revision);
+  g_assert_cmpuint (f.committed.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION);
+  g_assert_cmpint (f.committed.decision, ==,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+  for (guint i = 0; i < f.committed.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (f.committed.graphs, i);
+    if (i == 0 || !partial)
+      g_assert_cmpstr (graph->old_provisioning_uuid, ==, active[i]);
+  }
+  wyl_fact_offline_restore_journal_clear (&f.committed);
+  /* The two retires each take a begin and a complete after the decision. */
+  guint64 aborted_revision = bound_revision + 1 + 2 * 2;
+
+  if (g_str_equal (mode, "writer-refusals"))
+    tenant_bound_abort_writer_refusals (&f);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (g_str_equal (mode, "decision-lost")) {
+    wyl_policy_store_offline_restore_fail_once (f.fixture.policy,
+        WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, 0, &f.committed), ==, WYRELOG_E_IO);
+    g_assert_null (f.committed.graphs);
+    tenant_bound_abort_reopen (&f);
+    g_auto (WylFactOfflineRestoreJournal) decided = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (f.fixture.policy, session_operation, &decided), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (decided.revision, ==, bound_revision + 1);
+    g_assert_cmpint (decided.decision, ==,
+        WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK);
+    g_autofree gchar *alpha_stage = session_stage_path (&f, "alpha");
+    g_assert_true (g_file_test (alpha_stage, G_FILE_TEST_EXISTS));
+  }
+  if (g_str_equal (mode, "retire-interrupted")) {
+    guint fired = 0;
+    wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test
+      (tenant_bound_abort_fault, &fired);
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, 0, &f.committed), ==, WYRELOG_E_IO);
+    wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpuint (fired, ==, 1);
+    g_assert_null (f.committed.graphs);
+    g_auto (WylFactOfflineRestoreJournal) begun = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (f.fixture.policy, session_operation, &begun), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (begun.revision, ==, bound_revision + 2);
+    const WylFactOfflineRestoreJournalGraph *alpha =
+        g_ptr_array_index (begun.graphs, 0);
+    g_assert_cmpint (alpha->attempt, ==,
+        WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+  }
+#endif
+  tenant_bound_abort_finish (&f, aborted_revision, active, !partial,
+      state_before, files_before);
+  for (guint i = 0; i < 2; i++)
+    g_free (active[i]);
+  session_fixture_clear (&f);
+}
+
 static void
 test_tenant_provisioned_binding_all_replay_rejects (gconstpointer data)
 {
@@ -18018,8 +18362,9 @@ darwin_tenant_damage (BackupFixture *fixture, const gchar *operation,
  * with the journal byte-identical, and the same bind succeeds once the
  * damage is undone.  A stale revision is BUSY and a bound graph does not
  * bind again; the bind survives a store reopen between graphs and a lost
- * commit response.  Bind-all, commit admission and abort from the bound
- * journal still refuse with it byte-identical. */
+ * commit response.  Bind-all and commit admission from the bound journal
+ * still refuse with it byte-identical, and abort from it retires both
+ * stages and releases the operation (#1575). */
 static void
 test_tenant_bind_macos (gconstpointer data)
 {
@@ -18061,10 +18406,9 @@ test_tenant_bind_macos (gconstpointer data)
     (void) darwin_tenant_bind (&fixture, operation, "zeta", revision,
         WYRELOG_E_POLICY);
     /* With every graph bound, bind-all and commit admission still refuse
-     * before they read anything (#1303 U6-12 opens both).  So does abort:
-     * the journal store CAS takes no journal at or past
-     * WYL_FACT_OFFLINE_RESTORE_JOURNAL_SELECTED_VERSION, which
-     * TENANT_BOUND is, on every platform. */
+     * before they read anything (#1303 U6-12 opens both).  Abort works
+     * (#1575): it decides ROLLBACK through the writer scoped to a
+     * TENANT_BOUND journal, retires both stages and releases. */
     g_autoptr (GBytes) bound_journal = NULL;
     WylFactOfflineRestoreJournal committed = { 0 };
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -18094,10 +18438,28 @@ test_tenant_bind_macos (gconstpointer data)
         WYRELOG_E_OK);
     g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
           (fixture.policy, fixture.root, fixture.runtime, operation, 0,
-        &committed), ==, WYRELOG_E_POLICY);
-    g_assert_null (committed.operation_uuid);
-    assert_restore_journal_unchanged (fixture.policy, operation,
-        bound_journal, revision);
+        &committed), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (committed.graphs->len, ==, 2);
+    g_assert_cmpuint (committed.revision, ==,
+        revision + 1 + 2 * committed.graphs->len);
+    g_assert_cmpint (committed.decision, ==,
+        WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_recovery (&committed),
+        ==, WYL_FACT_OFFLINE_RESTORE_RECOVERY_COMPLETE);
+    const guint64 aborted = committed.revision;
+    wyl_fact_offline_restore_journal_clear (&committed);
+    g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+            operation);
+    g_autofree gchar *alpha_stage = graph_file_path (&fixture, "alpha",
+            stage_name);
+    g_autofree gchar *zeta_stage = graph_file_path (&fixture, "zeta",
+            stage_name);
+    g_assert_false (g_file_test (alpha_stage, G_FILE_TEST_EXISTS));
+    g_assert_false (g_file_test (zeta_stage, G_FILE_TEST_EXISTS));
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_release_run
+          (fixture.policy, fixture.root, fixture.runtime, operation,
+        aborted, 0), ==, WYRELOG_E_OK);
+    assert_restore_operation_aborted (fixture.policy, operation, 2);
   } else if (g_str_equal (mode, "lost-response")) {
 #ifndef WYL_TEST_HANDLE_SEAMS
     g_test_skip ("needs the policy store commit-response seam");
@@ -28141,6 +28503,18 @@ main (int argc, char **argv)
       "restart", test_tenant_provisioned_binding_all);
   g_test_add_data_func ("/fact-offline-backup-source/tenant-provisioned-binding/lost-response",
       "lost-response", test_tenant_provisioned_binding_all);
+#endif
+  g_test_add_data_func ("/fact-offline-backup-source/tenant-bound-abort/bound",
+      "bound", test_tenant_bound_abort);
+  g_test_add_data_func ("/fact-offline-backup-source/tenant-bound-abort/partial",
+      "partial", test_tenant_bound_abort);
+  g_test_add_data_func ("/fact-offline-backup-source/tenant-bound-abort/writer-refusals",
+      "writer-refusals", test_tenant_bound_abort);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  g_test_add_data_func ("/fact-offline-backup-source/tenant-bound-abort/decision-lost",
+      "decision-lost", test_tenant_bound_abort);
+  g_test_add_data_func ("/fact-offline-backup-source/tenant-bound-abort/retire-interrupted",
+      "retire-interrupted", test_tenant_bound_abort);
 #endif
   g_test_add_data_func ("/fact-offline-backup-source/tenant-commit-resume-v5",
       NULL, test_tenant_commit_resume_v5);
