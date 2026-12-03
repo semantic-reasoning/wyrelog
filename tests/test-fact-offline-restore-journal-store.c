@@ -2960,12 +2960,12 @@ static void
 tenant_evidence_select_tamper (void)
 {
   static const gchar *tampers[] = {
-    "UPDATE fact_graph_provisioning SET darwin_operation_evidence="
-    "zeroblob(56) WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';",
-    "UPDATE fact_graph_provisioning SET darwin_operation_evidence=NULL "
-    "WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';",
-    "UPDATE fact_tenant_restore_replacements SET "
-    "darwin_operation_evidence=NULL WHERE graph_id='zeta';",
+    ("UPDATE fact_graph_provisioning SET darwin_operation_evidence="
+    "zeroblob(56) WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';"),
+    ("UPDATE fact_graph_provisioning SET darwin_operation_evidence=NULL "
+    "WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';"),
+    ("UPDATE fact_tenant_restore_replacements SET "
+    "darwin_operation_evidence=NULL WHERE graph_id='zeta';"),
   };
   g_autoptr (GBytes) alpha = tenant_evidence (0xa1, 56);
   g_autoptr (GBytes) zeta = tenant_evidence (0x2e, 56);
@@ -2992,6 +2992,7 @@ tenant_evidence_select_tamper (void)
   }
 }
 
+#ifdef __APPLE__
 static gint
 provisioning_count (wyl_policy_store_t *store, const gchar *phase)
 {
@@ -3006,10 +3007,12 @@ provisioning_count (wyl_policy_store_t *store, const gchar *phase)
   sqlite3_finalize (stmt);
   return count;
 }
+#endif
 
 /* On macOS a selected ACTIVE row without evidence could never be opened, so
  * selection refuses before its effect and writes nothing; elsewhere the
- * evidence is optional and selection carries NULL. */
+ * evidence is optional and selection carries each row's evidence, NULL for a
+ * row that has none. */
 static void
 tenant_evidence_select_unevidenced (void)
 {
