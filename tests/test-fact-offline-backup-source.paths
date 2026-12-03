@@ -364,6 +364,17 @@
 /fact-offline-backup-source/macos/tenant/publish/rename/sibling-published-substituted-main
 /fact-offline-backup-source/macos/tenant/publish/rename/substituted-stage
 /fact-offline-backup-source/macos/tenant/publish/rename/substituted-stage-inode
+/fact-offline-backup-source/macos/tenant/reserve/applied
+/fact-offline-backup-source/macos/tenant/reserve/evidence
+/fact-offline-backup-source/macos/tenant/reserve/intruder
+/fact-offline-backup-source/macos/tenant/reserve/lock
+/fact-offline-backup-source/macos/tenant/reserve/lost-response
+/fact-offline-backup-source/macos/tenant/reserve/phase-not-6
+/fact-offline-backup-source/macos/tenant/reserve/rollback-missing
+/fact-offline-backup-source/macos/tenant/reserve/second-pass
+/fact-offline-backup-source/macos/tenant/reserve/stale-active
+/fact-offline-backup-source/macos/tenant/reserve/strays
+/fact-offline-backup-source/macos/tenant/reserve/substituted-main
 /fact-offline-backup-source/macos/tenant/retain/commit-retain/applied
 /fact-offline-backup-source/macos/tenant/retain/commit-retain/begin-response
 /fact-offline-backup-source/macos/tenant/retain/commit-retain/both-forward

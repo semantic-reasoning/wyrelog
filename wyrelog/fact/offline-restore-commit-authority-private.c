@@ -1408,7 +1408,6 @@ wyrelog_error_t wyl_fact_offline_restore_graph_commit_published_prove_terminal(
 }
 #endif
 #if defined(__linux__) || defined(__APPLE__)
-#ifdef __linux__
 
 static wyrelog_error_t tenant_reserve_effect(GBytes *canonical_journal,
     const GPtrArray *active_uuids,
@@ -1461,18 +1460,36 @@ static wyrelog_error_t tenant_reserve_effect(GBytes *canonical_journal,
                 context->resolver);
       if (rc == WYRELOG_E_OK)
         rc = check_runtime(context->runtime, &held->key);
+#ifdef __APPLE__
+      /* The published namespace by the held ACTIVE evidence, with the
+       * replacement this transaction is about to commit, as a graph
+       * restore proves its reserved phase.  Its closed inventory admits no
+       * provisioning name at all, so nothing is under the replacement yet
+       * (ADR 0006, "Restore replacement evidence").  The held operation is
+       * graph->old_provisioning_uuid by construction: the evidence read
+       * refuses another, and old_uuid was compared with it above, so there
+       * is no stale-operation BUSY here. */
+      if (rc == WYRELOG_E_OK)
+        rc = darwin_post_publish_refusal
+              (wyl_fact_graph_restore_darwin_post_publish_shape_open
+                  (context->resolver, &held->directory, context->lease,
+                held->darwin_provisioning_uuid, &held->darwin_evidence,
+                journal.operation_uuid, new_uuid,
+                &graph->expected_main_identity,
+                &graph->staged_main_identity, graph->logical_bytes));
+#else
       if (rc == WYRELOG_E_OK)
         rc = wyl_fact_graph_restore_tenant_reserved_post_publish_shape_open(
           context->resolver, &held->directory, context->lease, old_uuid,
           journal.operation_uuid, new_uuid, &graph->expected_main_identity,
           &graph->staged_main_identity);
+#endif
       if (rc != WYRELOG_E_OK)
         return rc;
     }
   }
   return WYRELOG_E_OK;
 }
-#endif
 
 typedef struct
 {
@@ -2779,7 +2796,7 @@ wyl_fact_offline_restore_tenant_reserve_replacements_run
       || runtime == NULL || operation_uuid == NULL || expected_revision == 0
       || expected_revision >= G_MAXINT64 || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -2834,6 +2851,15 @@ wyl_fact_offline_restore_tenant_reserve_replacements_run
     else
       graph_count = journal.graphs->len;
   }
+#ifdef __APPLE__
+  /* Every graph's ACTIVE record and evidence, read before any graph is
+   * quiesced or opened and so before the reservation transaction: a
+   * missing, malformed or foreign record refuses with the journal
+   * untouched. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_provenance_load_all (policy, &journal, held,
+            graph_count);
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -2886,6 +2912,9 @@ wyl_fact_offline_restore_tenant_reserve_replacements_run
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_policy_offline_restore_record_free (committed);

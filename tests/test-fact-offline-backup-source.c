@@ -19290,6 +19290,114 @@ darwin_tenant_v5_run (BackupFixture *fixture, const gchar *operation,
   return committed;
 }
 
+/* The stored journal is the v6 reservation at revision: alpha then zeta,
+ * each with a replacement of its own that is neither its old operation nor
+ * the sibling's, and one reservation row per graph in journal order, phase
+ * reserved and without evidence.  Each graph still has its one ACTIVE
+ * provisioning record, the journal's old operation, and its directory is
+ * as published: the staged object at the main name, the old main at the
+ * rollback name and no provisioning name of the replacement. */
+static void
+darwin_tenant_reserved (BackupFixture *fixture, const gchar *operation,
+    guint64 revision)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION);
+  g_assert_cmpuint (journal.revision, ==, revision);
+  g_assert_cmpuint (journal.graphs->len, ==, 2);
+  for (guint i = 0; i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    const WylFactOfflineRestoreJournalGraph *sibling =
+        g_ptr_array_index (journal.graphs, 1 - i);
+    g_assert_cmpstr (graph->graph_id, ==, i == 0 ? "alpha" : "zeta");
+    g_assert_nonnull (graph->replacement_provisioning_uuid);
+    g_assert_cmpstr (graph->replacement_provisioning_uuid, !=,
+        graph->old_provisioning_uuid);
+    g_assert_cmpstr (graph->replacement_provisioning_uuid, !=,
+        sibling->replacement_provisioning_uuid);
+    g_autofree gchar *active = darwin_active_provisioning (fixture,
+            graph->graph_id, NULL);
+    g_assert_cmpstr (active, ==, graph->old_provisioning_uuid);
+    g_autofree gchar *main_path = graph_file_path (fixture, graph->graph_id,
+            "facts.duckdb");
+    const WylFactArtifactInventoryIdentity at_main =
+        darwin_file_identity (main_path);
+    g_assert_true (wyl_fact_artifact_inventory_identity_equal
+          (&graph->staged_main_identity, &at_main));
+    g_autofree gchar *rollback_path = darwin_tenant_rollback_path (fixture,
+            operation, graph->graph_id);
+    const WylFactArtifactInventoryIdentity at_rollback =
+        darwin_file_identity (rollback_path);
+    g_assert_true (wyl_fact_artifact_inventory_identity_equal
+          (&graph->expected_main_identity, &at_rollback));
+    g_autofree gchar *companion = g_strdup_printf ("provision-%s.sqlite",
+            graph->replacement_provisioning_uuid);
+    g_autofree gchar *companion_path = graph_file_path (fixture,
+            graph->graph_id, companion);
+    g_assert_false (g_file_test (companion_path, G_FILE_TEST_EXISTS));
+  }
+  wyl_fact_offline_restore_journal_clear (&journal);
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_load (fixture->policy,
+      operation, &record), ==, WYRELOG_E_OK);
+  g_autoptr (GPtrArray) rows = NULL;
+  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_rows_load
+        (fixture->policy, record, &rows), ==, WYRELOG_E_OK);
+  wyl_policy_offline_restore_record_free (record);
+  g_assert_cmpuint (rows->len, ==, 2);
+  for (guint i = 0; i < rows->len; i++) {
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index (rows, i);
+    g_assert_cmpstr (row->graph_id, ==, i == 0 ? "alpha" : "zeta");
+    g_assert_cmpstr (row->phase, ==, "reserved");
+    g_assert_null (row->darwin_operation_evidence);
+  }
+}
+
+/* The tenant replacement reservation from revision.  A refusal leaves the
+ * output cleared and the journal byte-identical, so a TENANT_BOUND journal
+ * stays TENANT_BOUND, and returns the stored revision.  A reservation
+ * writes revision + 1, the journal darwin_tenant_reserved describes, and
+ * returns it. */
+static guint64
+darwin_tenant_reserve (BackupFixture *fixture, const gchar *operation,
+    guint64 revision, gint64 drain_timeout_us, wyrelog_error_t expected)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  const guint64 current = journal.revision;
+  g_autoptr (GBytes) before = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &before), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  g_assert_cmpint (wyl_fact_offline_restore_tenant_reserve_replacements_run
+        (fixture->policy, fixture->root, fixture->runtime, operation,
+      revision, drain_timeout_us, &journal), ==, expected);
+  if (expected != WYRELOG_E_OK) {
+    g_assert_null (journal.operation_uuid);
+    assert_restore_journal_unchanged (fixture->policy, operation, before,
+        current);
+    return current;
+  }
+  g_assert_cmpuint (journal.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION);
+  g_assert_cmpuint (journal.revision, ==, revision + 1);
+  const guint64 reserved = journal.revision;
+  g_autoptr (GBytes) out = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &out), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  assert_restore_journal_unchanged (fixture->policy, operation, out,
+      reserved);
+  darwin_tenant_reserved (fixture, operation, reserved);
+  return reserved;
+}
+
 #ifdef WYL_TEST_HANDLE_SEAMS
 /* Stops graph_id's step from a fresh attempt once at point: the run reports
  * IO with the attempt journaled UNKNOWN at revision + 1, whether point
@@ -19332,6 +19440,96 @@ darwin_tenant_retain_pending (BackupFixture *fixture, const gchar *operation,
   const guint64 pending = journal.revision;
   wyl_fact_offline_restore_journal_clear (&journal);
   return pending;
+}
+
+/* The reservation checkpoint of darwin_reserve_intrude: every graph it is
+ * called for, in order, and the file it put into into_graph's directory
+ * when called for at_graph, named for the replacement it was given. */
+typedef struct
+{
+  BackupFixture *fixture;
+  const gchar *at_graph;
+  const gchar *into_graph;
+  GString *seen;
+  gchar *replacement;
+  gchar *intruder;
+} DarwinReserveIntruder;
+
+/* The macOS twin of tenant_reserve_intrude: at at_graph, a 0600
+ * provision-<replacement>.sqlite in into_graph's directory, which the
+ * closed post-publish inventory refuses. */
+static wyrelog_error_t
+darwin_reserve_intrude (const gchar *graph_id, const gchar *replacement_uuid,
+    gpointer data)
+{
+  DarwinReserveIntruder *intruder = data;
+  g_string_append_printf (intruder->seen, "%s%s",
+      intruder->seen->len > 0 ? "," : "", graph_id);
+  if (g_strcmp0 (graph_id, intruder->at_graph) != 0)
+    return WYRELOG_E_OK;
+  g_assert_null (intruder->intruder);
+  g_autofree gchar *basename = g_strdup_printf ("provision-%s.sqlite",
+          replacement_uuid);
+  intruder->replacement = g_strdup (replacement_uuid);
+  intruder->intruder = graph_file_path (intruder->fixture,
+          intruder->into_graph, basename);
+  if (!g_file_set_contents (intruder->intruder, "foreign", -1, NULL)
+      || g_chmod (intruder->intruder, 0600) != 0)
+    return WYRELOG_E_IO;
+  return WYRELOG_E_OK;
+}
+
+/* The reservation checkpoint of the lock case: each graph's
+ * facts.duckdb.lock is there while the transaction proves that graph,
+ * counted per call. */
+static wyrelog_error_t
+darwin_reserve_lock_present (const gchar *graph_id,
+    const gchar *replacement_uuid, gpointer data)
+{
+  BackupFixture *fixture = ((gpointer *) data)[0];
+  guint *count = ((gpointer *) data)[1];
+  (void) replacement_uuid;
+  g_autofree gchar *lock = graph_file_path (fixture, graph_id,
+          "facts.duckdb.lock");
+  if (!g_file_test (lock, G_FILE_TEST_IS_REGULAR))
+    return WYRELOG_E_IO;
+  (*count)++;
+  return WYRELOG_E_OK;
+}
+
+/* One reservation with darwin_reserve_intrude set at at_graph into
+ * into_graph: POLICY with the journal unchanged, the checkpoint having
+ * seen exactly seen, and the intruder, named for the replacement the
+ * checkpoint was given, in into_graph's directory, which is then cleared.
+ * Returns that replacement. */
+static gchar *
+darwin_tenant_reserve_intruded (BackupFixture *fixture,
+    const gchar *operation, guint64 revision, const gchar *at_graph,
+    const gchar *into_graph, const gchar *seen)
+{
+  DarwinReserveIntruder intruder = {
+    .fixture = fixture, .at_graph = at_graph, .into_graph = into_graph,
+    .seen = g_string_new (NULL),
+  };
+  wyl_fact_offline_restore_tenant_reserve_set_checkpoint_for_test
+    (darwin_reserve_intrude, &intruder);
+  (void) darwin_tenant_reserve (fixture, operation, revision, 0,
+      WYRELOG_E_POLICY);
+  wyl_fact_offline_restore_tenant_reserve_set_checkpoint_for_test (NULL,
+      NULL);
+  g_assert_cmpstr (intruder.seen->str, ==, seen);
+  g_string_free (intruder.seen, TRUE);
+  g_assert_nonnull (intruder.intruder);
+  g_assert_nonnull (intruder.replacement);
+  g_autofree gchar *basename = g_strdup_printf ("provision-%s.sqlite",
+          intruder.replacement);
+  g_autofree gchar *expected = graph_file_path (fixture, into_graph,
+          basename);
+  g_assert_cmpstr (intruder.intruder, ==, expected);
+  g_assert_true (g_file_test (intruder.intruder, G_FILE_TEST_IS_REGULAR));
+  g_assert_cmpint (g_remove (intruder.intruder), ==, 0);
+  g_free (intruder.intruder);
+  return intruder.replacement;
 }
 #endif
 #endif
@@ -20092,9 +20290,10 @@ test_tenant_commit_publish_macos (gconstpointer data)
             revision, WYRELOG_E_OK);
     steps = 4;
     /* Both graphs are PUBLISHED_DURABLE.  The completion proof holds by
-     * evidence (#1303 U6-5) and writes nothing; the resume dispatcher and
-     * the reservation still refuse on macOS (#1303 U6-12 and U6-7).  The
-     * journal stays byte-identical throughout. */
+     * evidence (#1303 U6-5) and writes nothing, and the resume dispatcher
+     * still refuses on macOS (#1303 U6-12), with the journal
+     * byte-identical; since #1303 U6-7 the reservation runs there and
+     * moves the journal to v6. */
     g_autoptr (GBytes) durable = NULL;
     WylFactOfflineRestoreJournal committed = { 0 };
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -20113,7 +20312,6 @@ test_tenant_commit_publish_macos (gconstpointer data)
         WylFactGraphRuntimeManager *, const gchar *, guint64, gint64,
         WylFactOfflineRestoreJournal *) = {
       wyl_fact_offline_restore_tenant_commit_resume_one,
-      wyl_fact_offline_restore_tenant_reserve_replacements_run,
     };
     for (guint i = 0; i < G_N_ELEMENTS (gated); i++) {
       g_assert_cmpint (gated[i] (fixture.policy, fixture.root,
@@ -20123,6 +20321,8 @@ test_tenant_commit_publish_macos (gconstpointer data)
       assert_restore_journal_unchanged (fixture.policy, operation, durable,
           revision);
     }
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_OK);
   } else if (g_str_equal (mode, "sibling-published-substituted-main")
       || g_str_equal (mode, "sibling-published-stray")) {
     /* alpha is PUBLISHED, so zeta's PUBLISH re-proves it through
@@ -20737,6 +20937,291 @@ test_tenant_commit_v5_dispatch_macos (gconstpointer data)
   } else {
     g_assert_not_reached ();
   }
+  g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
+  remove_tree (bundle_root);
+  destination_capture_clear (&capture);
+  fixture_clear (&fixture);
+#endif
+}
+
+/* macOS (#1303 U6-7): with both graphs PUBLISHED_DURABLE, the tenant
+ * replacement reservation reads every graph's ACTIVE record and evidence
+ * before any graph is quiesced, then in one transaction proves each graph's
+ * published namespace twice, by that evidence and the replacement being
+ * reserved, through the Darwin post-publish shape, and commits the v6
+ * journal with one reserved row per graph, without evidence, and nothing
+ * on disk.  It answers BUSY for a stale revision, a held root writer lease
+ * or a spent drain deadline, and POLICY for a graph not yet durable, a
+ * substituted main on either graph, a parked rollback name (the shape's
+ * NOT_FOUND mapped by darwin_post_publish_refusal), a stray entry, missing
+ * or wrong evidence, an ACTIVE operation other than the one the journal
+ * pins, and a provisioning name that appears inside the transaction, at
+ * either pass, each with the journal byte-identical at v5; the same
+ * reservation commits once the damage is undone, and with the transition
+ * lock beside each main.  A lost commit response leaves the reservation
+ * durable. */
+static void
+test_tenant_reserve_macos (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS tenant replacement reservation");
+#else
+  const gchar *mode = data;
+  const WylFactArtifactMainTransitionOp P =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH;
+  const WylFactArtifactMainTransitionOp D =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_PUBLISH_DIR;
+  const gchar *operation = "018f22d0-7b6d-7a5b-8c31-1234567a0077";
+  BackupFixture fixture = { 0 };
+  DestinationCapture capture;
+  g_autofree gchar *bundle_root = NULL;
+  g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
+  darwin_restore_fixture_init (&fixture,
+      "wyl-offline-restore-tenant-reserve-mac-XXXXXX", &capture,
+      &bundle_root, &bundle);
+  guint64 revision = 0;
+  if (g_str_equal (mode, "phase-not-6")) {
+    /* alpha PUBLISHED_DURABLE and zeta only PUBLISHED: refused by the
+     * run's phase check before any graph is read, then reserved once
+     * zeta's directory is flushed. */
+    revision = darwin_tenant_both_retained (&fixture, &capture, bundle,
+            operation);
+    revision = darwin_tenant_publish_step (&fixture, operation, P, "alpha",
+            revision, WYRELOG_E_OK);
+    revision = darwin_tenant_publish_step (&fixture, operation, P, "zeta",
+            revision, WYRELOG_E_OK);
+    revision = darwin_tenant_publish_step (&fixture, operation, D, "alpha",
+            revision, WYRELOG_E_OK);
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_POLICY);
+    revision = darwin_tenant_publish_step (&fixture, operation, D, "zeta",
+            revision, WYRELOG_E_OK);
+  } else {
+    revision = darwin_tenant_both_durable (&fixture, &capture, bundle,
+            operation);
+  }
+  if (g_str_equal (mode, "applied")) {
+    (void) darwin_tenant_reserve (&fixture, operation, revision - 1, 0,
+        WYRELOG_E_BUSY);
+    (void) darwin_tenant_reserve (&fixture, operation, revision + 1, 0,
+        WYRELOG_E_BUSY);
+    /* With the root writer lease held here, the run reaches the lease and
+     * answers BUSY. */
+    WylFactRootWriterLease *lease = NULL;
+    g_assert_cmpint (wyl_fact_root_writer_lease_acquire (fixture.root,
+        &lease), ==, WYRELOG_E_OK);
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_BUSY);
+    wyl_fact_root_writer_lease_release (lease);
+    /* A one-microsecond drain is spent by the second graph's deadline
+     * check at the latest: BUSY, not a mapped refusal. */
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 1,
+        WYRELOG_E_BUSY);
+    const guint64 reserved = darwin_tenant_reserve (&fixture, operation,
+            revision, 0, WYRELOG_E_OK);
+    g_assert_cmpuint (reserved, ==, revision + 1);
+    /* v6 is past the reservation: a replay refuses on its version and the
+     * old revision is stale. */
+    (void) darwin_tenant_reserve (&fixture, operation, reserved, 0,
+        WYRELOG_E_POLICY);
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_BUSY);
+    /* No run open on macOS re-enters a v6 journal: the completion proof,
+     * the v5 dispatcher and a tenant step refuse on its version, and the
+     * companion sync and the replacements dispatcher stay closed there
+     * until #1303 U6-8 and U6-9, which flip these two. */
+    darwin_tenant_v5_prove (&fixture, operation, reserved, 0,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_v5_run (&fixture, operation, reserved,
+        0, WYRELOG_E_POLICY), ==, reserved);
+    g_assert_cmpuint (darwin_tenant_publish_step (&fixture, operation, D,
+        "alpha", reserved, WYRELOG_E_POLICY), ==, reserved);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    g_autoptr (GBytes) v6 = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &v6), ==, WYRELOG_E_OK);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_companion_sync_run
+          (fixture.policy, fixture.root, fixture.runtime, operation,
+        "alpha", reserved, 0, &journal), ==, WYRELOG_E_POLICY);
+    g_assert_null (journal.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation, v6,
+        reserved);
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_replacements_run
+          (fixture.policy, fixture.root, fixture.runtime, operation,
+        reserved, 0, &journal), ==, WYRELOG_E_POLICY);
+    g_assert_null (journal.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation, v6,
+        reserved);
+    darwin_tenant_reserved (&fixture, operation, reserved);
+    revision = 0;
+  } else if (g_str_equal (mode, "substituted-main")) {
+    /* Same bytes on a new inode at either graph's main name, refused by the
+     * shape, so the effect's loop covers every graph. */
+    const gchar *graphs[] = { "alpha", "zeta" };
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      darwin_tenant_damage (&fixture, operation, graphs[i], mode, FALSE,
+          NULL);
+      (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+          WYRELOG_E_POLICY);
+      darwin_tenant_damage (&fixture, operation, graphs[i], mode, TRUE,
+          NULL);
+    }
+  } else if (g_str_equal (mode, "rollback-missing")) {
+    /* The shape's RETAINED_ROLLBACK witness answers NOT_FOUND for a parked
+     * rollback name, which darwin_post_publish_refusal maps to POLICY. */
+    g_autofree gchar *rollback = darwin_tenant_rollback_path (&fixture,
+            operation, "alpha");
+    g_autofree gchar *parked = g_build_filename (fixture.root,
+            "parked-rollback.duckdb", NULL);
+    g_assert_cmpint (g_rename (rollback, parked), ==, 0);
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_POLICY);
+    g_assert_cmpint (g_rename (parked, rollback), ==, 0);
+  } else if (g_str_equal (mode, "strays")) {
+    /* A sidecar, a recreated stage and a foreign operation's provisioning
+     * name, refused by the closed post-publish inventory; the old ACTIVE
+     * operation's own legacy name, by the witness the shape opens first. */
+    g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+            operation);
+    g_autofree gchar *random = g_uuid_string_random ();
+    g_autofree gchar *foreign = g_strdup_printf ("provision-%s.sqlite",
+            random);
+    g_autofree gchar *active = darwin_active_provisioning (&fixture, "alpha",
+            NULL);
+    g_autofree gchar *legacy = g_strdup_printf ("provision-%s.sqlite",
+            active);
+    const gchar *names[] = { "facts.duckdb.wal", stage_name, foreign, legacy };
+    for (guint i = 0; i < G_N_ELEMENTS (names); i++) {
+      darwin_tenant_stray (&fixture, "alpha", names[i], TRUE);
+      (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+          WYRELOG_E_POLICY);
+      darwin_tenant_stray (&fixture, "alpha", names[i], FALSE);
+    }
+  } else if (g_str_equal (mode, "lock")) {
+    /* The commit steps leave the transition lock, facts.duckdb.lock, in
+     * each graph's directory.  The closed post-publish inventory admits it,
+     * so the reservation commits with it there throughout the transaction,
+     * and leaves the same file in place. */
+    const gchar *graphs[] = { "alpha", "zeta" };
+    WylFactArtifactInventoryIdentity before[G_N_ELEMENTS (graphs)];
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      g_autofree gchar *lock = graph_file_path (&fixture, graphs[i],
+              "facts.duckdb.lock");
+      g_assert_true (g_file_test (lock, G_FILE_TEST_IS_REGULAR));
+      before[i] = darwin_file_identity (lock);
+    }
+#ifdef WYL_TEST_HANDLE_SEAMS
+    guint proved = 0;
+    gpointer lock_data[] = { &fixture, &proved };
+    wyl_fact_offline_restore_tenant_reserve_set_checkpoint_for_test
+      (darwin_reserve_lock_present, lock_data);
+#endif
+    g_assert_cmpuint (darwin_tenant_reserve (&fixture, operation, revision,
+        0, WYRELOG_E_OK), ==, revision + 1);
+#ifdef WYL_TEST_HANDLE_SEAMS
+    wyl_fact_offline_restore_tenant_reserve_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpuint (proved, ==, G_N_ELEMENTS (graphs));
+#endif
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      g_autofree gchar *lock = graph_file_path (&fixture, graphs[i],
+              "facts.duckdb.lock");
+      const WylFactArtifactInventoryIdentity after =
+          darwin_file_identity (lock);
+      g_assert_true (wyl_fact_artifact_inventory_identity_equal (&before[i],
+          &after));
+    }
+    revision = 0;
+  } else if (g_str_equal (mode, "evidence")) {
+    /* zeta's record without evidence, refused by the read of every graph's
+     * record before any is quiesced; alpha's naming another volume, by the
+     * shape's witness. */
+    g_autoptr (GBytes) zeta_saved = NULL;
+    darwin_tenant_damage (&fixture, operation, "zeta", "missing-evidence",
+        FALSE, &zeta_saved);
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_POLICY);
+    darwin_tenant_damage (&fixture, operation, "zeta", "missing-evidence",
+        TRUE, &zeta_saved);
+    g_autoptr (GBytes) alpha_saved = NULL;
+    darwin_tenant_damage (&fixture, operation, "alpha", "wrong-evidence",
+        FALSE, &alpha_saved);
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_POLICY);
+    darwin_tenant_damage (&fixture, operation, "alpha", "wrong-evidence",
+        TRUE, &alpha_saved);
+  } else if (g_str_equal (mode, "stale-active")) {
+    /* zeta's ACTIVE record renamed to another operation: the read of every
+     * graph's record, which pins each to the journal's old operation,
+     * refuses before any graph is quiesced. */
+    g_autofree gchar *active = darwin_active_provisioning (&fixture, "zeta",
+            NULL);
+    darwin_rewrite_graph_active_uuid (&fixture, "zeta",
+        "018f22d0-7b6d-7a5b-8c31-1234567a00ff");
+    (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+        WYRELOG_E_POLICY);
+    darwin_rewrite_graph_active_uuid (&fixture, "zeta", active);
+  } else if (g_str_equal (mode, "intruder")
+      || g_str_equal (mode, "second-pass")
+      || g_str_equal (mode, "lost-response")) {
+#ifndef WYL_TEST_HANDLE_SEAMS
+    g_test_skip ("needs the tenant reservation checkpoint and the policy"
+        " store commit-response seam");
+    revision = 0;
+#else
+    if (g_str_equal (mode, "intruder")) {
+      /* alpha's replacement provisioning name in alpha's directory before
+       * alpha's first proof: the closed inventory refuses it inside the
+       * transaction, which commits nothing. */
+      g_autofree gchar *replacement = darwin_tenant_reserve_intruded
+            (&fixture, operation, revision, "alpha", "alpha", "alpha");
+      const guint64 reserved = darwin_tenant_reserve (&fixture, operation,
+              revision, 0, WYRELOG_E_OK);
+      WylFactOfflineRestoreJournal journal = { 0 };
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (journal.revision, ==, reserved);
+      g_assert_cmpstr (darwin_journal_graph (&journal,
+          "alpha")->replacement_provisioning_uuid, !=, replacement);
+      wyl_fact_offline_restore_journal_clear (&journal);
+      revision = 0;
+    } else if (g_str_equal (mode, "second-pass")) {
+      /* The first pass proves alpha, then zeta's checkpoint drops zeta's
+       * replacement name into alpha's directory; zeta still passes, and the
+       * second pass re-proves alpha and refuses. */
+      g_autofree gchar *replacement = darwin_tenant_reserve_intruded
+            (&fixture, operation, revision, "zeta", "alpha", "alpha,zeta");
+      g_assert_nonnull (replacement);
+    } else {
+      /* The commit is durable but reported as IO: after a restart of the
+       * store the journal is reserved at the next revision, and the
+       * reservation from the old one is stale. */
+      WylFactOfflineRestoreJournal committed = { 0 };
+      wyl_policy_store_offline_restore_fail_once (fixture.policy,
+          WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+      g_assert_cmpint (wyl_fact_offline_restore_tenant_reserve_replacements_run
+            (fixture.policy, fixture.root, fixture.runtime, operation,
+          revision, 0, &committed), ==, WYRELOG_E_IO);
+      g_assert_null (committed.operation_uuid);
+      darwin_policy_reopen (&fixture);
+      darwin_tenant_reserved (&fixture, operation, revision + 1);
+      (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
+          WYRELOG_E_BUSY);
+      revision = 0;
+    }
+#endif
+  } else if (!g_str_equal (mode, "phase-not-6")) {
+    g_assert_not_reached ();
+  }
+  /* The positive control for every refusal above: the same reservation
+   * commits once the damage is undone. */
+  if (revision != 0)
+    g_assert_cmpuint (darwin_tenant_reserve (&fixture, operation, revision,
+        0, WYRELOG_E_OK), ==, revision + 1);
   g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
   remove_tree (bundle_root);
   destination_capture_clear (&capture);
@@ -29776,6 +30261,41 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/v5/dispatch/deadline",
       "deadline", test_tenant_commit_v5_dispatch_macos);
+  /* The macOS tenant replacement reservation (#1303 U6-7) under
+   * macos/tenant/reserve, for its own suite; each case skips off macOS. */
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/applied",
+      "applied", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/phase-not-6",
+      "phase-not-6", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/substituted-main",
+      "substituted-main", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/rollback-missing",
+      "rollback-missing", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/strays",
+      "strays", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/lock",
+      "lock", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/evidence",
+      "evidence", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/stale-active",
+      "stale-active", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/intruder",
+      "intruder", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/second-pass",
+      "second-pass", test_tenant_reserve_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/reserve/lost-response",
+      "lost-response", test_tenant_reserve_macos);
   /* macOS ports of the graph commit steps; each case skips off macOS. */
   g_test_add_data_func ("/fact-offline-backup-source/macos/commit-sync-staged",
       "applied", test_graph_commit_sync_staged_macos);
