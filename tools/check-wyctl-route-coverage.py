@@ -193,6 +193,7 @@ def strip_comments(source: str) -> str:
 C_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
 
 
+@functools.lru_cache(maxsize=8)
 def blank_literals(source: str) -> str:
     """Blank the inside of every string and character literal, keeping every
     offset, so a brace in "}" or '{' is not counted as one."""
@@ -200,6 +201,7 @@ def blank_literals(source: str) -> str:
                          + m.group(0)[-1], source)
 
 
+@functools.lru_cache(maxsize=128)
 def function_body(source: str, name: str) -> str:
     """Return the body of the one definition of NAME, GNU style: the name
     at column 0 and the opening brace on its own line after the parameters.
