@@ -513,11 +513,13 @@ Until then the effects of a refused step compiled on macOS but were
 unreachable there, and a direct caller could leave a journal short of
 publication; U6-2 to U6-4b ship together for that reason. A decided macOS
 tenant journal is still reachable only by a direct library caller, because
-tenant admission still refuses (#1303 U6-12), and it stops at
-`PUBLISHED_DURABLE`: since #1303 U6-5 the completion proof and the v5
-resume dispatcher run there (see "macOS tenant completion proof and
-resume"), but the replacement reservation stays closed until U6-7 and
-the later tenant resume dispatchers stay Linux-only.
+tenant admission still refuses (#1303 U6-12). Since #1303 U6-5 the
+completion proof and the v5 resume dispatcher run there (see "macOS tenant
+completion proof and resume"), and since #1303 U6-7 the replacement
+reservation too (see "macOS tenant replacement reservation"), so a direct
+caller stops at a v6 journal with every replacement row `reserved`; the
+companion sync and the later steps (U6-8 to U6-11) and the later tenant
+resume dispatchers stay Linux-only.
 
 The guard pins the step's gate and the form and position of an interim
 refusal, and couples such a refusal to porting: an admitted step may reach
@@ -730,8 +732,9 @@ refuse off Linux behind `#ifndef __linux__`: the replacements dispatcher,
 which reaches the reservation, the companion sync and selection; the
 selected-cleanup dispatcher, which reaches `FINALIZE` and promotion; and
 `wyl_fact_offline_restore_tenant_commit_resume_one`, which the daemon's
-tenant resume calls. The reservation itself refuses on macOS until
-#1303 U6-7, and bind-all and tenant admission until U6-12 (see "Commit
+tenant resume calls. The reservation itself runs on macOS since #1303
+U6-7, by direct call only (see "macOS tenant replacement reservation"),
+and bind-all and tenant admission refuse until U6-12 (see "Commit
 admission (macOS)").
 
 The guard pins the proof's gate (E_TENANT_V5_PROVE_GATE); its three
@@ -760,6 +763,126 @@ an `UNKNOWN` attempt, a namespace wedge and a spent deadline. They run in
 their own meson suites, `fact-offline-restore-macos-tenant-v5-prove` and
 `fact-offline-restore-macos-tenant-v5-dispatch`, which
 `fact-offline-restore-macos-tenant` excludes.
+
+### macOS tenant replacement reservation
+
+The tenant replacement reservation,
+`wyl_fact_offline_restore_tenant_reserve_replacements_run`, runs on macOS
+by evidence (#1303 U6-7), opened in place. Its shared body is unchanged: it
+takes the root writer lease and binds the fact root, answers
+`WYRELOG_E_BUSY` unless the stored record holds the journal's bytes at the
+expected revision, and refuses with `WYRELOG_E_POLICY` a journal that is
+not a decided tenant `COMMIT` at the `TENANT_BOUND` version, or one with a
+graph not `PUBLISHED_DURABLE` with `FINALIZE` next and its attempt
+completed. After the held allocation the Apple-only read loads every
+graph's `ACTIVE` record and evidence, before any graph is quiesced or
+opened and so before the transaction, as in the other tenant runs. Then,
+graph by graph, the drain deadline, the quiescence and the directory open,
+and one store transaction,
+`wyl_policy_store_tenant_restore_reserve_replacements_with_effect`. It
+pins the record, rereads the bind authority, draws one replacement UUID
+per graph and runs the effect, `tenant_reserve_effect`, before it binds
+the v6 (`TENANT_REPLACEMENTS`) journal, swaps the record and inserts one
+`reserved` row per graph, without evidence. It adds no provisioning row
+and touches no file in any graph directory.
+
+The effect proves every graph twice, in two passes, under the lease, the
+resolver, its authority and the runtime. Its shared checks refuse with
+`WYRELOG_E_POLICY` a missing replacement or `ACTIVE` operation, a held
+graph that is not the journal's, a graph no longer `PUBLISHED_DURABLE`
+with `FINALIZE` next, and an `ACTIVE` operation other than the journal's
+old one. Its Apple arm then proves the published namespace by
+`wyl_fact_graph_restore_darwin_post_publish_shape_open`, the graph shape,
+with the held operation and evidence, the restore operation, the
+replacement being reserved, the old and new mains and the logical size;
+its `#else` keeps the Linux reserved shape. The graph shape is chosen over
+the unreserved one for symmetry with a graph restore's `reserved` phase,
+which the graph companion recovery proves by the same entry, and because
+it refuses a replacement equal to the old operation and one that is not a
+well-formed UUID. The replacement UUID is not what keeps the replacement's
+provisioning name out: the closed post-publish inventory admits
+`facts.duckdb`, the rollback name and the transition lock and nothing
+else, so it refuses every `provision-*.sqlite`, whatever its UUID (see
+"Restore replacement evidence"). The commit steps leave the lock,
+`facts.duckdb.lock`, in each graph's directory, and the reservation
+proves with it there.
+
+As in the completion proof, there is no stale-operation `WYRELOG_E_BUSY`
+compare. The read refuses an `ACTIVE` record other than the journal's old
+operation, and the transaction's bind authority refuses one too, so the
+operation the effect receives equals the held one by construction; an
+`ACTIVE` record that changes between the read and the transaction answers
+`WYRELOG_E_POLICY`, as on Linux.
+
+Only the shape is wrapped in `darwin_post_publish_refusal`, so its
+`WYRELOG_E_NOT_FOUND`, `WYRELOG_E_BUSY` and `WYRELOG_E_INVALID` answer
+`WYRELOG_E_POLICY`. That includes a transient busy observation inside the
+namespace check, such as `EBUSY` from the directory or a root or directory
+change under it: after `SYNC_PUBLISH_DIR` every locator refusal of the
+published namespace is an operator wedge (#1303 U5-6). Every other refusal
+passes through with its own code: the lease, the drain and deadline
+`WYRELOG_E_BUSY`, the runtime and authority checks, the evidence read's
+`WYRELOG_E_POLICY`, `WYRELOG_E_IO` and `WYRELOG_E_NOMEM`, the shape's own
+included, and a UUID collision's `WYRELOG_E_CONFLICT`. A store result
+other than applied answers `WYRELOG_E_BUSY`. Unlike a refused step after a
+commit, a reservation refused before its commit commits nothing: the
+effect runs inside the transaction before the journal swap and the
+inserts, so the journal stays at v5 with no replacement row. A
+`WYRELOG_E_POLICY` there is still a wedge, but no journal or store state
+needs repair: the operator inspects the graph, undoes any damage and
+re-issues the same call at the same revision. A dispatcher must not retry
+it. A lost commit response differs: the run answers
+`WYRELOG_E_IO` while v6 is already durable at the next revision, so the
+caller reloads the journal before it re-issues anything.
+
+On macOS no dispatcher reaches the reservation yet. The replacements
+dispatcher runs it and then the companion sync and selection, so opened
+there it would commit v6 and then refuse at the companion sync; it opens
+with selection (#1303 U6-9).
+`wyl_fact_offline_restore_tenant_commit_resume_one`, bind-all and tenant
+admission stay closed until U6-12, so a macOS tenant journal reaches the
+reservation only through a direct library call, and then stops at v6 with
+every row `reserved` and no evidence, a state no macOS run continues until
+the companion step (U6-8); U6-7 ships with U6-8 for that reason. The
+completion proof, the v5 dispatcher and every tenant step refuse a v6
+journal on its version.
+
+The guard pins the run's gate (E_TENANT_RESERVE_GATE); that the effect is
+compiled for macOS, its one Darwin arm, the shape's arguments and refusal
+mapping, the two passes, the shared `ACTIVE` compare and the runtime check
+before the arm, and no `WYRELOG_E_BUSY` in it (E_TENANT_RESERVE_ARM); one
+store call, made on macOS, naming the effect, since the port closure
+cannot follow a function pointer (E_TENANT_RESERVE_EFFECTS); and that
+nothing the run or the effect reaches still names an unported call outside
+an `#else` (E_TENANT_RESERVE_PORTED). The run is the fourth entry of the
+evidence read's order rule (E_TENANT_RUN_PROVENANCE_ORDER), which now also
+requires, for every tenant run open on macOS, the clear of the held
+evidence as a statement of its own directly in an unconditional cleanup
+loop, so every refusal after the read releases it. That rule is textual:
+it does not yet refuse the clear inside a nested conditional such as
+`#if 0`, a `continue` or `break` before it, or the clear moved into a
+loop after `g_free (held)`, which is a follow-up.
+`macos/tenant/reserve/*` in `tests/test-fact-offline-backup-source.c` cover
+the reservation, each refusal followed by the same reservation committing
+once the damage is undone: a stale revision, a held lease and a spent
+drain; a graph not yet durable; a substituted main on either graph; a
+parked rollback name; stray entries; missing and wrong evidence; a stale
+`ACTIVE` record; a provisioning name that appears inside the transaction,
+before the first pass and before the second, which pins the closed
+inventory there, not the shape choice; a lost commit response with a store
+restart; the transition lock; and the v6 boundary: a replay, the
+completion proof, the v5 dispatcher and one tenant step refuse it, and
+the companion sync and the replacements dispatcher stay closed. They run
+in their own meson suite,
+`fact-offline-restore-macos-tenant-reserve`, which
+`fact-offline-restore-macos-tenant` excludes. On macOS the effect's own
+`ACTIVE` compare is unreachable, since the read and the bind authority
+refuse first, so only the guard and the Linux suites cover it; no case
+holds a graph open in the runtime or reaches an `WYRELOG_E_IO` or
+`WYRELOG_E_NOMEM` pass-through from the shape. No tenant case damages
+the lock: only the graph restore's `old-main-as-lock` cases refuse the
+old main at the lock, through the same inventory, and no macOS case
+covers a lock of the wrong type, link count, owner or mode.
 
 ## Restore replacement evidence
 
@@ -853,7 +976,10 @@ a missing replacement UUID, so its callers' argument check is unchanged, and
 the guard rule `E_DARWIN_UNRESERVED_SHAPE` keeps both entries on that one
 core, so the unreserved entry cannot become a weaker copy of the inventory.
 The tenant publication proof calls it since #1303 U6-4b (see "macOS tenant
-publication"), and the tenant completion proof since U6-5.
+publication"), and the tenant completion proof since U6-5. The reservation
+(#1303 U6-7) proves a tenant graph by the graph shape itself, with the
+replacement UUID it is about to reserve, as a graph restore's `reserved`
+phase is (see "macOS tenant replacement reservation").
 
 The macOS selection step takes a `companion_synced` replacement row to
 `selected_pending_cleanup`. Under the root writer lease and quiescence it
@@ -1368,8 +1494,9 @@ select has its own typedef, `WylPolicyTenantRestoreSelectEffectFunc`, while
 finalize and promotion keep theirs. So the macOS companion and select steps
 (#1303 U6-8, U6-9) can require, inside the transaction, that the row's
 evidence is the bytes they compared, as the graph steps do. The fact
-callbacks only changed signature; tenant reserve still refuses on macOS until
-U6-7.
+callbacks only changed signature; since #1303 U6-7 tenant reserve runs on
+macOS and inserts every row without evidence, which the companion step
+(U6-8) captures.
 
 Selection fills each `restore_selected` row's evidence by a subquery on its
 `companion_synced` replacement row, never from a caller's copy. The graph

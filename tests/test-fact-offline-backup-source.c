@@ -19593,10 +19593,12 @@ test_tenant_commit_retain_macos (gconstpointer data)
  * an interrupted attempt, a failed rename or flush, a lost commit response
  * and a restart of the store and runtime; a pending PUBLISH resumes by the
  * proof and the directory flush when its rename happened, or renames again
- * when it was lost.  The tenant journal stops at PUBLISHED_DURABLE, which
- * the completion proof proves (#1303 U6-5); the resume dispatcher and the
- * reservation still refuse on macOS.  The data names the step and the
- * mode, as <step>/<mode>. */
+ * when it was lost.  The tenant journal reaches PUBLISHED_DURABLE, which
+ * the completion proof proves (#1303 U6-5) and from which the reservation
+ * moves it to v6 (#1303 U6-7);
+ * wyl_fact_offline_restore_tenant_commit_resume_one still refuses on macOS
+ * (#1303 U6-12).  The data names the step and the mode, as <step>/<mode>.
+ */
 static void
 test_tenant_commit_publish_macos (gconstpointer data)
 {
@@ -19706,10 +19708,10 @@ test_tenant_commit_publish_macos (gconstpointer data)
             revision, WYRELOG_E_OK);
     steps = 4;
     /* Both graphs are PUBLISHED_DURABLE.  The completion proof holds by
-     * evidence (#1303 U6-5) and writes nothing, and the resume dispatcher
-     * still refuses on macOS (#1303 U6-12), with the journal
-     * byte-identical; since #1303 U6-7 the reservation runs there and
-     * moves the journal to v6. */
+     * evidence (#1303 U6-5) and writes nothing, and
+     * wyl_fact_offline_restore_tenant_commit_resume_one still refuses on
+     * macOS (#1303 U6-12), with the journal byte-identical; since #1303
+     * U6-7 the reservation runs there and moves the journal to v6. */
     g_autoptr (GBytes) durable = NULL;
     WylFactOfflineRestoreJournal committed = { 0 };
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
