@@ -511,7 +511,7 @@ tenant_commit_v5_quiesce (wyl_policy_store_t *policy,
   return rc;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static wyrelog_error_t
 tenant_commit_v6_quiesce (wyl_policy_store_t *policy,
     WylFactRootWriterLease *lease, WylFactGraphResolver *resolver,
@@ -548,6 +548,8 @@ tenant_commit_v6_quiesce (wyl_policy_store_t *policy,
     g_clear_pointer (out_token, wyl_fact_graph_quiescence_token_release);
   return rc;
 }
+#endif
+#ifdef __linux__
 
 static wyrelog_error_t
 tenant_commit_v7_quiesce (wyl_policy_store_t *policy,
@@ -2925,13 +2927,165 @@ wyl_fact_offline_restore_tenant_reserve_replacements_run
 #endif
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 typedef struct
 {
   TenantBindEffect binding;
   const WylFactOfflineRestoreJournal *journal;
   GBytes *encoded;
+#ifdef __APPLE__
+  /* The selected row's replacement evidence, as compared on a fresh
+   * descriptor before the transaction. */
+  GBytes *darwin_evidence;
+#endif
 } TenantCompanionEffect;
+#ifdef __APPLE__
+
+#ifdef WYL_TEST_HANDLE_SEAMS
+static wyrelog_error_t
+tenant_companion_darwin_checkpoint (const gchar *point)
+{
+  return tenant_companion_checkpoint == NULL ? WYRELOG_E_OK
+         : tenant_companion_checkpoint (point,
+             tenant_companion_checkpoint_data);
+}
+#endif
+
+/* The macOS binding of the selected graph's replacement main (ADR 0006,
+ * "Restore replacement evidence"), as the graph companion step does it in
+ * darwin_companion_recover: under the root lease and every graph's
+ * quiescence, the published namespace by the old ACTIVE evidence and the
+ * journal pins; the replacement evidence captured only while the reserved
+ * row has none, decoded against the replacement, persisted write-once and
+ * re-read; then, on both paths, the stored bytes compared on a fresh
+ * descriptor.  *out_evidence is those bytes as the store holds them, for
+ * the transaction's effect to require, and stays NULL on any refusal. */
+static wyrelog_error_t
+tenant_darwin_companion_evidence (wyl_policy_store_t *policy,
+    const WylPolicyOfflineRestoreRecord *expected,
+    const WylFactOfflineRestoreJournal *journal, TenantBindGraph *held,
+    guint graph_count, WylFactGraphResolver *resolver,
+    WylFactRootWriterLease *lease, WylFactGraphRuntimeManager *runtime,
+    const gchar *graph_id, GBytes **out_evidence)
+{
+  *out_evidence = NULL;
+  guint selected = graph_count;
+  for (guint i = 0; i < graph_count; i++) {
+    if (g_str_equal (((const WylFactOfflineRestoreJournalGraph *)
+        g_ptr_array_index (journal->graphs, i))->graph_id, graph_id)) {
+      selected = i;
+      break;
+    }
+  }
+  if (selected == graph_count)
+    return WYRELOG_E_POLICY;
+  const WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (journal->graphs, selected);
+  TenantBindGraph *item = &held[selected];
+  g_autoptr (GPtrArray) rows = NULL;
+  g_autoptr (GPtrArray) stored = NULL;
+  wyrelog_error_t rc = wyl_policy_store_tenant_restore_replacement_rows_load
+        (policy, expected, &rows);
+  if (rc == WYRELOG_E_OK && rows->len != graph_count)
+    rc = WYRELOG_E_POLICY;
+  const WylPolicyTenantRestoreReplacementRow *row = rc == WYRELOG_E_OK
+      ? g_ptr_array_index (rows, selected) : NULL;
+  if (rc == WYRELOG_E_OK && !g_str_equal (row->graph_id, graph_id))
+    rc = WYRELOG_E_POLICY;
+  /* ADR 0006: a row that advanced without evidence is never recaptured and
+   * its main never read. */
+  if (rc == WYRELOG_E_OK && row->darwin_operation_evidence == NULL
+      && !g_str_equal (row->phase, "reserved"))
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = check_runtime (runtime, &item->key);
+  /* The pins only; the capture or compare below proves the bytes. */
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_post_publish_shape_open (resolver,
+            &item->directory, lease, item->darwin_provisioning_uuid,
+            &item->darwin_evidence, journal->operation_uuid,
+            graph->replacement_provisioning_uuid,
+            &graph->expected_main_identity, &graph->staged_main_identity,
+            graph->logical_bytes));
+  if (rc == WYRELOG_E_OK && row->darwin_operation_evidence == NULL) {
+    WylFactGraphDarwinOperationEvidence captured = { 0 };
+#ifdef WYL_TEST_HANDLE_SEAMS
+    rc = tenant_companion_darwin_checkpoint
+          ("tenant-companion-darwin-before-capture");
+#endif
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_directory_capture_darwin_replacement_evidence
+                (&item->directory, graph->replacement_provisioning_uuid,
+              &graph->staged_main_identity, graph->logical_bytes,
+              graph->checksum, &captured));
+    /* The store keeps the envelope opaque; decode it against the
+     * replacement here, before it is persisted. */
+    WylFactGraphDarwinOperationEvidence decoded = { 0 };
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal (wyl_fact_graph_darwin_evidence_decode
+                (captured.bytes, sizeof captured.bytes,
+              graph->replacement_provisioning_uuid, &decoded));
+    g_autoptr (GBytes) bytes = rc == WYRELOG_E_OK
+        ? g_bytes_new (captured.bytes, sizeof captured.bytes) : NULL;
+    WylPolicyOfflineRestoreStoreResult result =
+        WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+    /* The setter's INVALID and NOT_FOUND, and a STALE, NOT_FOUND or
+     * CONFLICT result, are an operator wedge under the held root lease and
+     * quiescence, not a retry; its other errors pass through. */
+    if (rc == WYRELOG_E_OK) {
+      rc = wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+            (policy, expected, graph_id, bytes, &result);
+      if (rc == WYRELOG_E_INVALID || rc == WYRELOG_E_NOT_FOUND
+          || (rc == WYRELOG_E_OK
+          && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED
+          && result != WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY))
+        rc = WYRELOG_E_POLICY;
+    }
+    /* The durable re-read: still reserved, now with exactly these bytes. */
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_tenant_restore_replacement_rows_load (policy,
+              expected, &stored);
+    if (rc == WYRELOG_E_OK && stored->len != graph_count)
+      rc = WYRELOG_E_POLICY;
+    row = rc == WYRELOG_E_OK ? g_ptr_array_index (stored, selected) : NULL;
+    if (rc == WYRELOG_E_OK && (!g_str_equal (row->graph_id, graph_id)
+        || !g_str_equal (row->phase, "reserved")
+        || row->darwin_operation_evidence == NULL
+        || !g_bytes_equal (row->darwin_operation_evidence, bytes)))
+      rc = WYRELOG_E_POLICY;
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_companion_darwin_checkpoint
+            ("tenant-companion-darwin-evidence-stored");
+#endif
+  }
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_companion_darwin_checkpoint
+          ("tenant-companion-darwin-before-compare");
+#endif
+  WylFactGraphDarwinOperationEvidence compared = { 0 };
+  if (rc == WYRELOG_E_OK
+      && g_bytes_get_size (row->darwin_operation_evidence)
+      != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    memcpy (compared.bytes, g_bytes_get_data (row->darwin_operation_evidence,
+        NULL), sizeof compared.bytes);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+              (&item->directory, graph->replacement_provisioning_uuid,
+            &graph->staged_main_identity, graph->logical_bytes,
+            graph->checksum, &compared));
+  if (rc == WYRELOG_E_OK)
+    *out_evidence = g_bytes_ref (row->darwin_operation_evidence);
+  return rc;
+}
+#endif
+#ifdef __linux__
 
 static wyrelog_error_t
 tenant_companion_open_graph (TenantCompanionEffect *effect,
@@ -2971,6 +3125,7 @@ tenant_companion_open_graph (TenantCompanionEffect *effect,
     rc = WYRELOG_E_POLICY;
   return rc;
 }
+#endif
 
 static wyrelog_error_t
 tenant_companion_effect (GBytes *canonical_journal,
@@ -2981,6 +3136,80 @@ tenant_companion_effect (GBytes *canonical_journal,
       || rows->len != effect->binding.graph_count
       || selected_index >= rows->len)
     return WYRELOG_E_POLICY;
+#ifdef __APPLE__
+  /* Inside the policy writer transaction: the selected row carries the
+   * bytes compared before it.  Every row is its graph's, and evidence a
+   * row carries decodes against that graph's own replacement, so bytes
+   * copied from a sibling refuse; a synced row must carry some.  Then
+   * every graph's published namespace is proved twice by its old ACTIVE
+   * evidence and the journal pins, as the reservation proves it.  The held
+   * operation is the journal's by construction, so there is no
+   * stale-operation BUSY.  A sibling's bytes are not hashed again here:
+   * its own step compared them, and the macOS selection step (#1303
+   * U6-9, still refused) must compare every row on a fresh descriptor
+   * before the old ACTIVE records go.  Nothing on disk changes. */
+  const WylPolicyTenantRestoreReplacementRow *selected_row =
+      g_ptr_array_index ((GPtrArray *) rows, selected_index);
+  if (selected_row->darwin_operation_evidence == NULL
+      || effect->darwin_evidence == NULL
+      || !g_bytes_equal (selected_row->darwin_operation_evidence,
+      effect->darwin_evidence))
+    return WYRELOG_E_POLICY;
+  for (guint i = 0; i < rows->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (effect->journal->graphs, i);
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index ((GPtrArray *) rows, i);
+    if (!g_str_equal (row->graph_id, graph->graph_id)
+        || g_strcmp0 (effect->binding.graphs[i].key.graph_id,
+        graph->graph_id) != 0
+        || (row->darwin_operation_evidence == NULL
+        && !g_str_equal (row->phase, "reserved")))
+      return WYRELOG_E_POLICY;
+    gsize length = 0;
+    gconstpointer bytes = row->darwin_operation_evidence == NULL ? NULL
+        : g_bytes_get_data (row->darwin_operation_evidence, &length);
+    WylFactGraphDarwinOperationEvidence decoded = { 0 };
+    if (row->darwin_operation_evidence != NULL
+        && wyl_fact_graph_darwin_evidence_decode (bytes, length,
+        graph->replacement_provisioning_uuid, &decoded) != WYRELOG_E_OK)
+      return WYRELOG_E_POLICY;
+  }
+  for (guint pass = 0; pass < 2; pass++) {
+    for (guint i = 0; i < rows->len; i++) {
+      const WylFactOfflineRestoreJournalGraph *graph =
+          g_ptr_array_index (effect->journal->graphs, i);
+      TenantBindGraph *held = &effect->binding.graphs[i];
+      wyrelog_error_t rc = WYRELOG_E_OK;
+#ifdef WYL_TEST_HANDLE_SEAMS
+      if (pass == 0)
+        rc = tenant_companion_darwin_checkpoint
+              ("tenant-companion-darwin-effect");
+#endif
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_root_writer_lease_verify (effect->binding.lease);
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_graph_resolver_revalidate (effect->binding.resolver);
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_root_writer_lease_authorizes_resolver
+              (effect->binding.lease, effect->binding.resolver);
+      if (rc == WYRELOG_E_OK)
+        rc = check_runtime (effect->binding.runtime, &held->key);
+      if (rc == WYRELOG_E_OK)
+        rc = darwin_post_publish_refusal
+              (wyl_fact_graph_restore_darwin_post_publish_shape_open
+                  (effect->binding.resolver, &held->directory,
+                effect->binding.lease, held->darwin_provisioning_uuid,
+                &held->darwin_evidence, effect->journal->operation_uuid,
+                graph->replacement_provisioning_uuid,
+                &graph->expected_main_identity,
+                &graph->staged_main_identity, graph->logical_bytes));
+      if (rc != WYRELOG_E_OK)
+        return rc;
+    }
+  }
+  return WYRELOG_E_OK;
+#else
   WylFactGraphRestorePostPublishLayout *layouts = g_try_new0
         (WylFactGraphRestorePostPublishLayout, rows->len);
   if (layouts == NULL)
@@ -3031,6 +3260,7 @@ tenant_companion_effect (GBytes *canonical_journal,
   }
   g_free (layouts);
   return rc;
+#endif
 }
 #endif
 
@@ -3047,7 +3277,7 @@ wyl_fact_offline_restore_tenant_companion_sync_run
       || runtime == NULL || operation_uuid == NULL || graph_id == NULL
       || expected_revision == 0 || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -3058,6 +3288,9 @@ wyl_fact_offline_restore_tenant_companion_sync_run
   TenantBindGraph *held = NULL;
   guint graph_count = 0;
   g_autoptr (GBytes) canonical = NULL;
+#ifdef __APPLE__
+  g_autoptr (GBytes) darwin_evidence = NULL;
+#endif
   wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
   if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root, lease);
@@ -3089,6 +3322,13 @@ wyl_fact_offline_restore_tenant_companion_sync_run
     else
       graph_count = journal.graphs->len;
   }
+#ifdef __APPLE__
+  /* Every graph's ACTIVE record and evidence, read before any graph is
+   * quiesced or opened and so before the companion transaction. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_provenance_load_all (policy, &journal, held,
+            graph_count);
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -3122,6 +3362,14 @@ wyl_fact_offline_restore_tenant_companion_sync_run
     }
 #endif
   }
+#ifdef __APPLE__
+  /* The selected graph's replacement evidence, bound and compared under
+   * the lease and every graph's quiescence, before the transaction. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_companion_evidence (policy, expected, &journal, held,
+            graph_count, &resolver, lease, runtime, graph_id,
+            &darwin_evidence);
+#endif
   WylPolicyOfflineRestoreStoreResult result =
       WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
   if (rc == WYRELOG_E_OK) {
@@ -3130,6 +3378,9 @@ wyl_fact_offline_restore_tenant_companion_sync_run
                    .runtime = runtime, .graphs = held,
                    .graph_count = graph_count },
       .journal = &journal, .encoded = canonical,
+#ifdef __APPLE__
+      .darwin_evidence = darwin_evidence,
+#endif
     };
     rc = wyl_policy_store_tenant_restore_companion_sync_with_effect
           (policy, expected, graph_id, tenant_companion_effect, &effect,
@@ -3148,6 +3399,9 @@ wyl_fact_offline_restore_tenant_companion_sync_run
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_policy_offline_restore_record_free (expected);

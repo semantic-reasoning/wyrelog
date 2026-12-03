@@ -408,19 +408,22 @@ the macOS per-graph tenant bind (#1303 U6-1):
   (E_TENANT_EXECUTE_HELPER);
 - for each run of TENANT_APPLE_RUNS (tenant_bind_provisioned_old_run,
   since #1303 U6-2 tenant_commit_step_run, since #1303 U6-5
-  wyl_fact_offline_restore_tenant_commit_v5_prove_complete, and since
-  #1303 U6-7 wyl_fact_offline_restore_tenant_reserve_replacements_run;
+  wyl_fact_offline_restore_tenant_commit_v5_prove_complete, since
+  #1303 U6-7 wyl_fact_offline_restore_tenant_reserve_replacements_run,
+  and since #1303 U6-8 wyl_fact_offline_restore_tenant_companion_sync_run;
   each later unit that opens a tenant run adds it), the gate's ``#else``
   holds one
   tenant_darwin_provenance_load_all call and one tenant_darwin_graph_clear
   call, both in ``#ifdef __APPLE__`` arms, and the run never calls
   tenant_darwin_provenance_load directly; the load precedes every
-  wyl_fact_graph_runtime_manager_quiesce or tenant_commit_v5_quiesce call
-  (at least one of them present) and the first call of each of the run's
-  anchors, all present: wyl_fact_artifact_transition_posix_open for the
-  bind and the step, wyl_policy_store_open_fact_graph_directory for the
-  completion proof and the reservation; in a transactional run, the bind,
-  the step and the reservation, it also precedes the first
+  wyl_fact_graph_runtime_manager_quiesce, tenant_commit_v5_quiesce or
+  tenant_commit_v6_quiesce call (at least one of them present) and the
+  first call of each of the run's anchors, all present:
+  wyl_fact_artifact_transition_posix_open for the bind and the step,
+  wyl_policy_store_open_fact_graph_directory for the completion proof, the
+  reservation and the companion step; in a transactional run, the bind,
+  the step, the reservation and the companion step, it also precedes the
+  first
   wyl_policy_store_tenant_restore_*_with_effect call,
   which must be present.  So every graph's evidence is read before any
   graph is quiesced or opened and before any transaction.  The clear is a
@@ -587,6 +590,69 @@ source, for wyl_fact_offline_restore_tenant_reserve_replacements_run
   TENANT_UNPORTED_CALLS member, and every function in
   the closure of the run or of its effect is ported
   (E_TENANT_RESERVE_PORTED).
+
+Tenant companion rules (check_tenant_companion_rules), on the authority
+source, for wyl_fact_offline_restore_tenant_companion_sync_run (#1303
+U6-8):
+
+- its gate passes check_refusing_gate and no wyl_policy_store_* or
+  wyl_fact_offline_restore_journal_store_* call precedes it
+  (E_TENANT_COMPANION_GATE);
+- its effect, tenant_companion_effect, is defined directly inside the true
+  arm of ``#if defined(__linux__) || defined(__APPLE__)`` under no
+  Linux-only conditional, and has exactly one ``#ifdef __APPLE__`` arm,
+  naming no provisioned capture or execute form, name-only call,
+  TENANT_UNPORTED_CALLS or TENANT_COMPANION_UNPORTED member, unreserved
+  shape, replacement capture, compare or evidence setter.  The arm first
+  refuses with WYRELOG_E_POLICY unless the selected row's evidence equals
+  ``effect->darwin_evidence`` (one such test); then, for every row, before
+  the passes, it refuses a row without evidence that is not reserved and
+  decodes the evidence a row carries, by its one
+  wyl_fact_graph_darwin_evidence_decode call, against
+  ``graph->replacement_provisioning_uuid``, that graph's own replacement;
+  then, in two passes over every graph, it calls
+  wyl_fact_graph_restore_darwin_post_publish_shape_open once, as the one
+  argument of darwin_post_publish_refusal, with
+  ``held->darwin_provisioning_uuid``, ``&held->darwin_evidence``,
+  ``effect->journal->operation_uuid``,
+  ``graph->replacement_provisioning_uuid``,
+  ``&graph->expected_main_identity``, ``&graph->staged_main_identity``
+  and ``graph->logical_bytes`` as its fourth to tenth arguments, names no
+  other shape, and answers no WYRELOG_E_BUSY, the held operation being the
+  journal's by construction.  Its ``#else`` keeps the Linux body, which
+  calls tenant_companion_open_graph (E_TENANT_COMPANION_ARM);
+- tenant_darwin_companion_evidence is defined directly inside the true arm
+  of an ``#ifdef __APPLE__``.  It refuses a row without evidence that is
+  not reserved before any shape, capture or compare.  Inside its one
+  ``if (rc == WYRELOG_E_OK && row->darwin_operation_evidence == NULL)``
+  branch it calls the replacement capture, the evidence decode, the tenant
+  evidence setter and the tenant rows load, once each and in that order,
+  maps the setter's INVALID and NOT_FOUND, and every result other than
+  APPLIED or UNCHANGED_REPLAY, to WYRELOG_E_POLICY, and requires the
+  re-read row's evidence to equal the stored ``bytes``.  The replacement
+  compare is called once, after that branch and outside it.  The shape,
+  the capture, the decode and the compare are each the one argument of
+  darwin_post_publish_refusal, and the shape names
+  ``item->darwin_provisioning_uuid``, ``&item->darwin_evidence``,
+  ``journal->operation_uuid``, ``graph->replacement_provisioning_uuid``
+  and the journal pins as its fourth to tenth arguments.  The run calls
+  it exactly once, in an ``#ifdef __APPLE__`` arm, after its first
+  wyl_policy_store_open_fact_graph_directory call and before the store
+  call (E_TENANT_COMPANION_EVIDENCE);
+- the gate's ``#else`` calls
+  wyl_policy_store_tenant_restore_companion_sync_with_effect exactly
+  once, outside the ``#else`` arms of its ``#ifdef __APPLE__`` blocks, with
+  tenant_companion_effect as its effect (E_TENANT_COMPANION_EFFECTS);
+- the gate's ``#else``, without those ``#else`` arms, names no
+  TENANT_UNPORTED_CALLS or TENANT_COMPANION_UNPORTED member, and no
+  function reached from the run or from its effect, each body read without
+  the ``#else`` arms of its top-level ``#ifdef __APPLE__`` blocks, names
+  one there either (E_TENANT_COMPANION_PORTED).  That closure skips the
+  effect's Linux ``#else``, which reaches tenant_companion_open_graph and
+  the Linux companion shapes.  outside_apple_else strips only top-level
+  ``#ifdef __APPLE__`` blocks: the effect's arm is at the top level of its
+  body, and the run's Apple blocks, nested in the gate's ``#else``, have no
+  ``#else`` to strip.
 
 Tenant held-allocation rule (check_tenant_held_alloc), on the authority
 source: every function defined there that calls ``g_try_new0
@@ -2037,6 +2103,7 @@ def check_source(source: str) -> None:
     check_tenant_step_rules(source)
     check_tenant_v5_prove_rules(source)
     check_tenant_reserve_rules(source)
+    check_tenant_companion_rules(source)
     check_tenant_held_alloc(source)
 
 
@@ -2436,7 +2503,8 @@ TENANT_PUBLISH_ARM_OPS = (
 TENANT_RETAIN_ARM_OPS = ("SYNC_STAGED", "RETAIN", "SYNC_RETAIN_DIR")
 TENANT_RETAIN_ARM_OBSERVED = ("&before", "&synced", "&retained")
 TENANT_QUIESCE_CALLS = ("wyl_fact_graph_runtime_manager_quiesce",
-                        "tenant_commit_v5_quiesce")
+                        "tenant_commit_v5_quiesce",
+                        "tenant_commit_v6_quiesce")
 TENANT_OPEN_CALL = "wyl_fact_artifact_transition_posix_open"
 TENANT_V5_PROVE = "wyl_fact_offline_restore_tenant_commit_v5_prove_complete"
 TENANT_V5_REACQUIRE = "tenant_commit_v5_prove_reacquire"
@@ -2473,6 +2541,62 @@ TENANT_RESERVE_POLICY_PIN = (
     "g_strcmp0(old_uuid,graph->old_provisioning_uuid)!=0")
 TENANT_RESERVE_PASSES = "for(guintpass=0;pass<2;pass++)"
 TENANT_RESERVE_SCOPE = "#if defined(__linux__) || defined(__APPLE__)"
+TENANT_COMPANION_RUN = "wyl_fact_offline_restore_tenant_companion_sync_run"
+TENANT_COMPANION_EFFECT = "tenant_companion_effect"
+TENANT_COMPANION_HELPER = "tenant_darwin_companion_evidence"
+TENANT_COMPANION_STORE = ("wyl_policy_store_tenant_restore_"
+                          "companion_sync_with_effect")
+TENANT_COMPANION_OPEN = "tenant_companion_open_graph"
+TENANT_SETTER_CALL = ("wyl_policy_store_tenant_restore_replacement_"
+                      "set_darwin_evidence")
+TENANT_ROWS_LOAD = "wyl_policy_store_tenant_restore_replacement_rows_load"
+# The Linux companion step's own shapes and link, which refuse off Linux.
+# Local to the companion rules: the shared TENANT_UNPORTED_CALLS feeds the
+# older rules, which these would not change.
+TENANT_COMPANION_UNPORTED = (
+    "wyl_fact_graph_restore_post_publish_reserved_shape_open",
+    "wyl_fact_graph_restore_post_publish_shape_open",
+    "wyl_fact_graph_restore_companion_link_post_publish_for_layout",
+)
+# The fourth to tenth arguments of the effect's Darwin shape: the held
+# ACTIVE operation and its evidence, the restore operation, the graph's own
+# reserved replacement, the old and new mains and the logical size.
+TENANT_COMPANION_SHAPE_HELD = [
+    "held->darwin_provisioning_uuid", "&held->darwin_evidence",
+    "effect->journal->operation_uuid", "graph->replacement_provisioning_uuid",
+    "&graph->expected_main_identity", "&graph->staged_main_identity",
+    "graph->logical_bytes",
+]
+# The same arguments of the helper's shape, for the selected graph.
+TENANT_COMPANION_HELPER_SHAPE_HELD = [
+    "item->darwin_provisioning_uuid", "&item->darwin_evidence",
+    "journal->operation_uuid", "graph->replacement_provisioning_uuid",
+    "&graph->expected_main_identity", "&graph->staged_main_identity",
+    "graph->logical_bytes",
+]
+TENANT_COMPANION_EQUAL = (
+    "!g_bytes_equal(selected_row->darwin_operation_evidence,"
+    "effect->darwin_evidence)")
+TENANT_COMPANION_SYNCED = (
+    'row->darwin_operation_evidence==NULL&&!g_str_equal(row->phase,'
+    '"reserved")')
+TENANT_COMPANION_BRANCH = re.compile(
+    r"if\s*\(\s*rc\s*==\s*WYRELOG_E_OK\s*&&\s*"
+    r"row->darwin_operation_evidence\s*==\s*NULL\s*\)\s*\{")
+TENANT_COMPANION_SETTER_MAP = (
+    "if(rc==WYRELOG_E_INVALID||rc==WYRELOG_E_NOT_FOUND||(rc==WYRELOG_E_OK"
+    "&&result!=WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED&&result!="
+    "WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY))rc=WYRELOG_E_POLICY;")
+TENANT_COMPANION_AUTHORITY = (
+    "wyl_fact_root_writer_lease_verify", "wyl_fact_graph_resolver_revalidate",
+    "wyl_fact_root_writer_lease_authorizes_resolver", "check_runtime",
+)
+TENANT_COMPANION_REPLACEMENT = "graph->replacement_provisioning_uuid"
+TENANT_COMPANION_OUT = (
+    "*out_evidence=g_bytes_ref(row->darwin_operation_evidence);")
+TENANT_COMPANION_RESERVED = '!g_str_equal(row->phase,"reserved")'
+TENANT_COMPANION_REREAD = (
+    "!g_bytes_equal(row->darwin_operation_evidence,bytes)")
 # The tenant runs open on macOS that read every graph's evidence before
 # they quiesce or open one, each as (run, anchors, transactional): the
 # load must precede every quiesce, the first call of each anchor and, in a
@@ -2483,6 +2607,7 @@ TENANT_APPLE_RUNS = (
     (TENANT_STEP_RUN, (TENANT_OPEN_CALL,), True),
     (TENANT_V5_PROVE, (OPEN_GRAPH_DIRECTORY,), False),
     (TENANT_RESERVE_RUN, (OPEN_GRAPH_DIRECTORY,), True),
+    (TENANT_COMPANION_RUN, (OPEN_GRAPH_DIRECTORY,), True),
 )
 TENANT_HELD_ALLOC = re.compile(
     r"(?<![\w])held\s*=\s*g_try_new0\s*\(\s*TenantBindGraph\b")
@@ -3356,6 +3481,249 @@ def check_tenant_reserve_rules(source: str) -> None:
             f"E_TENANT_RESERVE_PORTED: {TENANT_RESERVE_RUN} is open on macOS,"
             f" but {', '.join(unported)} still names a call that does not"
             " prove a one-link Darwin main"
+        )
+
+
+def apple_closure(source: str, roots: tuple[str, ...]) -> set[str]:
+    """Every function defined in ``source`` that one of ``roots`` reaches by
+    name through the text that runs on macOS: each body is read without the
+    ``#else`` arms of its top-level ``#ifdef __APPLE__`` blocks."""
+    seen: set[str] = set()
+    missing: set[str] = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in seen or name in missing:
+            continue
+        try:
+            body = outside_apple_else(function_body(source, name))
+        except ContractError:
+            if name in roots:
+                raise
+            missing.add(name)
+            continue
+        seen.add(name)
+        pending.extend(name for name in re.findall(
+            r"(?<![\w])([A-Za-z_]\w*)\s*\(", body)
+            if name not in C_KEYWORDS)
+    return seen
+
+
+def check_tenant_companion_rules(source: str) -> None:
+    """The tenant companion step, opened to macOS in place (#1303 U6-8)."""
+    body = function_body(source, TENANT_COMPANION_RUN)
+    shared = check_refusing_gate(body, TENANT_COMPANION_RUN,
+                                 "E_TENANT_COMPANION_GATE")
+    head = body[:re.search(r"^\s*#\s*if", body, re.M).start()]
+    store = STORE_ENTRY.search(head)
+    if store is not None:
+        raise ContractError(
+            f"E_TENANT_COMPANION_GATE: {TENANT_COMPANION_RUN} calls"
+            f" {store.group(0).rstrip('( ')} before its gate, but off Linux"
+            " and macOS the companion step must refuse before it reads"
+            " anything"
+        )
+
+    code = "E_TENANT_COMPANION_ARM"
+    effect = function_body(source, TENANT_COMPANION_EFFECT)
+    scopes = enclosing_conditionals(source, TENANT_COMPANION_EFFECT)
+    if (not scopes or scopes[-1] != (TENANT_RESERVE_SCOPE, False)
+            or any(LINUX_CONDITIONAL.match(line) and "__APPLE__" not in line
+                   for line, _ in scopes)):
+        raise ContractError(
+            f"{code}: {TENANT_COMPANION_EFFECT} must be defined directly"
+            f" inside the true arm of {TENANT_RESERVE_SCOPE!r}, under no"
+            " Linux-only conditional"
+        )
+    arms = apple_arms(effect)
+    if len(arms) != 1:
+        raise ContractError(
+            f"{code}: {TENANT_COMPANION_EFFECT} has {len(arms)}"
+            " #ifdef __APPLE__ arms, expected 1"
+        )
+    apple, other = arms[0]
+    banned = (ROUTE_FORBIDDEN + FORBIDDEN_CALLS + TENANT_UNPORTED_CALLS
+              + TENANT_COMPANION_UNPORTED
+              + (UNRESERVED_SHAPE, TENANT_CAPTURE, TENANT_EXECUTE,
+                 CAPTURE_CALL, COMPARE_CALL, TENANT_SETTER_CALL))
+    for direct in banned:
+        if count_calls(apple, direct) != 0:
+            raise ContractError(
+                f"{code}: the Darwin arm of {TENANT_COMPANION_EFFECT} calls"
+                f" {direct}"
+            )
+    refusal = call_arguments(apple, TENANT_SHAPE_REFUSAL)
+    if (count_calls(apple, GRAPH_SHAPE) != 1
+            or count_calls(apple, TENANT_SHAPE_REFUSAL) != 1
+            or len(refusal) != 1
+            or not refusal[0].startswith(GRAPH_SHAPE + "(")
+            or call_arguments(apple, GRAPH_SHAPE)[3:10]
+            != TENANT_COMPANION_SHAPE_HELD
+            or count_calls(effect, GRAPH_SHAPE) != 1
+            or count_calls(other, TENANT_COMPANION_OPEN) == 0):
+        raise ContractError(
+            f"{code}: the Darwin arm of {TENANT_COMPANION_EFFECT} must prove"
+            f" each graph by {GRAPH_SHAPE} wrapped in {TENANT_SHAPE_REFUSAL},"
+            " with the held operation and evidence, the restore operation,"
+            " the graph's own replacement, the old and new mains and the"
+            " logical size, its #else keeping the Linux body, and no shape"
+            " may appear outside the arm"
+        )
+    flat_apple = flat(apple)
+    equal = flat_apple.find(TENANT_COMPANION_EQUAL)
+    synced = flat_apple.find(TENANT_COMPANION_SYNCED)
+    decoded = first_call(flat_apple, DECODE_CALL)
+    passes = flat_apple.find(TENANT_RESERVE_PASSES)
+    shape = flat_apple.find(TENANT_SHAPE_REFUSAL + "(")
+    decode_arguments = call_arguments(apple, DECODE_CALL)
+    if (flat_apple.count(TENANT_COMPANION_EQUAL) != 1
+            or count_calls(apple, DECODE_CALL) != 1
+            or decode_arguments[2:3]
+            != ["graph->replacement_provisioning_uuid"]
+            or min(equal, synced, decoded, passes) < 0
+            or not equal < synced < passes or not equal < decoded < passes
+            or not passes < shape):
+        raise ContractError(
+            f"{code}: the Darwin arm of {TENANT_COMPANION_EFFECT} must"
+            " refuse with WYRELOG_E_POLICY unless the selected row carries"
+            " effect->darwin_evidence, then refuse a row without evidence"
+            f" that is not reserved and decode, by its one {DECODE_CALL}"
+            " call, the evidence of every row against that graph's own"
+            " replacement, all before proving every graph in two passes"
+        )
+    proved = [first_call(flat_apple, name)
+              for name in TENANT_COMPANION_AUTHORITY]
+    if (any(count_calls(apple, name) != 1
+            for name in TENANT_COMPANION_AUTHORITY)
+            or any(not passes < at < shape for at in proved)):
+        raise ContractError(
+            f"{code}: the Darwin arm of {TENANT_COMPANION_EFFECT} must call"
+            f" {', '.join(TENANT_COMPANION_AUTHORITY)} once each, inside the"
+            " two passes and before each graph's shape"
+        )
+    if re.search(r"\bWYRELOG_E_BUSY\b", apple):
+        raise ContractError(
+            f"{code}: the Darwin arm of {TENANT_COMPANION_EFFECT} answers"
+            " WYRELOG_E_BUSY, but the held operation is the journal's by"
+            " construction"
+        )
+
+    code = "E_TENANT_COMPANION_EVIDENCE"
+    helper = check_apple_only(source, TENANT_COMPANION_HELPER, code)
+    branches = list(TENANT_COMPANION_BRANCH.finditer(helper))
+    end = (None if len(branches) != 1
+           else c_statement_end(helper, branches[0].end() - 1))
+    if end is None:
+        raise ContractError(
+            f"{code}: {TENANT_COMPANION_HELPER} must have exactly one"
+            " if (rc == WYRELOG_E_OK && row->darwin_operation_evidence =="
+            " NULL) { ... } branch"
+        )
+    branch = helper[branches[0].start():end]
+    flat_helper = flat(helper)
+    flat_branch = flat(branch)
+    after = helper[end:]
+    order = [first_call(flat_branch, name) for name in
+             (CAPTURE_CALL, DECODE_CALL, TENANT_SETTER_CALL,
+              TENANT_ROWS_LOAD)]
+    mapped = flat_branch.find(TENANT_COMPANION_SETTER_MAP)
+    reread = flat_branch.find(TENANT_COMPANION_REREAD)
+    wrapped = all(
+        count_calls(helper, name) == 1
+        and flat_helper.count(TENANT_SHAPE_REFUSAL + "(" + name + "(") == 1
+        for name in (GRAPH_SHAPE, CAPTURE_CALL, DECODE_CALL, COMPARE_CALL))
+    if (not wrapped or count_calls(helper, TENANT_SETTER_CALL) != 1
+            or count_calls(helper, TENANT_ROWS_LOAD) != 2
+            or count_calls(branch, TENANT_ROWS_LOAD) != 1
+            or any(at < 0 for at in order) or order != sorted(order)
+            or not order[2] < mapped < order[3] < reread
+            or count_calls(after, COMPARE_CALL) != 1
+            or call_arguments(helper, GRAPH_SHAPE)[3:10]
+            != TENANT_COMPANION_HELPER_SHAPE_HELD):
+        raise ContractError(
+            f"{code}: {TENANT_COMPANION_HELPER} must, only while the row has"
+            f" no evidence, call {CAPTURE_CALL}, {DECODE_CALL},"
+            f" {TENANT_SETTER_CALL} and {TENANT_ROWS_LOAD} once each in that"
+            " order, map the setter's INVALID, NOT_FOUND and every result"
+            " but APPLIED and UNCHANGED_REPLAY to WYRELOG_E_POLICY, require"
+            f" the re-read bytes, then call {COMPARE_CALL} once after the"
+            f" branch, the shape, capture, decode and compare each wrapped"
+            f" in {TENANT_SHAPE_REFUSAL}"
+        )
+    compared = first_call(flat_helper, COMPARE_CALL)
+    reread_at = flat_branch.find(TENANT_COMPANION_RESERVED)
+    if (call_arguments(helper, CAPTURE_CALL)[1:2]
+            != [TENANT_COMPANION_REPLACEMENT]
+            or call_arguments(helper, COMPARE_CALL)[1:2]
+            != [TENANT_COMPANION_REPLACEMENT]
+            or call_arguments(branch, DECODE_CALL)[2:3]
+            != [TENANT_COMPANION_REPLACEMENT]
+            or count_calls(helper, "check_runtime") != 1
+            or first_call(flat_helper, "check_runtime")
+            > first_call(flat_helper, GRAPH_SHAPE)
+            or flat_helper.count(TENANT_COMPANION_OUT) != 1
+            or flat_helper.find(TENANT_COMPANION_OUT) < compared
+            or len(re.findall(r"\*out_evidence\s*=(?!=)", helper)) != 2
+            or reread_at < order[3]):
+        raise ContractError(
+            f"{code}: {TENANT_COMPANION_HELPER} must capture, decode and"
+            f" compare against {TENANT_COMPANION_REPLACEMENT}, check the"
+            " runtime before the shape, require the re-read row still"
+            " reserved, and hand out, after the compare, only"
+            " g_bytes_ref of the store-loaded row's evidence"
+        )
+    synced = flat_helper.find(TENANT_COMPANION_SYNCED)
+    if synced < 0 or any(
+            synced > first_call(flat_helper, name)
+            for name in (GRAPH_SHAPE, CAPTURE_CALL, COMPARE_CALL)):
+        raise ContractError(
+            f"{code}: {TENANT_COMPANION_HELPER} must refuse a row without"
+            " evidence that is not reserved before any shape, capture or"
+            " compare, so its main is never read"
+        )
+    darwin = "\n".join(arm for arm, _ in apple_arms(shared))
+    called = first_call(shared, TENANT_COMPANION_HELPER)
+    if (count_calls(shared, TENANT_COMPANION_HELPER) != 1
+            or count_calls(darwin, TENANT_COMPANION_HELPER) != 1
+            or first_call(shared, OPEN_GRAPH_DIRECTORY) < 0
+            or called < first_call(shared, OPEN_GRAPH_DIRECTORY)
+            or first_call(shared, TENANT_COMPANION_STORE) < called):
+        raise ContractError(
+            f"{code}: {TENANT_COMPANION_RUN} must call"
+            f" {TENANT_COMPANION_HELPER} exactly once, in an #ifdef __APPLE__"
+            f" arm, after it opens the first graph directory and before"
+            f" {TENANT_COMPANION_STORE}"
+        )
+
+    reached = outside_apple_else(shared)
+    arguments = call_arguments(reached, TENANT_COMPANION_STORE)
+    if (count_calls(shared, TENANT_COMPANION_STORE) != 1
+            or count_calls(reached, TENANT_COMPANION_STORE) != 1
+            or arguments[3:4] != [TENANT_COMPANION_EFFECT]):
+        raise ContractError(
+            f"E_TENANT_COMPANION_EFFECTS: {TENANT_COMPANION_RUN} must call"
+            f" {TENANT_COMPANION_STORE} exactly once, outside the #else of an"
+            f" #ifdef __APPLE__, with {TENANT_COMPANION_EFFECT} as its effect"
+        )
+
+    unported_calls = TENANT_UNPORTED_CALLS + TENANT_COMPANION_UNPORTED
+    if any(count_calls(reached, call) != 0 for call in unported_calls):
+        raise ContractError(
+            f"E_TENANT_COMPANION_PORTED: {TENANT_COMPANION_RUN} names a call"
+            " that does not prove a one-link Darwin main outside the #else of"
+            " an #ifdef __APPLE__"
+        )
+    closure = apple_closure(source, (TENANT_COMPANION_RUN,
+                                     TENANT_COMPANION_EFFECT))
+    unported = sorted(
+        name for name in closure - {TENANT_COMPANION_RUN}
+        if any(count_calls(outside_apple_else(function_body(source, name)),
+                           call) != 0 for call in unported_calls))
+    if unported:
+        raise ContractError(
+            f"E_TENANT_COMPANION_PORTED: {TENANT_COMPANION_RUN} is open on"
+            f" macOS, but {', '.join(unported)} still names a call that does"
+            " not prove a one-link Darwin main there"
         )
 
 
@@ -6814,6 +7182,497 @@ wyl_fact_offline_restore_tenant_reserve_replacements_run
 """
 
 
+# The companion step (#1303 U6-8): its effect's struct, the Darwin
+# checkpoint and binding helper, the Linux opener and the effect, inside the
+# scope they are defined in, then the run, exactly as formatted in the
+# source.
+TENANT_COMPANION_FIXTURE = """\
+#if defined(__linux__) || defined(__APPLE__)
+typedef struct
+{
+  TenantBindEffect binding;
+  const WylFactOfflineRestoreJournal *journal;
+  GBytes *encoded;
+#ifdef __APPLE__
+  /* The selected row's replacement evidence, as compared on a fresh
+   * descriptor before the transaction. */
+  GBytes *darwin_evidence;
+#endif
+} TenantCompanionEffect;
+#ifdef __APPLE__
+
+#ifdef WYL_TEST_HANDLE_SEAMS
+static wyrelog_error_t
+tenant_companion_darwin_checkpoint (const gchar *point)
+{
+  return tenant_companion_checkpoint == NULL ? WYRELOG_E_OK
+         : tenant_companion_checkpoint (point,
+             tenant_companion_checkpoint_data);
+}
+#endif
+
+/* The macOS binding of the selected graph's replacement main (ADR 0006,
+ * "Restore replacement evidence"), as the graph companion step does it in
+ * darwin_companion_recover: under the root lease and every graph's
+ * quiescence, the published namespace by the old ACTIVE evidence and the
+ * journal pins; the replacement evidence captured only while the reserved
+ * row has none, decoded against the replacement, persisted write-once and
+ * re-read; then, on both paths, the stored bytes compared on a fresh
+ * descriptor.  *out_evidence is those bytes as the store holds them, for
+ * the transaction's effect to require, and stays NULL on any refusal. */
+static wyrelog_error_t
+tenant_darwin_companion_evidence (wyl_policy_store_t *policy,
+    const WylPolicyOfflineRestoreRecord *expected,
+    const WylFactOfflineRestoreJournal *journal, TenantBindGraph *held,
+    guint graph_count, WylFactGraphResolver *resolver,
+    WylFactRootWriterLease *lease, WylFactGraphRuntimeManager *runtime,
+    const gchar *graph_id, GBytes **out_evidence)
+{
+  *out_evidence = NULL;
+  guint selected = graph_count;
+  for (guint i = 0; i < graph_count; i++) {
+    if (g_str_equal (((const WylFactOfflineRestoreJournalGraph *)
+        g_ptr_array_index (journal->graphs, i))->graph_id, graph_id)) {
+      selected = i;
+      break;
+    }
+  }
+  if (selected == graph_count)
+    return WYRELOG_E_POLICY;
+  const WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (journal->graphs, selected);
+  TenantBindGraph *item = &held[selected];
+  g_autoptr (GPtrArray) rows = NULL;
+  g_autoptr (GPtrArray) stored = NULL;
+  wyrelog_error_t rc = wyl_policy_store_tenant_restore_replacement_rows_load
+        (policy, expected, &rows);
+  if (rc == WYRELOG_E_OK && rows->len != graph_count)
+    rc = WYRELOG_E_POLICY;
+  const WylPolicyTenantRestoreReplacementRow *row = rc == WYRELOG_E_OK
+      ? g_ptr_array_index (rows, selected) : NULL;
+  if (rc == WYRELOG_E_OK && !g_str_equal (row->graph_id, graph_id))
+    rc = WYRELOG_E_POLICY;
+  /* ADR 0006: a row that advanced without evidence is never recaptured and
+   * its main never read. */
+  if (rc == WYRELOG_E_OK && row->darwin_operation_evidence == NULL
+      && !g_str_equal (row->phase, "reserved"))
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = check_runtime (runtime, &item->key);
+  /* The pins only; the capture or compare below proves the bytes. */
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_post_publish_shape_open (resolver,
+            &item->directory, lease, item->darwin_provisioning_uuid,
+            &item->darwin_evidence, journal->operation_uuid,
+            graph->replacement_provisioning_uuid,
+            &graph->expected_main_identity, &graph->staged_main_identity,
+            graph->logical_bytes));
+  if (rc == WYRELOG_E_OK && row->darwin_operation_evidence == NULL) {
+    WylFactGraphDarwinOperationEvidence captured = { 0 };
+#ifdef WYL_TEST_HANDLE_SEAMS
+    rc = tenant_companion_darwin_checkpoint
+          ("tenant-companion-darwin-before-capture");
+#endif
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_directory_capture_darwin_replacement_evidence
+                (&item->directory, graph->replacement_provisioning_uuid,
+              &graph->staged_main_identity, graph->logical_bytes,
+              graph->checksum, &captured));
+    /* The store keeps the envelope opaque; decode it against the
+     * replacement here, before it is persisted. */
+    WylFactGraphDarwinOperationEvidence decoded = { 0 };
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal (wyl_fact_graph_darwin_evidence_decode
+                (captured.bytes, sizeof captured.bytes,
+              graph->replacement_provisioning_uuid, &decoded));
+    g_autoptr (GBytes) bytes = rc == WYRELOG_E_OK
+        ? g_bytes_new (captured.bytes, sizeof captured.bytes) : NULL;
+    WylPolicyOfflineRestoreStoreResult result =
+        WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+    /* The setter's INVALID and NOT_FOUND, and a STALE, NOT_FOUND or
+     * CONFLICT result, are an operator wedge under the held root lease and
+     * quiescence, not a retry; its other errors pass through. */
+    if (rc == WYRELOG_E_OK) {
+      rc = wyl_policy_store_tenant_restore_replacement_set_darwin_evidence
+            (policy, expected, graph_id, bytes, &result);
+      if (rc == WYRELOG_E_INVALID || rc == WYRELOG_E_NOT_FOUND
+          || (rc == WYRELOG_E_OK
+          && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED
+          && result != WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY))
+        rc = WYRELOG_E_POLICY;
+    }
+    /* The durable re-read: still reserved, now with exactly these bytes. */
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_tenant_restore_replacement_rows_load (policy,
+              expected, &stored);
+    if (rc == WYRELOG_E_OK && stored->len != graph_count)
+      rc = WYRELOG_E_POLICY;
+    row = rc == WYRELOG_E_OK ? g_ptr_array_index (stored, selected) : NULL;
+    if (rc == WYRELOG_E_OK && (!g_str_equal (row->graph_id, graph_id)
+        || !g_str_equal (row->phase, "reserved")
+        || row->darwin_operation_evidence == NULL
+        || !g_bytes_equal (row->darwin_operation_evidence, bytes)))
+      rc = WYRELOG_E_POLICY;
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_companion_darwin_checkpoint
+            ("tenant-companion-darwin-evidence-stored");
+#endif
+  }
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_companion_darwin_checkpoint
+          ("tenant-companion-darwin-before-compare");
+#endif
+  WylFactGraphDarwinOperationEvidence compared = { 0 };
+  if (rc == WYRELOG_E_OK
+      && g_bytes_get_size (row->darwin_operation_evidence)
+      != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    memcpy (compared.bytes, g_bytes_get_data (row->darwin_operation_evidence,
+        NULL), sizeof compared.bytes);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+              (&item->directory, graph->replacement_provisioning_uuid,
+            &graph->staged_main_identity, graph->logical_bytes,
+            graph->checksum, &compared));
+  if (rc == WYRELOG_E_OK)
+    *out_evidence = g_bytes_ref (row->darwin_operation_evidence);
+  return rc;
+}
+#endif
+#ifdef __linux__
+
+static wyrelog_error_t
+tenant_companion_open_graph (TenantCompanionEffect *effect,
+    guint index, const gchar *phase,
+    WylFactGraphRestorePostPublishLayout *out_layout,
+    WylFactGraphProvisionedRestoreWitness **out_witness)
+{
+  const WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (effect->journal->graphs, index);
+  TenantBindGraph *held = &effect->binding.graphs[index];
+  *out_layout = WYL_FACT_GRAPH_RESTORE_POST_PUBLISH_INVALID;
+  *out_witness = NULL;
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_authorizes_resolver
+        (effect->binding.lease, effect->binding.resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = check_runtime (effect->binding.runtime, &held->key);
+  if (rc == WYRELOG_E_OK && g_str_equal (phase, "reserved"))
+    rc = wyl_fact_graph_restore_post_publish_reserved_shape_open
+          (effect->binding.resolver, &held->directory,
+            effect->binding.lease, graph->old_provisioning_uuid,
+            effect->journal->operation_uuid,
+            graph->replacement_provisioning_uuid,
+            &graph->expected_main_identity, &graph->staged_main_identity,
+            out_layout, out_witness);
+  else if (rc == WYRELOG_E_OK && g_str_equal (phase, "companion_synced")) {
+    rc = wyl_fact_graph_restore_post_publish_shape_open
+          (effect->binding.resolver, &held->directory,
+            effect->binding.lease, graph->old_provisioning_uuid,
+            effect->journal->operation_uuid,
+            graph->replacement_provisioning_uuid,
+            &graph->expected_main_identity, &graph->staged_main_identity,
+            WYL_FACT_GRAPH_RESTORE_POST_PUBLISH_DUAL_COMPANION,
+            out_witness);
+    if (rc == WYRELOG_E_OK)
+      *out_layout = WYL_FACT_GRAPH_RESTORE_POST_PUBLISH_DUAL_COMPANION;
+  } else if (rc == WYRELOG_E_OK)
+    rc = WYRELOG_E_POLICY;
+  return rc;
+}
+#endif
+
+static wyrelog_error_t
+tenant_companion_effect (GBytes *canonical_journal,
+    const GPtrArray *rows, guint selected_index, gpointer user_data)
+{
+  TenantCompanionEffect *effect = user_data;
+  if (!g_bytes_equal (canonical_journal, effect->encoded)
+      || rows->len != effect->binding.graph_count
+      || selected_index >= rows->len)
+    return WYRELOG_E_POLICY;
+#ifdef __APPLE__
+  /* Inside the policy writer transaction: the selected row carries the
+   * bytes compared before it.  Every row is its graph's, and evidence a
+   * row carries decodes against that graph's own replacement, so bytes
+   * copied from a sibling refuse; a synced row must carry some.  Then
+   * every graph's published namespace is proved twice by its old ACTIVE
+   * evidence and the journal pins, as the reservation proves it.  The held
+   * operation is the journal's by construction, so there is no
+   * stale-operation BUSY.  A sibling's bytes are not hashed again here:
+   * its own step compared them, and the macOS selection step (#1303
+   * U6-9, still refused) must compare every row on a fresh descriptor
+   * before the old ACTIVE records go.  Nothing on disk changes. */
+  const WylPolicyTenantRestoreReplacementRow *selected_row =
+      g_ptr_array_index ((GPtrArray *) rows, selected_index);
+  if (selected_row->darwin_operation_evidence == NULL
+      || effect->darwin_evidence == NULL
+      || !g_bytes_equal (selected_row->darwin_operation_evidence,
+      effect->darwin_evidence))
+    return WYRELOG_E_POLICY;
+  for (guint i = 0; i < rows->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (effect->journal->graphs, i);
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index ((GPtrArray *) rows, i);
+    if (!g_str_equal (row->graph_id, graph->graph_id)
+        || g_strcmp0 (effect->binding.graphs[i].key.graph_id,
+        graph->graph_id) != 0
+        || (row->darwin_operation_evidence == NULL
+        && !g_str_equal (row->phase, "reserved")))
+      return WYRELOG_E_POLICY;
+    gsize length = 0;
+    gconstpointer bytes = row->darwin_operation_evidence == NULL ? NULL
+        : g_bytes_get_data (row->darwin_operation_evidence, &length);
+    WylFactGraphDarwinOperationEvidence decoded = { 0 };
+    if (row->darwin_operation_evidence != NULL
+        && wyl_fact_graph_darwin_evidence_decode (bytes, length,
+        graph->replacement_provisioning_uuid, &decoded) != WYRELOG_E_OK)
+      return WYRELOG_E_POLICY;
+  }
+  for (guint pass = 0; pass < 2; pass++) {
+    for (guint i = 0; i < rows->len; i++) {
+      const WylFactOfflineRestoreJournalGraph *graph =
+          g_ptr_array_index (effect->journal->graphs, i);
+      TenantBindGraph *held = &effect->binding.graphs[i];
+      wyrelog_error_t rc = WYRELOG_E_OK;
+#ifdef WYL_TEST_HANDLE_SEAMS
+      if (pass == 0)
+        rc = tenant_companion_darwin_checkpoint
+              ("tenant-companion-darwin-effect");
+#endif
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_root_writer_lease_verify (effect->binding.lease);
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_graph_resolver_revalidate (effect->binding.resolver);
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_root_writer_lease_authorizes_resolver
+              (effect->binding.lease, effect->binding.resolver);
+      if (rc == WYRELOG_E_OK)
+        rc = check_runtime (effect->binding.runtime, &held->key);
+      if (rc == WYRELOG_E_OK)
+        rc = darwin_post_publish_refusal
+              (wyl_fact_graph_restore_darwin_post_publish_shape_open
+                  (effect->binding.resolver, &held->directory,
+                effect->binding.lease, held->darwin_provisioning_uuid,
+                &held->darwin_evidence, effect->journal->operation_uuid,
+                graph->replacement_provisioning_uuid,
+                &graph->expected_main_identity,
+                &graph->staged_main_identity, graph->logical_bytes));
+      if (rc != WYRELOG_E_OK)
+        return rc;
+    }
+  }
+  return WYRELOG_E_OK;
+#else
+  WylFactGraphRestorePostPublishLayout *layouts = g_try_new0
+        (WylFactGraphRestorePostPublishLayout, rows->len);
+  if (layouts == NULL)
+    return WYRELOG_E_NOMEM;
+  WylFactGraphProvisionedRestoreWitness *selected_witness = NULL;
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < rows->len; i++) {
+    WylFactGraphProvisionedRestoreWitness *witness = NULL;
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index ((GPtrArray *) rows, i);
+    rc = tenant_companion_open_graph (effect, i, row->phase, &layouts[i],
+            &witness);
+    if (rc == WYRELOG_E_OK && i == selected_index)
+      selected_witness = witness;
+    else
+      wyl_fact_graph_provisioned_restore_witness_free (witness);
+  }
+  const WylFactOfflineRestoreJournalGraph *selected =
+      g_ptr_array_index (effect->journal->graphs, selected_index);
+  TenantBindGraph *held = &effect->binding.graphs[selected_index];
+  WylFactGraphProvisionedRestoreWitness *dual = NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_restore_companion_link_post_publish_for_layout
+          (effect->binding.resolver, &held->directory,
+            effect->binding.lease,
+            layouts[selected_index] ==
+            WYL_FACT_GRAPH_RESTORE_POST_PUBLISH_MAIN_ONE_LINK ?
+            selected_witness : NULL,
+            selected->old_provisioning_uuid,
+            effect->journal->operation_uuid,
+            selected->replacement_provisioning_uuid,
+            &selected->expected_main_identity,
+            &selected->staged_main_identity, layouts[selected_index], &dual);
+  wyl_fact_graph_provisioned_restore_witness_free (selected_witness);
+  wyl_fact_graph_provisioned_restore_witness_free (dual);
+  for (guint i = 0; rc == WYRELOG_E_OK && i < rows->len; i++) {
+    WylFactGraphProvisionedRestoreWitness *witness = NULL;
+    WylFactGraphRestorePostPublishLayout now =
+        WYL_FACT_GRAPH_RESTORE_POST_PUBLISH_INVALID;
+    const WylPolicyTenantRestoreReplacementRow *row =
+        g_ptr_array_index ((GPtrArray *) rows, i);
+    const gchar *required = i == selected_index ? "companion_synced" :
+        row->phase;
+    rc = tenant_companion_open_graph (effect, i, required, &now, &witness);
+    wyl_fact_graph_provisioned_restore_witness_free (witness);
+    if (rc == WYRELOG_E_OK && i != selected_index && now != layouts[i])
+      rc = WYRELOG_E_BUSY;
+  }
+  g_free (layouts);
+  return rc;
+#endif
+}
+#endif
+
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_companion_sync_run
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    const gchar *graph_id, guint64 expected_revision,
+    gint64 drain_timeout_us, WylFactOfflineRestoreJournal *out_committed)
+{
+  if (out_committed != NULL)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  if (policy == NULL || fact_root == NULL || *fact_root == '\\0'
+      || runtime == NULL || operation_uuid == NULL || graph_id == NULL
+      || expected_revision == 0 || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  WylFactRootWriterLease *lease = NULL;
+  WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  WylPolicyOfflineRestoreRecord *expected = NULL;
+  TenantBindGraph *held = NULL;
+  guint graph_count = 0;
+  g_autoptr (GBytes) canonical = NULL;
+#ifdef __APPLE__
+  g_autoptr (GBytes) darwin_evidence = NULL;
+#endif
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root, lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_store_load (policy,
+            operation_uuid, &journal);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
+  if (rc == WYRELOG_E_OK
+      && (journal.revision != expected_revision
+      || !g_bytes_equal (canonical, expected->journal_blob)
+      || journal.version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION
+      || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+      || journal.graphs == NULL || journal.graphs->len == 0))
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_resolver_open (fact_root, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
+  if (rc == WYRELOG_E_OK) {
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
+    if (held == NULL)
+      rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
+  }
+#ifdef __APPLE__
+  /* Every graph's ACTIVE record and evidence, read before any graph is
+   * quiesced or opened and so before the companion transaction. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_provenance_load_all (policy, &journal, held,
+            graph_count);
+#endif
+  gint64 deadline = 0;
+  if (drain_timeout_us > 0) {
+    gint64 now = g_get_monotonic_time ();
+    deadline = drain_timeout_us > G_MAXINT64 - now ? G_MAXINT64 :
+        now + drain_timeout_us;
+  }
+  for (guint i = 0; i < graph_count; i++)
+    held[i].directory = (WylFactGraphDirectory) WYL_FACT_GRAPH_DIRECTORY_INIT;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    TenantBindGraph *item = &held[i];
+    rc = wyl_fact_graph_key_init (&item->key, journal.tenant_id,
+            graph->graph_id);
+    gint64 remaining = drain_timeout_us;
+    if (rc == WYRELOG_E_OK && deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0)
+        rc = WYRELOG_E_BUSY;
+    }
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_commit_v6_quiesce (policy, lease, &resolver, runtime,
+              expected, &item->key, remaining, &item->quiescence);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
+              journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK) {
+      item->directory.checkpoint = tenant_companion_checkpoint;
+      item->directory.checkpoint_data = tenant_companion_checkpoint_data;
+    }
+#endif
+  }
+#ifdef __APPLE__
+  /* The selected graph's replacement evidence, bound and compared under
+   * the lease and every graph's quiescence, before the transaction. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_companion_evidence (policy, expected, &journal, held,
+            graph_count, &resolver, lease, runtime, graph_id,
+            &darwin_evidence);
+#endif
+  WylPolicyOfflineRestoreStoreResult result =
+      WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  if (rc == WYRELOG_E_OK) {
+    TenantCompanionEffect effect = {
+      .binding = { .lease = lease, .resolver = &resolver,
+                   .runtime = runtime, .graphs = held,
+                   .graph_count = graph_count },
+      .journal = &journal, .encoded = canonical,
+#ifdef __APPLE__
+      .darwin_evidence = darwin_evidence,
+#endif
+    };
+    rc = wyl_policy_store_tenant_restore_companion_sync_with_effect
+          (policy, expected, graph_id, tenant_companion_effect, &effect,
+            &result);
+  }
+  if (rc == WYRELOG_E_OK
+      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED
+      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY)
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_decode (canonical, out_committed);
+  if (rc != WYRELOG_E_OK)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  for (guint i = 0; i < graph_count; i++) {
+    wyl_fact_graph_directory_clear (&held[i].directory);
+    g_clear_pointer (&held[i].quiescence,
+        wyl_fact_graph_quiescence_token_release);
+    wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
+  }
+  g_free (held);
+  wyl_policy_offline_restore_record_free (expected);
+  wyl_fact_graph_resolver_clear (&resolver);
+  g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+  return rc;
+#endif
+}
+"""
+
+
 POSITIVE = {
     "graph_bind_prove_effect": BIND_FIXTURE,
     "graph_capture_provisioned": CAPTURE_FIXTURE,
@@ -6869,6 +7728,7 @@ POSITIVE = {
     TENANT_STEP_RUN: TENANT_STEP_FIXTURE,
     TENANT_V5_PROVE: TENANT_V5_PROVE_FIXTURE,
     TENANT_RESERVE_RUN: TENANT_RESERVE_FIXTURE,
+    TENANT_COMPANION_RUN: TENANT_COMPANION_FIXTURE,
 }
 
 
@@ -7704,6 +8564,154 @@ def reserve_sneaky(text: str) -> str:
                         TENANT_SNEAKY_HELPER + RESERVE_EFFECT_HEAD, 1)
     return text.replace(RESERVE_VERIFY_LINE,
                         TENANT_SNEAKY_CALL + RESERVE_VERIFY_LINE, 1)
+
+
+CO = TENANT_COMPANION_RUN
+COMPANION_ARM_OPEN = (
+    "#ifdef __APPLE__\n  /* Inside the policy writer transaction: the selected"
+)
+COMPANION_EQUAL_LINES = (
+    "      || !g_bytes_equal (selected_row->darwin_operation_evidence,\n"
+    "      effect->darwin_evidence))\n"
+)
+COMPANION_SYNCED_LINES = (
+    "        || (row->darwin_operation_evidence == NULL\n"
+    "        && !g_str_equal (row->phase, \"reserved\")))\n"
+)
+COMPANION_ROW_DECODE = (
+    "    if (row->darwin_operation_evidence != NULL\n"
+    "        && wyl_fact_graph_darwin_evidence_decode (bytes, length,\n"
+    "        graph->replacement_provisioning_uuid, &decoded)"
+    " != WYRELOG_E_OK)\n"
+    "      return WYRELOG_E_POLICY;\n"
+)
+COMPANION_EFFECT_SHAPE_HEAD = (
+    "        rc = darwin_post_publish_refusal\n"
+    "              (wyl_fact_graph_restore_darwin_post_publish_shape_open\n"
+    "                  (effect->binding.resolver, &held->directory,\n"
+)
+COMPANION_EFFECT_SHAPE_UUIDS = (
+    "                effect->binding.lease, held->darwin_provisioning_uuid,\n"
+    "                &held->darwin_evidence,"
+    " effect->journal->operation_uuid,\n"
+    "                graph->replacement_provisioning_uuid,\n"
+)
+COMPANION_EFFECT_ELSE = (
+    "  return WYRELOG_E_OK;\n#else\n"
+    "  WylFactGraphRestorePostPublishLayout *layouts = g_try_new0\n"
+)
+COMPANION_EFFECT_TAIL = "  g_free (layouts);\n  return rc;\n#endif\n}\n"
+COMPANION_HELPER_SYNCED = (
+    "  if (rc == WYRELOG_E_OK && row->darwin_operation_evidence == NULL\n"
+    "      && !g_str_equal (row->phase, \"reserved\"))\n"
+    "    rc = WYRELOG_E_POLICY;\n"
+)
+COMPANION_HELPER_BRANCH = (
+    "  if (rc == WYRELOG_E_OK && row->darwin_operation_evidence == NULL) {\n"
+)
+COMPANION_CAPTURE_LINES = (
+    "    if (rc == WYRELOG_E_OK)\n"
+    "      rc = darwin_post_publish_refusal\n"
+    "            (wyl_fact_graph_directory_capture_darwin_replacement_"
+    "evidence\n"
+    "                (&item->directory,"
+    " graph->replacement_provisioning_uuid,\n"
+    "              &graph->staged_main_identity, graph->logical_bytes,\n"
+    "              graph->checksum, &captured));\n"
+)
+COMPANION_DECODE_LINES = (
+    "    if (rc == WYRELOG_E_OK)\n"
+    "      rc = darwin_post_publish_refusal"
+    " (wyl_fact_graph_darwin_evidence_decode\n"
+    "                (captured.bytes, sizeof captured.bytes,\n"
+    "              graph->replacement_provisioning_uuid, &decoded));\n"
+)
+COMPANION_SETTER_LINES = (
+    "      rc = wyl_policy_store_tenant_restore_replacement_"
+    "set_darwin_evidence\n"
+    "            (policy, expected, graph_id, bytes, &result);\n"
+)
+COMPANION_REREAD_LINES = (
+    "    if (rc == WYRELOG_E_OK)\n"
+    "      rc = wyl_policy_store_tenant_restore_replacement_rows_load"
+    " (policy,\n"
+    "              expected, &stored);\n"
+)
+COMPANION_COMPARE_LINES = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = darwin_post_publish_refusal\n"
+    "          (wyl_fact_graph_directory_compare_darwin_replacement_evidence\n"
+    "              (&item->directory, graph->replacement_provisioning_uuid,\n"
+    "            &graph->staged_main_identity, graph->logical_bytes,\n"
+    "            graph->checksum, &compared));\n"
+)
+COMPANION_HELPER_CALL = (
+    "#ifdef __APPLE__\n"
+    "  /* The selected graph's replacement evidence, bound and compared"
+    " under\n"
+    "   * the lease and every graph's quiescence, before the transaction. */\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_darwin_companion_evidence (policy, expected, &journal,"
+    " held,\n"
+    "            graph_count, &resolver, lease, runtime, graph_id,\n"
+    "            &darwin_evidence);\n"
+    "#endif\n"
+)
+COMPANION_STORE_LINES = (
+    "    rc = wyl_policy_store_tenant_restore_companion_sync_with_effect\n"
+    "          (policy, expected, graph_id, tenant_companion_effect,"
+    " &effect,\n"
+    "            &result);\n"
+)
+COMPANION_LOAD_ARM = (
+    "#ifdef __APPLE__\n"
+    "  /* Every graph's ACTIVE record and evidence, read before any graph is\n"
+    "   * quiesced or opened and so before the companion transaction. */\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_darwin_provenance_load_all (policy, &journal, held,\n"
+    "            graph_count);\n"
+    "#endif\n"
+)
+COMPANION_CLEANUP_LOOP = (
+    "  for (guint i = 0; i < graph_count; i++) {\n"
+    "    wyl_fact_graph_directory_clear (&held[i].directory);\n"
+)
+COMPANION_DECODE_SELECTED = (
+    "((const WylFactOfflineRestoreJournalGraph *) g_ptr_array_index\n"
+    "        (effect->journal->graphs, selected_index))"
+    "->replacement_provisioning_uuid"
+)
+
+
+def companion_arm_dropped(text: str) -> str:
+    """The Darwin arm of the effect removed, its Linux #else kept."""
+    start = text.index(COMPANION_ARM_OPEN)
+    end = text.index(COMPANION_EFFECT_ELSE, start) + len(
+        "  return WYRELOG_E_OK;\n#else\n")
+    text = text[:start] + text[end:]
+    return text.replace(COMPANION_EFFECT_TAIL,
+                        "  g_free (layouts);\n  return rc;\n}\n", 1)
+
+
+def companion_moved(lines: str, anchor: str, after: bool = False):
+    """``lines`` removed, then put back before (or after) ``anchor``."""
+    def transform(text: str) -> str:
+        assert text.count(lines) == 1 and anchor in text
+        text = text.replace(lines, "", 1)
+        return text.replace(anchor, anchor + lines if after
+                            else lines + anchor, 1)
+    return transform
+
+
+def companion_setter_first(text: str) -> str:
+    """The setter block moved ahead of the decode in the branch."""
+    setter = (
+        "    if (rc == WYRELOG_E_OK) {\n" + COMPANION_SETTER_LINES)
+    assert text.count(setter) == 1
+    text = text.replace(setter, "    if (rc == WYRELOG_E_OK) {\n"
+                        "      rc = WYRELOG_E_OK;\n", 1)
+    return text.replace(COMPANION_DECODE_LINES, "    if (rc == WYRELOG_E_OK)\n"
+                        + COMPANION_SETTER_LINES + COMPANION_DECODE_LINES, 1)
 
 
 MUTANTS = (
@@ -9511,6 +10519,189 @@ MUTANTS = (
     ("tenant reserve: an unported non-tenant helper", RS, reserve_sneaky,
      "E_TENANT_RESERVE_PORTED"),
     ("tenant reserve: count set before the allocation", RS,
+     replace(TENANT_HELD_ALLOC_LINES, TENANT_HELD_ALLOC_HEAD, 1),
+     "E_TENANT_HELD_ALLOC"),
+    ("tenant companion: gate back to #ifndef __linux__", CO,
+     replace(V5_GATE_LINE, "#ifndef __linux__\n", 1),
+     "E_TENANT_COMPANION_GATE"),
+    ("tenant companion: refusal returns OK", CO, replace(
+        V5_REFUSAL_LINES, V5_REFUSAL_LINES.replace(
+            "WYRELOG_E_POLICY", "WYRELOG_E_OK"), 1),
+     "E_TENANT_COMPANION_GATE"),
+    ("tenant companion: journal load before the gate", CO,
+     replace(V5_GATE_LINE,
+             "  (void) wyl_fact_offline_restore_journal_store_load (policy,\n"
+             "      operation_uuid, out_committed);\n" + V5_GATE_LINE, 1),
+     "E_TENANT_COMPANION_GATE"),
+    ("tenant companion: effect wrapped in #ifdef __linux__ again", CO,
+     replace("#endif\n\nstatic wyrelog_error_t\ntenant_companion_effect (",
+             "#endif\n#ifdef __linux__\n\nstatic wyrelog_error_t\n"
+             "tenant_companion_effect (", 1),
+     "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: Apple arm dropped", CO, companion_arm_dropped,
+     "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: selected evidence not compared", CO, replace(
+        "      || effect->darwin_evidence == NULL\n" + COMPANION_EQUAL_LINES,
+        "      || effect->darwin_evidence == NULL)\n", 1),
+     "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: synced row without evidence admitted", CO, replace(
+        "        graph->graph_id) != 0\n" + COMPANION_SYNCED_LINES,
+        "        graph->graph_id) != 0)\n", 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: row evidence never decoded", CO,
+     replace(COMPANION_ROW_DECODE, "", 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: every row decoded against the selected graph", CO,
+     replace("        graph->replacement_provisioning_uuid, &decoded) !="
+             " WYRELOG_E_OK)\n",
+             "        " + COMPANION_DECODE_SELECTED + ", &decoded) !="
+             " WYRELOG_E_OK)\n", 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: shape with the old operation as replacement", CO,
+     replace(COMPANION_EFFECT_SHAPE_UUIDS,
+             COMPANION_EFFECT_SHAPE_UUIDS.replace(
+                 "                graph->replacement_provisioning_uuid,\n",
+                 "                graph->old_provisioning_uuid,\n"), 1),
+     "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: shape with the journal's old operation as held", CO,
+     replace(COMPANION_EFFECT_SHAPE_UUIDS,
+             COMPANION_EFFECT_SHAPE_UUIDS.replace(
+                 "held->darwin_provisioning_uuid,",
+                 "graph->old_provisioning_uuid,"), 1),
+     "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: shape without the refusal mapping", CO, replace(
+        COMPANION_EFFECT_SHAPE_HEAD, COMPANION_EFFECT_SHAPE_HEAD.replace(
+            "rc = darwin_post_publish_refusal\n              (",
+            "rc = (\n              "), 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: one pass", CO, replace(
+        "  for (guint pass = 0; pass < 2; pass++) {\n    for (guint i = 0;"
+        " i < rows->len; i++) {\n",
+        "  for (guint pass = 0; pass < 1; pass++) {\n    for (guint i = 0;"
+        " i < rows->len; i++) {\n", 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: stale-operation BUSY in the Apple arm", CO, replace(
+        "      if (rc != WYRELOG_E_OK)\n        return rc;\n    }\n  }\n"
+        "  return WYRELOG_E_OK;\n#else\n",
+        "      if (rc == WYRELOG_E_OK && held->darwin_provisioning_uuid =="
+        " NULL)\n        rc = WYRELOG_E_BUSY;\n"
+        "      if (rc != WYRELOG_E_OK)\n        return rc;\n    }\n  }\n"
+        "  return WYRELOG_E_OK;\n#else\n", 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: capture outside the NULL branch", CO,
+     lambda text: text.replace(COMPANION_CAPTURE_LINES, "", 1).replace(
+         COMPANION_HELPER_BRANCH,
+         "  WylFactGraphDarwinOperationEvidence captured = { 0 };\n"
+         + COMPANION_CAPTURE_LINES + COMPANION_HELPER_BRANCH, 1),
+     "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: setter before the decode", CO,
+     companion_setter_first, "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: setter STALE admitted", CO, replace(
+        "          && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED\n"
+        "          && result !="
+        " WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY))\n",
+        "          && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED\n"
+        "          && result != WYL_POLICY_OFFLINE_RESTORE_STORE_STALE\n"
+        "          && result !="
+        " WYL_POLICY_OFFLINE_RESTORE_STORE_UNCHANGED_REPLAY))\n", 1),
+     "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: re-read dropped", CO,
+     replace(COMPANION_REREAD_LINES, "", 1), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: compare dropped", CO,
+     replace(COMPANION_COMPARE_LINES, "", 1), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: compare moved before the setter", CO,
+     companion_moved(COMPANION_COMPARE_LINES, COMPANION_DECODE_LINES,
+                     after=True), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: synced check moved after the capture", CO,
+     companion_moved(COMPANION_HELPER_SYNCED, COMPANION_COMPARE_LINES,
+                     after=True), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: compare without the refusal mapping", CO, replace(
+        "    rc = darwin_post_publish_refusal\n"
+        "          (wyl_fact_graph_directory_compare_darwin_replacement_"
+        "evidence\n",
+        "    rc = (wyl_fact_graph_directory_compare_darwin_replacement_"
+        "evidence\n", 1), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: helper call removed", CO,
+     replace(COMPANION_HELPER_CALL, "", 1), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: helper called after the store call", CO,
+     companion_moved(COMPANION_HELPER_CALL,
+                     "  if (rc == WYRELOG_E_OK\n"
+                     "      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_"
+                     "APPLIED\n"), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: store call names the bind effect", CO, replace(
+        "(policy, expected, graph_id, tenant_companion_effect, &effect,",
+        "(policy, expected, graph_id, tenant_bind_effect, &effect,", 1),
+     "E_TENANT_COMPANION_EFFECTS"),
+    ("tenant companion: store call only in the #else of an Apple arm", CO,
+     replace(COMPANION_STORE_LINES, "#ifdef __APPLE__\n"
+             "    rc = WYRELOG_E_OK;\n#else\n" + COMPANION_STORE_LINES
+             + "#endif\n", 1), "E_TENANT_COMPANION_EFFECTS"),
+    ("tenant companion: a companion link in the run's shared arm", CO,
+     replace(V5_FREE_LINE,
+             "  (void) wyl_fact_graph_restore_companion_link_post_publish_"
+             "for_layout\n"
+             "      (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0,"
+             " NULL);\n" + V5_FREE_LINE, 1), "E_TENANT_COMPANION_PORTED"),
+    ("tenant companion: Apple arm calls the Linux opener", CO, replace(
+        "  for (guint pass = 0; pass < 2; pass++) {\n    for (guint i = 0;"
+        " i < rows->len; i++) {\n",
+        "  (void) tenant_companion_open_graph (effect, 0, \"reserved\","
+        " NULL, NULL);\n"
+        "  for (guint pass = 0; pass < 2; pass++) {\n    for (guint i = 0;"
+        " i < rows->len; i++) {\n", 1), "E_TENANT_COMPANION_PORTED"),
+    ("tenant companion: provenance load after the quiesce loop", CO,
+     lambda text: text.replace(COMPANION_LOAD_ARM, "", 1).replace(
+         COMPANION_HELPER_CALL, COMPANION_LOAD_ARM + COMPANION_HELPER_CALL,
+         1), "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant companion: held evidence cleared only on success", CO,
+     replace(TENANT_STEP_CLEAR, "#ifdef __APPLE__\n"
+             "    if (rc == WYRELOG_E_OK)\n"
+             "      tenant_darwin_graph_clear (&held[i]);\n#endif\n", 1),
+     "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant companion: cleanup loop run only on success", CO, replace(
+        COMPANION_CLEANUP_LOOP, "  if (rc == WYRELOG_E_OK)\n"
+        + COMPANION_CLEANUP_LOOP, 1), "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant companion: capture against the old operation", CO, replace(
+        "                (&item->directory, graph->replacement_provisioning_"
+        "uuid,\n              &graph->staged_main_identity,",
+        "                (&item->directory, graph->old_provisioning_uuid,\n"
+        "              &graph->staged_main_identity,", 1),
+     "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: capture-path decode against the old operation", CO,
+     replace("                (captured.bytes, sizeof captured.bytes,\n"
+             "              graph->replacement_provisioning_uuid,"
+             " &decoded));\n",
+             "                (captured.bytes, sizeof captured.bytes,\n"
+             "              graph->old_provisioning_uuid, &decoded));\n", 1),
+     "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: compare against the old operation", CO, replace(
+        "              (&item->directory, graph->replacement_provisioning_"
+        "uuid,\n            &graph->staged_main_identity,",
+        "              (&item->directory, graph->old_provisioning_uuid,\n"
+        "            &graph->staged_main_identity,", 1),
+     "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: helper hands out NULL", CO, replace(
+        "    *out_evidence = g_bytes_ref (row->darwin_operation_evidence);\n",
+        "    *out_evidence = NULL;\n", 1), "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: helper runtime check dropped", CO, replace(
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = check_runtime (runtime, &item->key);\n", "", 1),
+     "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: re-read phase not required reserved", CO, replace(
+        "        || !g_str_equal (row->phase, \"reserved\")\n"
+        "        || row->darwin_operation_evidence == NULL\n",
+        "        || row->darwin_operation_evidence == NULL\n", 1),
+     "E_TENANT_COMPANION_EVIDENCE"),
+    ("tenant companion: effect authority sequence dropped", CO, replace(
+        "      if (rc == WYRELOG_E_OK)\n"
+        "        rc = wyl_fact_root_writer_lease_verify"
+        " (effect->binding.lease);\n"
+        "      if (rc == WYRELOG_E_OK)\n"
+        "        rc = wyl_fact_graph_resolver_revalidate"
+        " (effect->binding.resolver);\n"
+        "      if (rc == WYRELOG_E_OK)\n"
+        "        rc = wyl_fact_root_writer_lease_authorizes_resolver\n"
+        "              (effect->binding.lease, effect->binding.resolver);\n",
+        "", 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: effect runtime check dropped", CO, replace(
+        "      if (rc == WYRELOG_E_OK)\n"
+        "        rc = check_runtime (effect->binding.runtime, &held->key);\n",
+        "", 1), "E_TENANT_COMPANION_ARM"),
+    ("tenant companion: count set before the allocation", CO,
      replace(TENANT_HELD_ALLOC_LINES, TENANT_HELD_ALLOC_HEAD, 1),
      "E_TENANT_HELD_ALLOC"),
 )
