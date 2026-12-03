@@ -468,6 +468,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/coordinator',
             '-x', '/fact-offline-backup-source/import',
             '-x', '/fact-offline-backup-source/tenant-provisioned-binding',
+            '-x', '/fact-offline-backup-source/tenant-bound-abort',
             '-x', '/fact-offline-backup-source/restore-unseal-recovery',
             '-x', '/fact-offline-backup-source/daemon-macos-commit',
             '-x', '/fact-offline-backup-source/macos/tenant'],
@@ -481,6 +482,15 @@ if get_option('enable_fact_store').allowed() and \
   test('fact-offline-restore-tenant-old-binding', test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/tenant-provisioned-binding'],
+    protocol : 'tap',
+    timeout : 90,
+  )
+  # Abort of a tenant journal bound to its old provisioning operations
+  # (#1575).  Each case binds and then aborts a whole two-graph tenant
+  # restore, so it runs apart from the binding suite above.
+  test('fact-offline-restore-tenant-bound-abort', test_offline_backup_source,
+    args : ['--tap',
+            '-r', '/fact-offline-backup-source/tenant-bound-abort'],
     protocol : 'tap',
     timeout : 90,
   )

@@ -330,6 +330,50 @@ wyl_fact_offline_restore_journal_store_decide_tenant_commit
 }
 
 wyrelog_error_t
+wyl_fact_offline_restore_journal_store_tenant_bound_rollback
+  (wyl_policy_store_t *store,
+    const WylFactOfflineRestoreJournal *expected,
+    const WylFactOfflineRestoreJournal *desired,
+    WylFactOfflineRestoreStoreResult *out_result,
+    WylFactOfflineRestoreJournal *out_committed)
+{
+  if (out_result != NULL)
+    *out_result = WYL_FACT_OFFLINE_RESTORE_STORE_CONFLICT;
+  if (out_committed != NULL)
+    memset (out_committed, 0, sizeof *out_committed);
+  if (store == NULL || expected == NULL || desired == NULL
+      || out_result == NULL || out_committed == NULL
+      || expected->scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || expected->revision == 0 || expected->revision >= G_MAXINT64
+      || desired->revision != expected->revision + 1)
+    return WYRELOG_E_INVALID;
+  if (expected->version != WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION
+      || desired->version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION
+      || desired->decision != WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK)
+    return WYRELOG_E_POLICY;
+  WylPolicyOfflineRestoreRecord expected_record = { 0 }, desired_record = { 0 };
+  wyrelog_error_t rc = record_from_journal (expected, &expected_record);
+  if (rc == WYRELOG_E_OK)
+    rc = record_from_journal (desired, &desired_record);
+  WylPolicyOfflineRestoreRecord *committed = NULL;
+  if (rc == WYRELOG_E_OK) {
+    WylPolicyOfflineRestoreStoreResult result = WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+    rc = wyl_policy_store_offline_restore_tenant_bound_rollback_guarded (store,
+            &expected_record, &desired_record, &result, &committed);
+    if (rc == WYRELOG_E_OK) {
+      *out_result = map_result (result);
+      if (committed != NULL)
+        rc = decode_record (committed, out_committed);
+    }
+  }
+  wyl_policy_offline_restore_record_free (committed);
+  record_clear (&expected_record);
+  record_clear (&desired_record);
+  return rc;
+}
+
+wyrelog_error_t
 wyl_fact_offline_restore_journal_store_decide_graph_commit
   (wyl_policy_store_t *store,
     const WylFactOfflineRestoreJournal *expected,

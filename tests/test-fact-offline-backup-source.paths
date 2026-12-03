@@ -564,6 +564,11 @@
 /fact-offline-backup-source/session/untrusted
 /fact-offline-backup-source/sink-revalidate
 /fact-offline-backup-source/source-match/ignores-live-allocation
+/fact-offline-backup-source/tenant-bound-abort/bound
+/fact-offline-backup-source/tenant-bound-abort/decision-lost
+/fact-offline-backup-source/tenant-bound-abort/partial
+/fact-offline-backup-source/tenant-bound-abort/retire-interrupted
+/fact-offline-backup-source/tenant-bound-abort/writer-refusals
 /fact-offline-backup-source/tenant-commit-publish/after-begin
 /fact-offline-backup-source/tenant-commit-publish/after-fsync
 /fact-offline-backup-source/tenant-commit-publish/after-rename
