@@ -487,7 +487,9 @@ if get_option('enable_fact_store').allowed() and \
   )
   # Abort of a tenant journal bound to its old provisioning operations
   # (#1575).  Each case binds and then aborts a whole two-graph tenant
-  # restore, so it runs apart from the binding suite above.
+  # restore, so it runs apart from the binding suite above.  Its six cases,
+  # one of them through the daemon, took 20.40 seconds run alone and 24.29
+  # seconds within the whole secure-bridge suite on one Linux host.
   test('fact-offline-restore-tenant-bound-abort', test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/tenant-bound-abort'],

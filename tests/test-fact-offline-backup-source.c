@@ -7742,15 +7742,15 @@ tenant_bound_abort_graph_row (const wyl_policy_fact_graph_info_t *info,
  * fact graph rows, each graph's authority and its provisioning rows, field by
  * field. */
 static gchar *
-tenant_bound_abort_state (SessionFixture *f)
+tenant_bound_abort_state (wyl_policy_store_t *policy)
 {
   GString *state = g_string_new (NULL);
-  g_assert_cmpint (wyl_policy_store_foreach_fact_graph (f->fixture.policy,
+  g_assert_cmpint (wyl_policy_store_foreach_fact_graph (policy,
       "tenant-a", tenant_bound_abort_graph_row, state), ==, WYRELOG_E_OK);
   const gchar *graphs[] = { "alpha", "zeta" };
   for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
     WylPolicyGraphAuthorityRecord *authority = NULL;
-    g_assert_cmpint (wyl_policy_store_read_graph_authority (f->fixture.policy,
+    g_assert_cmpint (wyl_policy_store_read_graph_authority (policy,
         "tenant-a", graphs[i], &authority), ==, WYRELOG_E_OK);
     g_string_append_printf (state, "authority %s/%s %d %s %"
         G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT " %"
@@ -7765,7 +7765,7 @@ tenant_bound_abort_state (SessionFixture *f)
     wyl_policy_graph_authority_record_free (authority);
     g_autoptr (GPtrArray) rows = NULL;
     g_assert_cmpint (wyl_policy_store_graph_provisioning_list_for_graph
-          (f->fixture.policy, "tenant-a", graphs[i], &rows), ==,
+          (policy, "tenant-a", graphs[i], &rows), ==,
         WYRELOG_E_OK);
     for (guint j = 0; j < rows->len; j++) {
       const WylPolicyGraphProvisioningRecord *row =
@@ -7844,7 +7844,7 @@ tenant_bound_abort_finish (SessionFixture *f, guint64 revision,
     g_assert_cmpstr (after[i], ==, active[i]);
     g_free (after[i]);
   }
-  g_autofree gchar *state_after = tenant_bound_abort_state (f);
+  g_autofree gchar *state_after = tenant_bound_abort_state (f->fixture.policy);
   g_assert_cmpstr (state_after, ==, state_before);
   session_assert_files_unchanged (f, files_before);
   g_clear_pointer (&f->journal_before, g_bytes_unref);
@@ -7974,7 +7974,7 @@ test_tenant_bound_abort (gconstpointer data)
       ==, WYRELOG_E_OK);
   gchar *active[2] = { NULL, NULL };
   tenant_bound_abort_active (&f, active);
-  g_autofree gchar *state_before = tenant_bound_abort_state (&f);
+  g_autofree gchar *state_before = tenant_bound_abort_state (f.fixture.policy);
   g_autoptr (GHashTable) files_before = tenant_bound_abort_files (&f);
   TenantPreflightTestJob job = { &f, 3, f.capture.manifest };
   g_assert_cmpint (tenant_preflight_test_worker (&job), ==, WYRELOG_E_OK);
@@ -8051,6 +8051,228 @@ test_tenant_bound_abort (gconstpointer data)
     g_free (active[i]);
   session_fixture_clear (&f);
 }
+
+#ifdef WYL_TEST_HANDLE_SEAMS
+/* #1575 through the daemon: a tenant commit whose bind-all succeeds but
+ * whose admission is refused leaves the journal TENANT_BOUND with no
+ * decision.  Abort at that revision retires both stages and releases the
+ * operation, leaving both namespaces and the ACTIVE provisioning rows as
+ * they were before begin. */
+static void
+test_restore_daemon_http_tenant_bound_abort (void)
+{
+#ifndef __linux__
+  g_test_skip ("tenant bind-all is Linux-only until #1303 U6-12");
+#else
+  SessionFixture f = { 0 };
+  session_fixture_init (&f, "daemon-http");
+  for (guint i = 0; i < G_N_ELEMENTS (f.snapshots); i++)
+    g_clear_pointer (&f.snapshots[i], wyl_fact_graph_snapshot_unref);
+  const gchar *graph_ids[] = { "alpha", "zeta" };
+  g_clear_pointer (&f.fixture.runtime,
+      wyl_fact_graph_runtime_manager_unref);
+  g_clear_pointer (&f.fixture.policy, wyl_policy_store_close);
+
+  g_autofree gchar *policy_path = g_build_filename (f.fixture.root,
+          "policy.db", NULL);
+  WylHandleOpenOptions open_options = {
+    .template_dir = WYL_TEST_TEMPLATE_DIR,
+    .policy_store_path = policy_path,
+    .fact_root = f.fixture.root,
+  };
+  g_autoptr (WylHandle) handle = NULL;
+  g_assert_cmpint (wyl_handle_open_with_options (&open_options, &handle), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (grant_restore_http_authority (handle), ==, WYRELOG_E_OK);
+  WylFactGraphRuntimeManager *daemon_runtime_manager =
+      wyl_handle_fact_graph_runtime_ref (handle);
+  g_assert_nonnull (daemon_runtime_manager);
+  for (guint i = 0; i < G_N_ELEMENTS (graph_ids); i++) {
+    WylFactGraphKey key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", graph_ids[i]),
+        ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_close_admission
+          (daemon_runtime_manager, &key), ==, WYRELOG_E_OK);
+    wyl_fact_graph_key_clear (&key);
+  }
+  wyl_fact_graph_runtime_manager_unref (daemon_runtime_manager);
+  wyl_policy_store_t *policy = wyl_handle_get_policy_store (handle);
+  g_autoptr (GHashTable) alpha_before = capture_dry_run_graph_namespace
+        (&f.fixture, "alpha");
+  g_autoptr (GHashTable) zeta_before = capture_dry_run_graph_namespace
+        (&f.fixture, "zeta");
+  g_autofree gchar *state_before = tenant_bound_abort_state (policy);
+  gchar *active[2] = { NULL, NULL };
+  for (guint i = 0; i < G_N_ELEMENTS (graph_ids); i++) {
+    g_autoptr (GPtrArray) rows = NULL;
+    g_assert_cmpint (wyl_policy_store_graph_provisioning_list_for_graph
+          (policy, "tenant-a", graph_ids[i], &rows), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (rows->len, ==, 1);
+    const WylPolicyGraphProvisioningRecord *row = g_ptr_array_index (rows, 0);
+    g_assert_cmpint (row->phase, ==, WYL_POLICY_GRAPH_PROVISIONING_ACTIVE);
+    active[i] = g_strdup (row->op_uuid);
+  }
+
+  WylDaemonOptions daemon_options = {
+    .template_dir = WYL_TEST_TEMPLATE_DIR,
+    .listen_port = 0,
+    .fact_root = f.fixture.root,
+  };
+  WylDaemonRuntime daemon_runtime = { .handle = handle };
+  g_assert_cmpint (wyl_daemon_start_delta_callbacks (handle, &daemon_runtime),
+      ==, WYRELOG_E_OK);
+  RestoreHttpServer http = { 0 };
+  http.loop = g_main_loop_new (NULL, FALSE);
+  g_autoptr (GError) error = NULL;
+  http.server = wyl_daemon_start_http_server_with_runtime (&daemon_options,
+          handle, &daemon_runtime, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (http.server);
+  GThread *thread = g_thread_new ("restore-http-bound-abort",
+          restore_http_server_thread, &http);
+  GSList *uris = soup_server_get_uris (http.server);
+  g_assert_nonnull (uris);
+  g_autofree gchar *base_url = g_uri_to_string (uris->data);
+  g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
+
+  wyl_handle_set_login_skip_mfa_allowed (handle, TRUE);
+  g_autoptr (WylClient) client = NULL;
+  g_assert_cmpint (wyl_client_new (base_url, &client), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_client_login_skip_mfa (client, "restore-http-admin"),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_set_principal_state (policy,
+      "restore-http-admin", "authenticated"), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_handle_reload_engine_pair (handle), ==, WYRELOG_E_OK);
+  wyl_handle_set_login_skip_mfa_allowed (handle, FALSE);
+  g_autofree gchar *token = wyl_client_dup_access_token (client);
+  g_assert_nonnull (token);
+
+  g_autoptr (GError) file_error = NULL;
+  g_autofree gchar *bundle_path = g_dir_make_tmp
+        ("wyl-restore-bound-abort-XXXXXX", &file_error);
+  g_assert_no_error (file_error);
+  gsize manifest_length = 0;
+  const guint8 *manifest_data = g_bytes_get_data (f.capture.manifest,
+          &manifest_length);
+  g_autofree gchar *manifest_path = g_build_filename (bundle_path,
+          "manifest", NULL);
+  g_assert_true (g_file_set_contents (manifest_path,
+      (const gchar *) manifest_data, manifest_length, &file_error));
+  g_assert_no_error (file_error);
+  g_assert_cmpint (g_chmod (manifest_path, 0600), ==, 0);
+  for (guint i = 0; i < f.capture.completed_graphs->len; i++) {
+    const gchar *graph_id = g_ptr_array_index (f.capture.completed_graphs, i);
+    g_autofree gchar *component = NULL;
+    g_assert_cmpint (wyl_fact_graph_component_encode (graph_id, &component),
+        ==, WYRELOG_E_OK);
+    g_autofree gchar *name = g_strdup_printf ("graph-%s.duckdb", component);
+    g_autofree gchar *path = g_build_filename (bundle_path, name, NULL);
+    GBytes *artifact = g_ptr_array_index (f.capture.artifact_bytes, i);
+    gsize artifact_length = 0;
+    const gchar *artifact_data = g_bytes_get_data (artifact, &artifact_length);
+    g_assert_true (g_file_set_contents (path, artifact_data, artifact_length,
+        &file_error));
+    g_assert_no_error (file_error);
+    g_assert_cmpint (g_chmod (path, 0600), ==, 0);
+  }
+  g_autofree gchar *digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
+          manifest_data, manifest_length);
+
+  const gchar *operation = "01890c10-2e3f-7000-8000-000000000040";
+  g_autoptr (SoupSession) session = soup_session_new ();
+  guint status = 0;
+  g_autofree gchar *response = NULL;
+  g_autofree gchar *body = restore_http_request_body (bundle_path, digest,
+          operation, 0, TRUE);
+  g_assert_true (restore_http_post (session, base_url, token, "begin", body,
+      &status, &response));
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_cmpuint (restore_http_revision (response), ==, 1);
+  g_clear_pointer (&body, g_free);
+  g_clear_pointer (&response, g_free);
+  body = restore_http_request_body (bundle_path, digest, operation, 1, FALSE);
+  g_assert_true (restore_http_post (session, base_url, token, "prepare", body,
+      &status, &response));
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_cmpuint (restore_http_revision (response), ==, 5);
+  g_clear_pointer (&body, g_free);
+  g_clear_pointer (&response, g_free);
+
+  /* Bind-all succeeds inside the commit request; admission is then
+   * refused, so the journal stays bound with no decision. */
+  gboolean admission_refused = FALSE;
+  wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+    (tenant_commit_callback_failure, &admission_refused);
+  body = restore_http_request_body (bundle_path, digest, operation, 5, TRUE);
+  g_assert_true (restore_http_post (session, base_url, token, "commit", body,
+      &status, &response));
+  wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL, NULL);
+  g_assert_true (admission_refused);
+  g_assert_cmpuint (status, ==, 500);
+  g_assert_nonnull (strstr (response, "restore_operation_failed"));
+  g_clear_pointer (&body, g_free);
+  g_clear_pointer (&response, g_free);
+  g_auto (WylFactOfflineRestoreJournal) bound = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (policy,
+      operation, &bound), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (bound.revision, ==, 7);
+  g_assert_cmpuint (bound.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION);
+  g_assert_cmpint (bound.decision, ==, WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+  for (guint i = 0; i < bound.graphs->len; i++)
+    g_assert_cmpstr (((const WylFactOfflineRestoreJournalGraph *)
+        g_ptr_array_index (bound.graphs, i))->old_provisioning_uuid, ==,
+        active[i]);
+  g_autoptr (GBytes) bound_journal = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&bound,
+      &bound_journal), ==, WYRELOG_E_OK);
+
+  /* A stale abort is a conflict and changes nothing. */
+  body = restore_http_request_body ("", "", operation, 5, FALSE);
+  g_assert_true (restore_http_post (session, base_url, token, "abort", body,
+      &status, &response));
+  g_assert_cmpuint (status, ==, 409);
+  g_assert_nonnull (strstr (response, "restore_conflict"));
+  assert_restore_journal_unchanged (policy, operation, bound_journal, 7);
+  g_clear_pointer (&body, g_free);
+  g_clear_pointer (&response, g_free);
+
+  body = restore_http_request_body ("", "", operation, 7, FALSE);
+  g_assert_true (restore_http_post (session, base_url, token, "abort", body,
+      &status, &response));
+  if (status != 200)
+    g_test_message ("bound abort returned HTTP %u: %s", status, response);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (response, "\"state\":\"aborted\""));
+  g_assert_nonnull (strstr (response, "\"graph_count\":2"));
+  g_clear_pointer (&body, g_free);
+  g_clear_pointer (&response, g_free);
+  assert_restore_operation_aborted (policy, operation, 2);
+  g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+          operation);
+  for (guint i = 0; i < G_N_ELEMENTS (graph_ids); i++) {
+    g_autofree gchar *stage = graph_file_path (&f.fixture, graph_ids[i],
+            stage_name);
+    g_assert_false (g_file_test (stage, G_FILE_TEST_EXISTS));
+    g_free (active[i]);
+  }
+  g_autofree gchar *state_after = tenant_bound_abort_state (policy);
+  g_assert_cmpstr (state_after, ==, state_before);
+  assert_dry_run_graph_namespace_unchanged (&f.fixture, "alpha", alpha_before);
+  assert_dry_run_graph_namespace_unchanged (&f.fixture, "zeta", zeta_before);
+
+  g_main_loop_quit (http.loop);
+  g_thread_join (thread);
+  soup_server_disconnect (http.server);
+  g_clear_object (&http.server);
+  g_clear_pointer (&http.loop, g_main_loop_unref);
+  g_clear_object (&client);
+  g_clear_object (&handle);
+  remove_tree (bundle_path);
+  session_fixture_clear (&f);
+#endif
+}
+#endif
 
 static void
 test_tenant_provisioned_binding_all_replay_rejects (gconstpointer data)
@@ -28515,6 +28737,8 @@ main (int argc, char **argv)
       "decision-lost", test_tenant_bound_abort);
   g_test_add_data_func ("/fact-offline-backup-source/tenant-bound-abort/retire-interrupted",
       "retire-interrupted", test_tenant_bound_abort);
+  g_test_add_func ("/fact-offline-backup-source/tenant-bound-abort/daemon",
+      test_restore_daemon_http_tenant_bound_abort);
 #endif
   g_test_add_data_func ("/fact-offline-backup-source/tenant-commit-resume-v5",
       NULL, test_tenant_commit_resume_v5);
