@@ -565,6 +565,7 @@
 /fact-offline-backup-source/sink-revalidate
 /fact-offline-backup-source/source-match/ignores-live-allocation
 /fact-offline-backup-source/tenant-bound-abort/bound
+/fact-offline-backup-source/tenant-bound-abort/daemon
 /fact-offline-backup-source/tenant-bound-abort/decision-lost
 /fact-offline-backup-source/tenant-bound-abort/partial
 /fact-offline-backup-source/tenant-bound-abort/retire-interrupted
