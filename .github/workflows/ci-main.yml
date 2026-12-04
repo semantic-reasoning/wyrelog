@@ -328,6 +328,9 @@ jobs:
             fact-offline-restore-macos-tenant-v5-dispatch \
             fact-offline-restore-macos-tenant-reserve \
             fact-offline-restore-macos-tenant-companion \
+            fact-offline-restore-macos-tenant-select \
+            fact-offline-restore-macos-tenant-select-evidence \
+            fact-offline-restore-macos-tenant-select-namespace \
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \
