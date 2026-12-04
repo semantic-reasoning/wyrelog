@@ -21,7 +21,10 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_commit_v5_run
 /* Resume durable v5 post-publish through an exact, all-graph v7 selected
  * vector. Reloads policy and journal after each scoped driver result; v6
  * companion phases may advance without a journal revision change. Stops
- * before v7 cleanup, promotion, generation publication or admission. */
+ * before v7 cleanup, promotion, generation publication or admission. On
+ * macOS the v7 proof is not yet ported (#1303 U6-10): a POLICY whose reload
+ * shows a durable v7 is that proof's, not a wedge, and calls for no
+ * repair; any other POLICY is a step's refusal. */
 wyrelog_error_t wyl_fact_offline_restore_tenant_replacements_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
