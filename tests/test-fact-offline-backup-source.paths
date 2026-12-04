@@ -386,6 +386,11 @@
 /fact-offline-backup-source/macos/tenant/publish/rename/sibling-published-substituted-main
 /fact-offline-backup-source/macos/tenant/publish/rename/substituted-stage
 /fact-offline-backup-source/macos/tenant/publish/rename/substituted-stage-inode
+/fact-offline-backup-source/macos/tenant/replacements/from-durable
+/fact-offline-backup-source/macos/tenant/replacements/from-partial
+/fact-offline-backup-source/macos/tenant/replacements/from-reserved
+/fact-offline-backup-source/macos/tenant/replacements/stale-revision
+/fact-offline-backup-source/macos/tenant/replacements/wedged-sibling
 /fact-offline-backup-source/macos/tenant/reserve/applied
 /fact-offline-backup-source/macos/tenant/reserve/evidence
 /fact-offline-backup-source/macos/tenant/reserve/intruder

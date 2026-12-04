@@ -528,8 +528,8 @@ if get_option('enable_fact_store').allowed() and \
   # dropped the interim mode: 45.3 seconds alone and 112.0 inside the full
   # run there, and 79.6 seconds on the macos-latest CI runner.  The
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
-  # macos/tenant/reserve, macos/tenant/companion and macos/tenant/select
-  # cases show as SKIP here.
+  # macos/tenant/reserve, macos/tenant/companion, macos/tenant/select and
+  # macos/tenant/replacements cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -537,7 +537,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/macos/tenant/v5',
             '-x', '/fact-offline-backup-source/macos/tenant/reserve',
             '-x', '/fact-offline-backup-source/macos/tenant/companion',
-            '-x', '/fact-offline-backup-source/macos/tenant/select'],
+            '-x', '/fact-offline-backup-source/macos/tenant/select',
+            '-x', '/fact-offline-backup-source/macos/tenant/replacements'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -658,6 +659,19 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/select/namespace'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant replacements dispatcher (#1303 U6-9), one child
+  # component of the first suite above, which excludes it, with one -r
+  # prefix and one TAP plan.  It has its own suite for its cost: every case
+  # first takes twelve steps to bring both graphs to PUBLISHED_DURABLE.
+  # 5 cases: 16.8 seconds alone and 57.2 inside the full run on one Apple
+  # M2 Max; the macos-latest CI runner has not measured it yet.
+  test('fact-offline-restore-macos-tenant-replacements',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/replacements'],
     protocol : 'tap',
     timeout : 300,
   )

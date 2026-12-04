@@ -21095,30 +21095,16 @@ test_tenant_reserve_macos (gconstpointer data)
         WYRELOG_E_POLICY);
     (void) darwin_tenant_reserve (&fixture, operation, revision, 0,
         WYRELOG_E_BUSY);
-    /* No run open on macOS before the companion step re-enters a v6
-     * journal: the completion proof, the v5 dispatcher and a tenant step
-     * refuse on its version, and the replacements dispatcher stays closed
-     * there until #1303 U6-9, which flips it.  The companion step itself
-     * has its own cases under macos/tenant/companion. */
+    /* The completion proof, the v5 dispatcher and a tenant step refuse a
+     * v6 journal on its version.  The companion step and the replacements
+     * dispatcher, which re-enter it, have their own cases under
+     * macos/tenant/companion and macos/tenant/replacements. */
     darwin_tenant_v5_prove (&fixture, operation, reserved, 0,
         WYRELOG_E_POLICY);
     g_assert_cmpuint (darwin_tenant_v5_run (&fixture, operation, reserved,
         0, WYRELOG_E_POLICY), ==, reserved);
     g_assert_cmpuint (darwin_tenant_publish_step (&fixture, operation, D,
         "alpha", reserved, WYRELOG_E_POLICY), ==, reserved);
-    WylFactOfflineRestoreJournal journal = { 0 };
-    g_autoptr (GBytes) v6 = NULL;
-    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
-          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
-    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
-        &v6), ==, WYRELOG_E_OK);
-    wyl_fact_offline_restore_journal_clear (&journal);
-    g_assert_cmpint (wyl_fact_offline_restore_tenant_replacements_run
-          (fixture.policy, fixture.root, fixture.runtime, operation,
-        reserved, 0, &journal), ==, WYRELOG_E_POLICY);
-    g_assert_null (journal.operation_uuid);
-    assert_restore_journal_unchanged (fixture.policy, operation, v6,
-        reserved);
     darwin_tenant_reserved (&fixture, operation, reserved);
     revision = 0;
   } else if (g_str_equal (mode, "substituted-main")) {
@@ -21855,6 +21841,38 @@ darwin_tenant_select_ready (BackupFixture *fixture, const gchar *operation,
       "companion_synced", TRUE);
   return reserved;
 }
+
+/* The replacements dispatcher from revision, with probe, which may be NULL,
+ * as the tenant companion and the tenant select checkpoint.  Whatever it
+ * answers, the output is cleared; the journal it leaves is the caller's to
+ * check. */
+static void
+darwin_tenant_replacements (BackupFixture *fixture,
+    DarwinTenantCompanionProbe *probe, const gchar *operation,
+    guint64 revision, wyrelog_error_t expected)
+{
+  if (probe != NULL) {
+    g_ptr_array_set_size (probe->seen, 0);
+    probe->calls = 0;
+    probe->acted = 0;
+    wyl_fact_offline_restore_tenant_companion_set_checkpoint_for_test
+      (darwin_tenant_companion_probe, probe);
+    wyl_fact_offline_restore_tenant_select_set_checkpoint_for_test
+      (darwin_tenant_companion_probe, probe);
+  }
+  WylFactOfflineRestoreJournal journal = { 0 };
+  wyrelog_error_t rc = wyl_fact_offline_restore_tenant_replacements_run
+        (fixture->policy, fixture->root, fixture->runtime, operation,
+          revision, 0, &journal);
+  if (probe != NULL) {
+    wyl_fact_offline_restore_tenant_companion_set_checkpoint_for_test (NULL,
+        NULL);
+    wyl_fact_offline_restore_tenant_select_set_checkpoint_for_test (NULL,
+        NULL);
+  }
+  g_assert_cmpint (rc, ==, expected);
+  g_assert_null (journal.operation_uuid);
+}
 #endif
 
 /* macOS (#1303 U6-8): with every graph reserved, the tenant companion
@@ -21870,8 +21888,9 @@ darwin_tenant_select_ready (BackupFixture *fixture, const gchar *operation,
  * provisioning name, a parked rollback, a synced row without evidence,
  * foreign evidence, a damaged sibling and an unknown graph answer POLICY.
  * The rows stay as stated, and the same step succeeds once the damage is
- * undone.  Finalize, promotion and the dispatchers stay closed on macOS;
- * selection has its own cases under macos/tenant/select. */
+ * undone.  Finalize, promotion and resume_one answer POLICY on the synced
+ * v6 journal; selection and the replacements dispatcher have their own
+ * cases under macos/tenant/select and macos/tenant/replacements. */
 static void
 test_tenant_companion_macos (gconstpointer data)
 {
@@ -21944,9 +21963,10 @@ test_tenant_companion_macos (gconstpointer data)
     darwin_tenant_companion_rows (&fixture, operation, "companion_synced",
         TRUE, "companion_synced", TRUE);
     darwin_tenant_companion_files (&fixture, operation, identities, FALSE);
-    /* Finalize, promotion and both dispatchers stay closed on macOS, each
-     * with the journal unchanged.  Selection runs there since #1303 U6-9
-     * and has its own cases under macos/tenant/select. */
+    /* Finalize, promotion and resume_one answer POLICY here, each with the
+     * journal unchanged.  Selection and the replacements dispatcher, which
+     * would select this vector, have their own cases under
+     * macos/tenant/select and macos/tenant/replacements. */
     WylFactOfflineRestoreJournal journal = { 0 };
     g_autoptr (GBytes) v6 = NULL;
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -21958,7 +21978,6 @@ test_tenant_companion_macos (gconstpointer data)
         WylFactGraphRuntimeManager *, const gchar *, guint64, gint64,
         WylFactOfflineRestoreJournal *) = {
       wyl_fact_offline_restore_tenant_promote_run,
-      wyl_fact_offline_restore_tenant_replacements_run,
       wyl_fact_offline_restore_tenant_commit_resume_one,
     };
     for (guint i = 0; i < G_N_ELEMENTS (closed); i++) {
@@ -22321,8 +22340,8 @@ test_tenant_companion_macos (gconstpointer data)
  * refusal leaves the journal, rows and provisioning as they were, and the
  * same selection succeeds once the damage is undone.  A stale revision
  * answers POLICY, as on Linux; a held lease or a spent drain BUSY.  A lost
- * commit response leaves v7 durable and nothing to replay.  Finalize,
- * promotion and both dispatchers stay closed on macOS. */
+ * commit response leaves v7 durable and nothing to replay.  At v7,
+ * finalize, promotion, both dispatchers and resume_one answer POLICY. */
 static void
 test_tenant_select_macos (gconstpointer data)
 {
@@ -22424,8 +22443,9 @@ test_tenant_select_macos (gconstpointer data)
         DARWIN_MAIN_READ), ==, 2);
     darwin_tenant_companion_files (&fixture, operation, identities, FALSE);
     /* Selected: neither the selected nor the earlier revision selects
-     * again, and finalize, promotion and both dispatchers stay closed on
-     * macOS, each with the journal unchanged. */
+     * again, and finalize, promotion, both dispatchers and resume_one
+     * answer POLICY, each with the journal unchanged; the replacements
+     * dispatcher's comes from the v7 proof, not ported to macOS. */
     darwin_tenant_select (&fixture, NULL, operation, ready, 0, FALSE,
         WYRELOG_E_POLICY);
     darwin_tenant_select (&fixture, NULL, operation, selected, 0, FALSE,
@@ -22729,6 +22749,181 @@ test_tenant_select_macos (gconstpointer data)
   if (control)
     darwin_tenant_select (&fixture, NULL, operation, ready, 0, FALSE,
         WYRELOG_E_OK);
+  g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
+  remove_tree (bundle_root);
+  destination_capture_clear (&capture);
+  fixture_clear (&fixture);
+#endif
+}
+
+/* macOS (#1303 U6-9): the replacements dispatcher drives a durable v5
+ * tenant COMMIT through the reservation, one companion step per row still
+ * reserved, in journal order, and the selection, reloading the journal and
+ * the rows before each step, to a durable v7 with every replacement
+ * selected.  It then answers POLICY with the output cleared: the v7 proof
+ * it ends with is not ported to macOS (#1303 U6-10), so that POLICY
+ * follows durable progress and calls for a reload, not a repair.  It
+ * resumes from the reservation and from a partly synced vector, returns a
+ * step's refusal as it is, and answers a stale revision BUSY from its own
+ * reload. */
+static void
+test_tenant_replacements_macos (gconstpointer data)
+{
+#if !defined(__APPLE__) || !defined(WYL_TEST_HANDLE_SEAMS)
+  (void) data;
+  g_test_skip ("macOS tenant replacements dispatcher");
+#else
+  const gchar *mode = data;
+  const gchar *operation = "018f22d0-7b6d-7a5b-8c31-1234567a0080";
+  BackupFixture fixture = { 0 };
+  DestinationCapture capture;
+  g_autofree gchar *bundle_root = NULL;
+  g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
+  darwin_restore_fixture_init (&fixture,
+      "wyl-offline-restore-tenant-replacements-mac-XXXXXX", &capture,
+      &bundle_root, &bundle);
+  g_autoptr (GPtrArray) seen = g_ptr_array_new_with_free_func (g_free);
+  DarwinTenantCompanionProbe probe = {
+    .fixture = &fixture, .operation = operation, .seen = seen,
+  };
+  const guint64 durable = darwin_tenant_both_durable (&fixture, &capture,
+          bundle, operation);
+  guint64 selected = 0;
+  if (g_str_equal (mode, "from-durable")) {
+    /* The proof, the reservation, both companion steps and the selection
+     * in one call, with every file where it was. */
+    WylFactArtifactInventoryIdentity identities[6];
+    darwin_tenant_companion_files (&fixture, operation, identities, TRUE);
+    darwin_tenant_replacements (&fixture, &probe, operation, durable,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_COMPANION_BEFORE_CAPTURE), ==, 2);
+    selected = durable + 2;
+    darwin_tenant_companion_files (&fixture, operation, identities, FALSE);
+    /* At v7 the dispatcher goes straight to the v7 proof and answers
+     * POLICY again; finalize, promotion, the selected-cleanup dispatcher
+     * and resume_one answer POLICY too, each with the journal unchanged. */
+    WylFactOfflineRestoreJournal journal = { 0 };
+    g_autoptr (GBytes) v7 = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &v7), ==, WYRELOG_E_OK);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    wyrelog_error_t (*const closed[]) (wyl_policy_store_t *, const gchar *,
+        WylFactGraphRuntimeManager *, const gchar *, guint64, gint64,
+        WylFactOfflineRestoreJournal *) = {
+      wyl_fact_offline_restore_tenant_replacements_run,
+      wyl_fact_offline_restore_tenant_promote_run,
+      wyl_fact_offline_restore_tenant_selected_cleanup_run,
+      wyl_fact_offline_restore_tenant_commit_resume_one,
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (closed); i++) {
+      g_assert_cmpint (closed[i] (fixture.policy, fixture.root,
+          fixture.runtime, operation, selected, 0, &journal), ==,
+          WYRELOG_E_POLICY);
+      g_assert_null (journal.operation_uuid);
+      assert_restore_journal_unchanged (fixture.policy, operation, v7,
+          selected);
+    }
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_finalize_graph_run
+          (fixture.policy, fixture.root, fixture.runtime, operation,
+        "alpha", selected, 0, &journal), ==, WYRELOG_E_POLICY);
+    g_assert_null (journal.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation, v7,
+        selected);
+  } else if (g_str_equal (mode, "from-reserved")) {
+    /* Journal order: stopped at the second capture, alpha is synced and
+     * zeta still reserved, and the step's IO reaches the caller as it is;
+     * the next call captures zeta only and selects. */
+    const guint64 reserved = darwin_tenant_reserve (&fixture, operation,
+            durable, 0, WYRELOG_E_OK);
+    probe.act_at = TENANT_COMPANION_BEFORE_CAPTURE;
+    probe.hit = 2;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_replacements (&fixture, &probe, operation, reserved,
+        WYRELOG_E_IO);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    probe.act_at = NULL;
+    darwin_tenant_companion_rows (&fixture, operation, "companion_synced",
+        TRUE, "reserved", FALSE);
+    darwin_tenant_replacements (&fixture, &probe, operation, reserved,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_COMPANION_BEFORE_CAPTURE), ==, 1);
+    selected = reserved + 1;
+  } else if (g_str_equal (mode, "from-partial")) {
+    /* alpha already synced: only zeta is captured. */
+    const guint64 reserved = darwin_tenant_reserve (&fixture, operation,
+            durable, 0, WYRELOG_E_OK);
+    darwin_tenant_companion (&fixture, NULL, operation, "alpha", reserved, 0,
+        WYRELOG_E_OK);
+    darwin_tenant_replacements (&fixture, &probe, operation, reserved,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_COMPANION_BEFORE_CAPTURE), ==, 1);
+    selected = reserved + 1;
+  } else if (g_str_equal (mode, "wedged-sibling")) {
+    /* alpha's row bytes name another file: the selection's compare of
+     * alpha refuses before the transaction, and the dispatcher returns
+     * that POLICY with the journal and the rows as they were; once the
+     * bytes are restored it selects. */
+    const guint64 ready = darwin_tenant_select_ready (&fixture, operation,
+            durable);
+    g_autofree gchar *replacement = darwin_tenant_select_replacement
+          (&fixture, operation, "alpha");
+    g_autoptr (GBytes) alpha = darwin_tenant_companion_evidence (&fixture,
+            operation, "alpha");
+    g_autoptr (GBytes) bad = darwin_flip_evidence (alpha, replacement, 48);
+    darwin_tenant_companion_force_row (&fixture, "alpha", "companion_synced",
+        bad);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    g_autoptr (GBytes) v6 = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (journal.version, ==,
+        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &v6), ==, WYRELOG_E_OK);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    darwin_tenant_replacements (&fixture, &probe, operation, ready,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_SELECT_BEFORE_COMPARE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_SELECT_EFFECT), ==, 0);
+    assert_restore_journal_unchanged (fixture.policy, operation, v6, ready);
+    darwin_tenant_companion_rows (&fixture, operation, "companion_synced",
+        TRUE, "companion_synced", TRUE);
+    g_autoptr (GBytes) alpha_after = darwin_tenant_companion_evidence
+          (&fixture, operation, "alpha");
+    g_assert_true (g_bytes_equal (alpha_after, bad));
+    darwin_tenant_companion_force_row (&fixture, "alpha", "companion_synced",
+        alpha);
+    darwin_tenant_replacements (&fixture, NULL, operation, ready,
+        WYRELOG_E_POLICY);
+    selected = ready + 1;
+  } else if (g_str_equal (mode, "stale-revision")) {
+    /* The dispatcher's own reload answers a stale revision BUSY, where the
+     * selection itself answers POLICY (#1589). */
+    WylFactOfflineRestoreJournal journal = { 0 };
+    g_autoptr (GBytes) v5 = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &v5), ==, WYRELOG_E_OK);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    darwin_tenant_replacements (&fixture, NULL, operation, durable - 1,
+        WYRELOG_E_BUSY);
+    assert_restore_journal_unchanged (fixture.policy, operation, v5,
+        durable);
+    darwin_tenant_replacements (&fixture, NULL, operation, durable,
+        WYRELOG_E_POLICY);
+    selected = durable + 2;
+  } else {
+    g_assert_not_reached ();
+  }
+  darwin_tenant_select_assert_selected (&fixture, operation, selected, NULL);
   g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
   remove_tree (bundle_root);
   destination_capture_clear (&capture);
@@ -31964,6 +32159,24 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/select/namespace/intruder",
       "intruder", test_tenant_select_macos);
+  /* The macOS tenant replacements dispatcher (#1303 U6-9) under
+   * macos/tenant/replacements, for its own suite; each case skips off
+   * macOS. */
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/replacements/from-durable",
+      "from-durable", test_tenant_replacements_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/replacements/from-reserved",
+      "from-reserved", test_tenant_replacements_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/replacements/from-partial",
+      "from-partial", test_tenant_replacements_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/replacements/wedged-sibling",
+      "wedged-sibling", test_tenant_replacements_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/replacements/stale-revision",
+      "stale-revision", test_tenant_replacements_macos);
   /* macOS ports of the graph commit steps; each case skips off macOS. */
   g_test_add_data_func ("/fact-offline-backup-source/macos/commit-sync-staged",
       "applied", test_graph_commit_sync_staged_macos);
