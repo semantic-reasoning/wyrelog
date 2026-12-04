@@ -11280,6 +11280,45 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
                   session_operation, 32, 0, &f.committed), ==,
                   WYRELOG_E_OK);
               g_assert_cmpuint (f.committed.revision, ==, 33);
+              if (g_str_equal (mode, "retain-sync-dir-publish-sync-companion")) {
+                const guint64 revision = f.committed.revision;
+                const guint graph_count = f.committed.graphs->len;
+                g_auto (GStrv) paths = g_new0 (gchar *, graph_count + 1);
+                for (guint i = 0; i < graph_count; i++) {
+                  const WylFactOfflineRestoreJournalGraph *graph =
+                      g_ptr_array_index (f.committed.graphs, i);
+                  g_autofree gchar *basename = g_strdup_printf
+                        ("provision-%s.sqlite",
+                          graph->replacement_provisioning_uuid);
+                  paths[i] = graph_file_path (&f.fixture, graph->graph_id,
+                          basename);
+                }
+                g_autoptr (GBytes) before = session_journal_bytes (&f);
+                const guint64 stale[] = { revision - 1, revision + 1 };
+                for (guint i = 0; i < G_N_ELEMENTS (stale); i++) {
+                  g_assert_cmpint (wyl_fact_offline_restore_tenant_companion_sync_run
+                        (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+                      session_operation, first, stale[i], 0, &f.committed),
+                      ==, WYRELOG_E_BUSY);
+                  g_assert_null (f.committed.graphs);
+                  assert_restore_journal_unchanged (f.fixture.policy,
+                      session_operation, before, revision);
+                  WylPolicyOfflineRestoreRecord *record = NULL;
+                  g_assert_cmpint (wyl_policy_store_offline_restore_load
+                        (f.fixture.policy, session_operation, &record), ==,
+                      WYRELOG_E_OK);
+                  g_autoptr (GPtrArray) phases = NULL;
+                  g_assert_cmpint (wyl_policy_store_tenant_restore_replacement_phases_load
+                        (f.fixture.policy, record, &phases), ==, WYRELOG_E_OK);
+                  wyl_policy_offline_restore_record_free (record);
+                  g_assert_cmpuint (phases->len, ==, graph_count);
+                  for (guint j = 0; j < graph_count; j++) {
+                    g_assert_cmpstr (g_ptr_array_index (phases, j), ==,
+                        "reserved");
+                    g_assert_false (g_file_test (paths[j], G_FILE_TEST_EXISTS));
+                  }
+                }
+              }
               if (g_str_equal (mode,
                   "retain-sync-dir-publish-sync-companion-foreign")
                   || g_str_equal (mode,
@@ -21585,13 +21624,13 @@ darwin_tenant_companion_files (BackupFixture *fixture, const gchar *operation,
  * descriptor, then advances the row to companion_synced in a transaction
  * whose effect re-proves every graph's namespace twice and requires the
  * selected row to carry the compared bytes.  The journal never changes.
- * A replay compares again and answers OK.  A stale revision answers
- * POLICY, as on Linux; a held lease or a spent drain BUSY; a substituted
- * main, a stray or a provisioning name, a parked rollback, a synced row
- * without evidence, foreign evidence, a damaged sibling and an unknown
- * graph POLICY, each leaving the rows as stated, and the same step
- * succeeds once the damage is undone.  Selection, finalize, promotion and
- * the dispatchers stay closed on macOS. */
+ * A replay compares again and answers OK.  A stale revision, held lease
+ * or spent drain answers BUSY.  A substituted main, a stray or a
+ * provisioning name, a parked rollback, a synced row without evidence,
+ * foreign evidence, a damaged sibling and an unknown graph answer POLICY.
+ * The rows stay as stated, and the same step succeeds once the damage is
+ * undone.  Selection, finalize, promotion and the dispatchers stay closed
+ * on macOS. */
 static void
 test_tenant_companion_macos (gconstpointer data)
 {
@@ -21631,11 +21670,14 @@ test_tenant_companion_macos (gconstpointer data)
   if (g_str_equal (mode, "applied")) {
     WylFactArtifactInventoryIdentity identities[6];
     darwin_tenant_companion_files (&fixture, operation, identities, TRUE);
-    /* A stale revision is POLICY here, as on Linux. */
-    darwin_tenant_companion (&fixture, NULL, operation, "alpha",
-        reserved - 1, 0, WYRELOG_E_POLICY);
-    darwin_tenant_companion (&fixture, NULL, operation, "alpha",
-        reserved + 1, 0, WYRELOG_E_POLICY);
+    const guint64 stale[] = { reserved - 1, reserved + 1 };
+    for (guint i = 0; i < G_N_ELEMENTS (stale); i++) {
+      darwin_tenant_companion (&fixture, &probe, operation, "alpha",
+          stale[i], 0, WYRELOG_E_BUSY);
+      g_assert_cmpuint (seen->len, ==, 0);
+      darwin_tenant_companion_rows (&fixture, operation, "reserved", FALSE,
+          "reserved", FALSE);
+    }
     WylFactRootWriterLease *lease = NULL;
     g_assert_cmpint (wyl_fact_root_writer_lease_acquire (fixture.root,
         &lease), ==, WYRELOG_E_OK);
