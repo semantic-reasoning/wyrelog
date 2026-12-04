@@ -395,6 +395,10 @@ jobs:
             fact-offline-restore-macos-tenant-select-namespace \
             fact-offline-restore-macos-tenant-replacements \
             fact-offline-restore-macos-tenant-v7 \
+            fact-offline-restore-macos-tenant-finalize \
+            fact-offline-restore-macos-tenant-finalize-recovery \
+            fact-offline-restore-macos-tenant-finalize-evidence \
+            fact-offline-restore-macos-tenant-finalize-namespace \
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \

@@ -432,8 +432,9 @@ the macOS per-graph tenant bind (#1303 U6-1):
   since #1303 U6-8 wyl_fact_offline_restore_tenant_companion_sync_run,
   since #1303 U6-9
   wyl_fact_offline_restore_tenant_select_replacements_run, and since
-  #1303 U6-10 wyl_fact_offline_restore_tenant_commit_v7_prove_selected;
-  each later unit that opens a tenant run adds it), the gate's ``#else``
+  #1303 U6-10 wyl_fact_offline_restore_tenant_commit_v7_prove_selected and
+  wyl_fact_offline_restore_tenant_finalize_graph_run; each later unit that
+  opens a tenant run adds it), the gate's ``#else``
   holds one call of the run's load and one tenant_darwin_graph_clear
   call, both in ``#ifdef __APPLE__`` arms, and the run calls neither the
   other load nor either per-graph load.  The load is
@@ -441,14 +442,17 @@ the macOS per-graph tenant bind (#1303 U6-1):
   every run before selection, and tenant_darwin_selected_provenance_load_all,
   which reads the restore_selected ones, for the v7 proof, where it must
   also follow the first wyl_policy_store_tenant_restore_reacquire_v7_prove
-  call.  The load precedes every
+  call, and for FINALIZE.  The load precedes every
   wyl_fact_graph_runtime_manager_quiesce, tenant_commit_v5_quiesce,
   tenant_commit_v6_quiesce or tenant_commit_v7_quiesce call (at least one
   of them present) and the
   first call of each of the run's anchors, all present:
   wyl_fact_artifact_transition_posix_open for the bind and the step,
   wyl_policy_store_open_fact_graph_directory for the completion proof, the
-  reservation, the companion step, selection and the v7 proof; in a
+  reservation, the companion step, selection, the v7 proof and FINALIZE,
+  and for FINALIZE also
+  wyl_policy_store_tenant_restore_selected_finalize_step, its own
+  transaction anchor; in a
   transactional run,
   the bind, the step, the reservation, the companion step and selection,
   it also precedes the
@@ -805,6 +809,66 @@ for wyl_fact_offline_restore_tenant_commit_v7_prove_selected (#1303 U6-10):
   __APPLE__`` blocks, names no TENANT_UNPORTED_CALLS member, and no
   function it reaches names one outside such an arm either
   (E_TENANT_V7_PROVE_PORTED).
+
+Tenant FINALIZE rules (check_tenant_finalize_rules), on the authority
+source, for wyl_fact_offline_restore_tenant_finalize_graph_run (#1303
+U6-10):
+
+- its gate passes check_refusing_gate and no wyl_policy_store_* or
+  wyl_fact_offline_restore_journal_store_* call precedes it
+  (E_TENANT_FINALIZE_GATE);
+- tenant_finalize_shapes is defined directly inside ``#if
+  defined(__linux__) || defined(__APPLE__)`` and holds exactly one
+  ``#ifdef __APPLE__`` arm.  The arm is the one statement ``if (rc ==
+  WYRELOG_E_OK) rc = darwin_post_publish_refusal (...);`` around
+  wyl_fact_graph_restore_darwin_selected_cleanup_shape_open with
+  ``held->darwin_provisioning_uuid``, ``&held->darwin_evidence``, the
+  restore operation, the replacement, the old and new mains and the
+  logical size as its fourth to tenth arguments and ``&shape`` last; its
+  ``#else`` holds the one Linux cleanup shape.  The runtime check and the
+  acceptance predicate, which requires TERMINAL of a finalized graph, DUAL
+  of a fresh one and DUAL, PARTIAL or TERMINAL of a pending one, are each
+  one exact statement outside the arm (E_TENANT_FINALIZE_SHAPES);
+- tenant_finalize_effect holds exactly one ``#ifdef __APPLE__`` arm, the
+  one statement wrapping wyl_fact_graph_restore_darwin_selected_cleanup_execute
+  in darwin_post_publish_refusal with the target's directory as its second
+  argument and the target's held old operation and rebuilt evidence, the
+  restore operation, the replacement, the old and new mains and the
+  logical size as its fourth to tenth; its ``#else`` holds the one Linux
+  cleanup execute.  Outside the arm it calls tenant_finalize_shapes
+  exactly twice, ``(effect, FALSE)`` before the arm and ``(effect, TRUE)``
+  after it, and it names no compare, no WYRELOG_E_BUSY and no
+  wyl_policy_store_* call (E_TENANT_FINALIZE_EFFECT);
+- the gate's ``#else`` compares the target's replacement evidence by the
+  one exact statement ``if (rc == WYRELOG_E_OK) rc =
+  darwin_post_publish_refusal
+  (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+  (&held[target].directory, selected->replacement_provisioning_uuid,
+  &selected->staged_main_identity, selected->logical_bytes,
+  selected->checksum, &held[target].darwin_replacement_evidence));`` at
+  its top level, in an ``#ifdef __APPLE__`` arm, after the
+  ``tenant_finalize_shapes (&effect, FALSE)`` call and before the first
+  wyl_policy_store_tenant_restore_selected_finalize_step call; the run
+  compares nothing else.  It reads the evidence by ``if (rc ==
+  WYRELOG_E_OK) rc = tenant_darwin_selected_provenance_load_all (policy,
+  &journal, held, graph_count);`` (E_TENANT_FINALIZE_COMPARE);
+- tenant_finalize_darwin_checkpoint is defined directly inside
+  ``#ifdef WYL_TEST_HANDLE_SEAMS`` within ``#ifdef __APPLE__``.  The run
+  passes tenant-finalize-darwin-loaded once, after the load and before the
+  first tenant_commit_v7_quiesce call, so a refusal without it is the
+  store's or the load's; tenant-finalize-darwin-before-compare once,
+  directly before the compare; and tenant-finalize-darwin-before-complete
+  once, after the first and before the second
+  wyl_policy_store_tenant_restore_selected_finalize_step call, each only
+  inside ``#ifdef __APPLE__`` arms (E_TENANT_FINALIZE_POINTS);
+- tenant_promotion_effect is defined directly inside ``#ifdef
+  __linux__``, and wyl_fact_offline_restore_tenant_promote_run keeps an
+  ``#ifndef __linux__`` gate that refuses, so promotion, and every v8
+  step after it, stays closed on macOS (E_TENANT_FINALIZE_FENCE);
+- the gate's ``#else``, tenant_finalize_shapes and tenant_finalize_effect,
+  without the ``#else`` arms of their ``#ifdef __APPLE__`` blocks, name no
+  TENANT_UNPORTED_CALLS member, and no function the run reaches names one
+  outside such an arm either (E_TENANT_FINALIZE_PORTED).
 
 Tenant held-allocation rule (check_tenant_held_alloc), on the authority
 source: every function defined there that calls ``g_try_new0
@@ -2265,6 +2329,7 @@ def check_source(source: str) -> None:
     check_tenant_companion_rules(source)
     check_tenant_select_rules(source)
     check_tenant_v7_rules(source)
+    check_tenant_finalize_rules(source)
     check_tenant_held_alloc(source)
 
 
@@ -2907,6 +2972,10 @@ TENANT_APPLE_RUNS = (
      ()),
     (TENANT_V7_PROVE, (OPEN_GRAPH_DIRECTORY,), False,
      TENANT_SELECTED_PROVENANCE_ALL, (TENANT_V7_REACQUIRE,)),
+    ("wyl_fact_offline_restore_tenant_finalize_graph_run",
+     (OPEN_GRAPH_DIRECTORY,
+      "wyl_policy_store_tenant_restore_selected_finalize_step"), False,
+     TENANT_SELECTED_PROVENANCE_ALL, ()),
 )
 TENANT_HELD_ALLOC = re.compile(
     r"(?<![\w])held\s*=\s*g_try_new0\s*\(\s*TenantBindGraph\b")
@@ -4630,6 +4699,245 @@ def held_alloc_holds(body: str) -> bool:
     assigns = [m.start(2) for m in TENANT_COUNT_ASSIGN.finditer(body)
                if m.group(1) in (None, "else")]
     return len(assigns) == 1 and other.end() <= assigns[0] < else_end
+
+
+TENANT_FINALIZE_RUN = "wyl_fact_offline_restore_tenant_finalize_graph_run"
+TENANT_FINALIZE_SHAPES = "tenant_finalize_shapes"
+TENANT_FINALIZE_EFFECT = "tenant_finalize_effect"
+TENANT_FINALIZE_CHECKPOINT = "tenant_finalize_darwin_checkpoint"
+TENANT_FINALIZE_STEP = "wyl_policy_store_tenant_restore_selected_finalize_step"
+TENANT_PROMOTION_EFFECT = "tenant_promotion_effect"
+TENANT_PROMOTE_RUN = "wyl_fact_offline_restore_tenant_promote_run"
+TENANT_BOTH_GATE = "#if defined(__linux__) || defined(__APPLE__)"
+# The fourth to tenth arguments of the FINALIZE shapes' Darwin shape and of
+# the effect's Darwin execute.
+TENANT_FINALIZE_SHAPE_HELD = [
+    "held->darwin_provisioning_uuid", "&held->darwin_evidence",
+    "effect->journal->operation_uuid", "graph->replacement_provisioning_uuid",
+    "&graph->expected_main_identity", "&graph->staged_main_identity",
+    "graph->logical_bytes",
+]
+TENANT_FINALIZE_TARGET = "effect->binding.graphs[effect->target]"
+TENANT_FINALIZE_EXECUTE_HELD = [
+    TENANT_FINALIZE_TARGET + ".darwin_provisioning_uuid",
+    "&" + TENANT_FINALIZE_TARGET + ".darwin_evidence",
+] + TENANT_FINALIZE_SHAPE_HELD[2:]
+TENANT_FINALIZE_SHAPE_STMT = (
+    "if(rc==WYRELOG_E_OK)rc=darwin_post_publish_refusal("
+    + CLEANUP_SHAPE_CALL + "(")
+TENANT_FINALIZE_EXECUTE_STMT = (
+    "if(rc==WYRELOG_E_OK)rc=darwin_post_publish_refusal("
+    + CLEANUP_EXECUTE_CALL + "(")
+TENANT_FINALIZE_RUNTIME = (
+    "rc=check_runtime(effect->binding.runtime,&held->key);")
+TENANT_FINALIZE_ACCEPT = (
+    "if((finalized&&shape!=WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL)"
+    "||(!finalized&&!pending&&shape!="
+    "WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL)"
+    "||(!finalized&&pending&&shape!="
+    "WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL"
+    "&&shape!=WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_PARTIAL"
+    "&&shape!=WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL))"
+    "rc=WYRELOG_E_POLICY;")
+TENANT_FINALIZE_BEFORE = "rc=tenant_finalize_shapes(effect,FALSE);"
+TENANT_FINALIZE_AFTER = (
+    "if(rc==WYRELOG_E_OK)rc=tenant_finalize_shapes(effect,TRUE);")
+TENANT_FINALIZE_RUN_SHAPES = (
+    "if(rc==WYRELOG_E_OK)rc=tenant_finalize_shapes(&effect,FALSE);")
+TENANT_FINALIZE_COMPARE_STMT = (
+    "if(rc==WYRELOG_E_OK)rc=darwin_post_publish_refusal(" + COMPARE_CALL
+    + "(&held[target].directory,selected->replacement_provisioning_uuid,"
+    "&selected->staged_main_identity,selected->logical_bytes,"
+    "selected->checksum,&held[target].darwin_replacement_evidence));")
+TENANT_FINALIZE_LOAD_STMT = (
+    "if(rc==WYRELOG_E_OK)rc=" + TENANT_SELECTED_PROVENANCE_ALL
+    + "(policy,&journal,held,graph_count);")
+
+
+def tenant_finalize_point(name: str) -> str:
+    """The flat statement passing the FINALIZE seam point ``name``."""
+    return ("if(rc==WYRELOG_E_OK)rc=" + TENANT_FINALIZE_CHECKPOINT
+            + '("tenant-finalize-darwin-' + name + '");')
+
+
+def flat_code(text: str) -> str:
+    """``text`` without its preprocessor lines, whitespace removed."""
+    return flat(re.sub(r"^\s*#[^\n]*$", "", text, flags=re.M))
+
+
+def top_level(text: str, at: int) -> bool:
+    """Whether ``at`` starts a statement at brace depth 0 of ``text``."""
+    return (at >= 0 and starts_statement(text, at)
+            and text[:at].count("{") == text[:at].count("}"))
+
+
+def check_tenant_finalize_rules(source: str) -> None:
+    """The tenant FINALIZE, opened to macOS in place (#1303 U6-10)."""
+    body = function_body(source, TENANT_FINALIZE_RUN)
+    shared = check_refusing_gate(body, TENANT_FINALIZE_RUN,
+                                 "E_TENANT_FINALIZE_GATE")
+    head = body[:re.search(r"^\s*#\s*if", body, re.M).start()]
+    store = STORE_ENTRY.search(head)
+    if store is not None:
+        raise ContractError(
+            f"E_TENANT_FINALIZE_GATE: {TENANT_FINALIZE_RUN} calls"
+            f" {store.group(0).rstrip('( ')} before its gate, but off Linux"
+            " and macOS it must refuse before it reads anything"
+        )
+
+    code = "E_TENANT_FINALIZE_SHAPES"
+    stack = enclosing_conditionals(source, TENANT_FINALIZE_SHAPES)
+    shapes = function_body(source, TENANT_FINALIZE_SHAPES)
+    arms = apple_arms(shapes)
+    apple, other = arms[0] if len(arms) == 1 else ("", "")
+    text = "{" + flat_code(apple) + "}"
+    outside = flat_code(outside_apple_else(shapes))
+    if (not stack or stack[-1] != (TENANT_BOTH_GATE, False)
+            or len(arms) != 1
+            or not text.startswith("{" + TENANT_FINALIZE_SHAPE_STMT)
+            or not text.endswith("));}")
+            or text.count(";") != 1
+            or call_arguments(apple, CLEANUP_SHAPE_CALL)[3:]
+            != TENANT_FINALIZE_SHAPE_HELD + ["&shape"]
+            or count_calls(shapes, CLEANUP_SHAPE_CALL) != 1
+            or count_calls(other, LINUX_CLEANUP_SHAPE_CALL) != 1
+            or count_calls(shapes, LINUX_CLEANUP_SHAPE_CALL) != 1
+            or outside.count(TENANT_FINALIZE_RUNTIME) != 1
+            or outside.count(TENANT_FINALIZE_ACCEPT) != 1
+            or flat(shapes).count(TENANT_FINALIZE_ACCEPT) != 1):
+        raise ContractError(
+            f"{code}: {TENANT_FINALIZE_SHAPES} must be defined directly"
+            f" inside {TENANT_BOTH_GATE!r} with one #ifdef __APPLE__ arm"
+            f" that is exactly the statement wrapping {CLEANUP_SHAPE_CALL}"
+            f" in {TENANT_SHAPE_REFUSAL} with the held old operation and"
+            " rebuilt evidence, the restore operation, the replacement, the"
+            " old and new mains and the logical size, its #else the one"
+            " Linux cleanup shape, and the runtime check and the acceptance"
+            " predicate each one exact statement outside the arm"
+        )
+
+    code = "E_TENANT_FINALIZE_EFFECT"
+    effect = function_body(source, TENANT_FINALIZE_EFFECT)
+    arms = apple_arms(effect)
+    apple, other = arms[0] if len(arms) == 1 else ("", "")
+    text = "{" + flat_code(apple) + "}"
+    whole = flat_code(effect)
+    execute = whole.find(TENANT_FINALIZE_EXECUTE_STMT)
+    arguments = call_arguments(apple, CLEANUP_EXECUTE_CALL)
+    if (len(arms) != 1
+            or len(top_statements(text, TENANT_FINALIZE_EXECUTE_STMT)) != 1
+            or text.count(";") != 1
+            or arguments[1:2] != ["&" + TENANT_FINALIZE_TARGET + ".directory"]
+            or arguments[3:] != TENANT_FINALIZE_EXECUTE_HELD
+            or count_calls(effect, CLEANUP_EXECUTE_CALL) != 1
+            or count_calls(other, LINUX_CLEANUP_EXECUTE_CALL) != 1
+            or count_calls(effect, LINUX_CLEANUP_EXECUTE_CALL) != 1
+            or count_calls(effect, TENANT_FINALIZE_SHAPES) != 2
+            or count_calls(apple, TENANT_FINALIZE_SHAPES) != 0
+            or whole.count(TENANT_FINALIZE_BEFORE) != 1
+            or whole.count(TENANT_FINALIZE_AFTER) != 1
+            or not whole.find(TENANT_FINALIZE_BEFORE) < execute
+            < whole.find(TENANT_FINALIZE_AFTER)
+            or count_calls(effect, COMPARE_CALL) != 0
+            or "WYRELOG_E_BUSY" in effect
+            or "wyl_policy_store_" in effect):
+        raise ContractError(
+            f"{code}: {TENANT_FINALIZE_EFFECT} must hold one #ifdef"
+            f" __APPLE__ arm that is exactly the statement wrapping"
+            f" {CLEANUP_EXECUTE_CALL} in {TENANT_SHAPE_REFUSAL} on the"
+            " target's directory with its held old operation and rebuilt"
+            " evidence, the restore operation, the replacement, the old and"
+            " new mains and the logical size, its #else the one Linux"
+            f" cleanup execute, between {TENANT_FINALIZE_SHAPES} (effect,"
+            " FALSE) and (effect, TRUE), and name no compare, BUSY or store"
+            " call"
+        )
+
+    code = "E_TENANT_FINALIZE_COMPARE"
+    darwin = "\n".join(arm for arm, _ in apple_arms(shared))
+    text = flat_code(shared)
+    compared = text.find(TENANT_FINALIZE_COMPARE_STMT)
+    stepped = first_call(text, TENANT_FINALIZE_STEP)
+    if (count_calls(body, COMPARE_CALL) != 1
+            or flat_code(darwin).count(TENANT_FINALIZE_COMPARE_STMT) != 1
+            or text.count(TENANT_FINALIZE_COMPARE_STMT) != 1
+            or not top_level(text, compared)
+            or text.count(TENANT_FINALIZE_RUN_SHAPES) != 1
+            or not text.find(TENANT_FINALIZE_RUN_SHAPES) < compared
+            < stepped
+            or text.count(TENANT_FINALIZE_LOAD_STMT) != 1):
+        raise ContractError(
+            f"{code}: {TENANT_FINALIZE_RUN} must compare the target's"
+            " replacement evidence by one exact statement at its top level,"
+            " in an #ifdef __APPLE__ arm, after the shapes and before"
+            f" {TENANT_FINALIZE_STEP}, compare nothing else, and read the"
+            f" evidence by an rc-assigning {TENANT_SELECTED_PROVENANCE_ALL}"
+            " call"
+        )
+
+    code = "E_TENANT_FINALIZE_POINTS"
+    stack = enclosing_conditionals(source, TENANT_FINALIZE_CHECKPOINT)
+    points = {name: tenant_finalize_point(name) for name in
+              ("loaded", "before-compare", "before-complete")}
+    steps = [match.start() for match in re.finditer(
+        r"(?<![\w])" + TENANT_FINALIZE_STEP + r"\(", text)]
+    flat_darwin = flat_code(darwin)
+    if (stack[-2:] != [("#ifdef __APPLE__", False),
+                       ("#ifdef WYL_TEST_HANDLE_SEAMS", False)]
+            or count_calls(body, TENANT_FINALIZE_CHECKPOINT) != 3
+            or any(text.count(point) != 1 or flat_darwin.count(point) != 1
+                   for point in points.values())
+            or len(steps) != 2
+            or not text.find(TENANT_FINALIZE_LOAD_STMT)
+            < text.find(points["loaded"])
+            < first_call(text, "tenant_commit_v7_quiesce")
+            or not text.find(points["before-compare"])
+            + len(points["before-compare"]) == compared
+            or not steps[0] < text.find(points["before-complete"])
+            < steps[1]):
+        raise ContractError(
+            f"{code}: {TENANT_FINALIZE_CHECKPOINT} must be defined inside"
+            " #ifdef WYL_TEST_HANDLE_SEAMS within #ifdef __APPLE__, and"
+            f" {TENANT_FINALIZE_RUN} must pass tenant-finalize-darwin-loaded"
+            " after the load and before the first quiesce, -before-compare"
+            " directly before the compare and -before-complete between"
+            f" its two {TENANT_FINALIZE_STEP} calls, each once and only in"
+            " #ifdef __APPLE__ arms"
+        )
+
+    code = "E_TENANT_FINALIZE_FENCE"
+    stack = enclosing_conditionals(source, TENANT_PROMOTION_EFFECT)
+    split = gate_arms(function_body(source, TENANT_PROMOTE_RUN),
+                      TENANT_PROMOTE_RUN, code)
+    if (not stack or stack[-1] != ("#ifdef __linux__", False)
+            or split is None or split[0] != "#ifndef __linux__"
+            or not refuses(split[1])):
+        raise ContractError(
+            f"{code}: {TENANT_PROMOTION_EFFECT} must be defined directly"
+            f" inside #ifdef __linux__, and {TENANT_PROMOTE_RUN} must keep"
+            " its refusing #ifndef __linux__ gate, so promotion stays"
+            " closed on macOS"
+        )
+
+    texts = (shared, shapes, effect)
+    if any(count_calls(outside_apple_else(text), call) != 0
+           for text in texts for call in TENANT_UNPORTED_CALLS):
+        raise ContractError(
+            f"E_TENANT_FINALIZE_PORTED: {TENANT_FINALIZE_RUN},"
+            f" {TENANT_FINALIZE_SHAPES} or {TENANT_FINALIZE_EFFECT} names a"
+            " call that does not prove a one-link Darwin main outside the"
+            " #else of an #ifdef __APPLE__"
+        )
+    unported = sorted(name for name in tenant_closure(source,
+                                                      TENANT_FINALIZE_RUN)
+                      - {TENANT_FINALIZE_RUN}
+                      if not tenant_ported(source, name))
+    if unported:
+        raise ContractError(
+            f"E_TENANT_FINALIZE_PORTED: {TENANT_FINALIZE_RUN} is open on"
+            f" macOS, but {', '.join(unported)} still names a call that"
+            " does not prove a one-link Darwin main"
+        )
 
 
 def check_tenant_held_alloc(source: str) -> None:
@@ -8690,8 +8998,9 @@ tenant_select_darwin_checkpoint (const gchar *point)
  * held ACTIVE operation must be the journal's old one, and the old ACTIVE
  * evidence rebuilt from the row's bytes, the old operation and the old
  * main must equal the held ACTIVE evidence: the transaction deletes that
- * record, and the rebuild is what FINALIZE (#1303 U6-10) will need, so a
- * wedge on any row refuses before any main is hashed.  Then, under the
+ * record, and the v7 proof and FINALIZE rebuild it from the same bytes on
+ * the restore_selected record, so a wedge on any row refuses before any
+ * main is hashed.  Then, under the
  * root lease and every graph's quiescence, each graph's published
  * namespace by its old ACTIVE evidence and the journal pins, and each
  * row's bytes compared on a fresh descriptor.  *out_rows is the rows as
@@ -9215,6 +9524,497 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
 }
 """
 
+# The tenant FINALIZE block, exact source: the effect, the Apple seams
+# helper, the shapes, the effect and the Linux-only promotion effect, then
+# the run.
+TENANT_FINALIZE_FIXTURE = """\
+#if defined(__linux__) || defined(__APPLE__)
+typedef struct
+{
+  TenantBindEffect binding;
+  const WylFactOfflineRestoreJournal *journal;
+  GBytes *canonical;
+  guint target;
+} TenantFinalizeEffect;
+
+#ifdef __APPLE__
+#ifdef WYL_TEST_HANDLE_SEAMS
+static wyrelog_error_t
+tenant_finalize_darwin_checkpoint (const gchar *point)
+{
+  return finalize_checkpoint == NULL ? WYRELOG_E_OK
+         : finalize_checkpoint (point, finalize_checkpoint_data);
+}
+
+#endif
+#endif
+static wyrelog_error_t
+tenant_finalize_shapes (TenantFinalizeEffect *effect,
+    gboolean target_completed)
+{
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_authorizes_resolver
+        (effect->binding.lease, effect->binding.resolver);
+  for (guint i = 0; rc == WYRELOG_E_OK
+      && i < effect->binding.graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (effect->journal->graphs, i);
+    TenantBindGraph *held = &effect->binding.graphs[i];
+    rc = check_runtime (effect->binding.runtime, &held->key);
+    WylFactGraphRestoreSelectedCleanupShape shape =
+        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
+#ifdef __APPLE__
+    /* By the old evidence rebuilt from the restore_selected record; the
+     * Darwin shape is DUAL or TERMINAL, never PARTIAL. */
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
+                (effect->binding.resolver, &held->directory,
+              effect->binding.lease, held->darwin_provisioning_uuid,
+              &held->darwin_evidence, effect->journal->operation_uuid,
+              graph->replacement_provisioning_uuid,
+              &graph->expected_main_identity, &graph->staged_main_identity,
+              graph->logical_bytes, &shape));
+#else
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_graph_restore_selected_cleanup_shape_open
+            (effect->binding.resolver, &held->directory,
+              effect->binding.lease, graph->old_provisioning_uuid,
+              effect->journal->operation_uuid,
+              graph->replacement_provisioning_uuid,
+              &graph->expected_main_identity,
+              &graph->staged_main_identity, &shape);
+#endif
+    if (rc != WYRELOG_E_OK)
+      break;
+    gboolean finalized = graph->transition_state ==
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_FINALIZED;
+    gboolean pending = graph->attempt ==
+        WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN;
+    if (i == effect->target && target_completed)
+      finalized = TRUE;
+    if ((finalized && shape !=
+        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL)
+        || (!finalized && !pending && shape !=
+        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL)
+        || (!finalized && pending && shape !=
+        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL
+        && shape != WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_PARTIAL
+        && shape != WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL))
+      rc = WYRELOG_E_POLICY;
+  }
+  return rc;
+}
+
+static wyrelog_error_t
+tenant_finalize_effect (GBytes *canonical_journal, gpointer user_data)
+{
+  TenantFinalizeEffect *effect = user_data;
+  if (!g_bytes_equal (canonical_journal, effect->canonical)
+      || effect->journal->graphs->len != effect->binding.graph_count)
+    return WYRELOG_E_POLICY;
+  wyrelog_error_t rc = tenant_finalize_shapes (effect, FALSE);
+  const WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (effect->journal->graphs, effect->target);
+#ifdef __APPLE__
+  /* The Darwin cleanup proves the target's old main at the rollback name
+   * by its rebuilt evidence before it unlinks that name, and ends in a
+   * TERMINAL proof. */
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_selected_cleanup_execute
+              (effect->binding.resolver,
+            &effect->binding.graphs[effect->target].directory,
+            effect->binding.lease,
+            effect->binding.graphs[effect->target].darwin_provisioning_uuid,
+            &effect->binding.graphs[effect->target].darwin_evidence,
+            effect->journal->operation_uuid,
+            graph->replacement_provisioning_uuid,
+            &graph->expected_main_identity, &graph->staged_main_identity,
+            graph->logical_bytes));
+#else
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_restore_selected_cleanup_execute
+          (effect->binding.resolver,
+            &effect->binding.graphs[effect->target].directory,
+            effect->binding.lease, graph->old_provisioning_uuid,
+            effect->journal->operation_uuid,
+            graph->replacement_provisioning_uuid,
+            &graph->expected_main_identity, &graph->staged_main_identity);
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_shapes (effect, TRUE);
+  return rc;
+}
+#endif
+#ifdef __linux__
+
+static wyrelog_error_t
+tenant_promotion_effect (GBytes *canonical_journal, gpointer user_data)
+{
+  TenantFinalizeEffect *effect = user_data;
+  if (!g_bytes_equal (canonical_journal, effect->canonical)
+      || effect->journal->graphs->len != effect->binding.graph_count)
+    return WYRELOG_E_POLICY;
+  return tenant_finalize_shapes (effect, FALSE);
+}
+#endif
+
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_finalize_graph_run
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    const gchar *graph_id, guint64 expected_revision,
+    gint64 drain_timeout_us, WylFactOfflineRestoreJournal *out_committed)
+{
+  if (out_committed != NULL)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  if (policy == NULL || fact_root == NULL || *fact_root == '\\0'
+      || runtime == NULL || operation_uuid == NULL || graph_id == NULL
+      || expected_revision == 0 || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  WylFactRootWriterLease *lease = NULL;
+  WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  WylPolicyOfflineRestoreRecord *expected = NULL;
+  WylPolicyOfflineRestoreRecord *committed = NULL;
+  TenantBindGraph *held = NULL;
+  guint graph_count = 0;
+  guint target = 0;
+  gboolean found = FALSE;
+  g_autoptr (GBytes) canonical = NULL;
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root, lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_store_load (policy,
+            operation_uuid, &journal);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
+  if (rc == WYRELOG_E_OK
+      && (journal.revision != expected_revision
+      || !g_bytes_equal (canonical, expected->journal_blob)
+      || journal.version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_SELECTED_VERSION
+      || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+      || !journal.replacement_selected_pending_cleanup
+      || journal.policy_generation_published
+      || journal.lifecycle_handoff_complete || journal.graphs == NULL
+      || journal.graphs->len == 0))
+    rc = WYRELOG_E_POLICY;
+  for (guint i = 0; rc == WYRELOG_E_OK
+      && i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    if (g_strcmp0 (graph->graph_id, graph_id) == 0) {
+      target = i;
+      found = TRUE;
+    }
+  }
+  if (rc == WYRELOG_E_OK && !found)
+    rc = WYRELOG_E_POLICY;
+  const WylFactOfflineRestoreJournalGraph *selected = rc == WYRELOG_E_OK ?
+      g_ptr_array_index (journal.graphs, target) : NULL;
+  gboolean fresh = selected != NULL && selected->attempt ==
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED;
+  if (rc == WYRELOG_E_OK
+      && (selected->transition_state !=
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_PUBLISHED_DURABLE
+      || selected->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE
+      || selected->pending_op != (fresh ?
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE :
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE)
+      || (!fresh && selected->attempt !=
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN)))
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_resolver_open (fact_root, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
+  if (rc == WYRELOG_E_OK) {
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
+    if (held == NULL)
+      rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
+  }
+#ifdef __APPLE__
+  /* Every graph's restore_selected record and rebuilt old evidence, read
+   * before any graph is quiesced or opened. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_selected_provenance_load_all (policy, &journal, held,
+            graph_count);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint ("tenant-finalize-darwin-loaded");
+#endif
+#endif
+  gint64 deadline = 0;
+  if (drain_timeout_us > 0) {
+    gint64 now = g_get_monotonic_time ();
+    deadline = drain_timeout_us > G_MAXINT64 - now ? G_MAXINT64 :
+        now + drain_timeout_us;
+  }
+  for (guint i = 0; i < graph_count; i++)
+    held[i].directory = (WylFactGraphDirectory) WYL_FACT_GRAPH_DIRECTORY_INIT;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    TenantBindGraph *item = &held[i];
+    rc = wyl_fact_graph_key_init (&item->key, journal.tenant_id,
+            graph->graph_id);
+    gint64 remaining = drain_timeout_us;
+    if (rc == WYRELOG_E_OK && deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0)
+        rc = WYRELOG_E_BUSY;
+    }
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_commit_v7_quiesce (policy, lease, &resolver, runtime,
+              expected, &item->key, remaining, &item->quiescence);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
+              journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK) {
+      item->directory.checkpoint = finalize_checkpoint;
+      item->directory.checkpoint_data = finalize_checkpoint_data;
+    }
+#endif
+  }
+  TenantFinalizeEffect effect = {
+    .binding = { .lease = lease, .resolver = &resolver,
+                 .runtime = runtime, .graphs = held,
+                 .graph_count = graph_count },
+    .journal = &journal, .canonical = canonical, .target = target,
+  };
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_shapes (&effect, FALSE);
+#ifdef __APPLE__
+  /* The shapes prove the target's new main by device, inode and size
+   * only, so its replacement evidence is compared on a fresh descriptor
+   * before anything is journaled (ADR 0006). */
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint
+          ("tenant-finalize-darwin-before-compare");
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+              (&held[target].directory, selected->replacement_provisioning_uuid,
+            &selected->staged_main_identity, selected->logical_bytes,
+            selected->checksum, &held[target].darwin_replacement_evidence));
+#endif
+  WylPolicyOfflineRestoreStoreResult result =
+      WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  if (rc == WYRELOG_E_OK && fresh) {
+    rc = wyl_policy_store_tenant_restore_selected_finalize_step
+          (policy, expected, graph_id,
+            WYL_POLICY_TENANT_RESTORE_SELECTED_FINALIZE_BEGIN,
+            NULL, NULL, &result, &committed);
+    if (rc == WYRELOG_E_OK
+        && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED)
+      rc = WYRELOG_E_BUSY;
+    if (rc == WYRELOG_E_OK) {
+      wyl_fact_offline_restore_journal_clear (&journal);
+      rc = wyl_fact_offline_restore_journal_decode
+            (committed->journal_blob, &journal);
+      if (rc == WYRELOG_E_OK) {
+        wyl_policy_offline_restore_record_free (expected);
+        expected = committed;
+        committed = NULL;
+        g_clear_pointer (&canonical, g_bytes_unref);
+        canonical = g_bytes_ref (expected->journal_blob);
+        effect.canonical = canonical;
+      }
+    }
+  }
+#ifdef __APPLE__
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint
+          ("tenant-finalize-darwin-before-complete");
+#endif
+#endif
+  if (rc == WYRELOG_E_OK) {
+    result = WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+    rc = wyl_policy_store_tenant_restore_selected_finalize_step
+          (policy, expected, graph_id,
+            WYL_POLICY_TENANT_RESTORE_SELECTED_FINALIZE_COMPLETE,
+            tenant_finalize_effect, &effect, &result, &committed);
+    if (rc == WYRELOG_E_OK
+        && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED)
+      rc = WYRELOG_E_BUSY;
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_decode (committed->journal_blob,
+            out_committed);
+  if (rc != WYRELOG_E_OK)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  for (guint i = 0; i < graph_count; i++) {
+    wyl_fact_graph_directory_clear (&held[i].directory);
+    g_clear_pointer (&held[i].quiescence,
+        wyl_fact_graph_quiescence_token_release);
+    wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
+  }
+  g_free (held);
+  wyl_policy_offline_restore_record_free (committed);
+  wyl_policy_offline_restore_record_free (expected);
+  wyl_fact_graph_resolver_clear (&resolver);
+  g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+  return rc;
+#endif
+}
+"""
+# The tenant promotion run, exact source, for its refusing gate.
+TENANT_PROMOTE_FIXTURE = """\
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_promote_run
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    WylFactOfflineRestoreJournal *out_committed)
+{
+  if (out_committed != NULL)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  if (policy == NULL || fact_root == NULL || *fact_root == '\\0'
+      || runtime == NULL || operation_uuid == NULL || expected_revision == 0
+      || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#ifndef __linux__
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  WylFactRootWriterLease *lease = NULL;
+  WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  WylPolicyOfflineRestoreRecord *expected = NULL;
+  WylPolicyOfflineRestoreRecord *committed = NULL;
+  TenantBindGraph *held = NULL;
+  guint graph_count = 0;
+  g_autoptr (GBytes) canonical = NULL;
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root, lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_store_load (policy,
+            operation_uuid, &journal);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
+  if (rc == WYRELOG_E_OK
+      && (journal.revision != expected_revision
+      || !g_bytes_equal (canonical, expected->journal_blob)
+      || journal.version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_SELECTED_VERSION
+      || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+      || !journal.replacement_selected_pending_cleanup
+      || journal.policy_generation_published
+      || journal.lifecycle_handoff_complete || journal.graphs == NULL
+      || journal.graphs->len == 0))
+    rc = WYRELOG_E_POLICY;
+  for (guint i = 0; rc == WYRELOG_E_OK
+      && i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    if (graph->transition_state !=
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_FINALIZED
+        || graph->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED
+        || !graph->transition_terminal)
+      rc = WYRELOG_E_POLICY;
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_resolver_open (fact_root, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
+  if (rc == WYRELOG_E_OK) {
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
+    if (held == NULL)
+      rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
+  }
+  gint64 deadline = 0;
+  if (drain_timeout_us > 0) {
+    gint64 now = g_get_monotonic_time ();
+    deadline = drain_timeout_us > G_MAXINT64 - now ? G_MAXINT64 :
+        now + drain_timeout_us;
+  }
+  for (guint i = 0; i < graph_count; i++)
+    held[i].directory = (WylFactGraphDirectory) WYL_FACT_GRAPH_DIRECTORY_INIT;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    TenantBindGraph *item = &held[i];
+    rc = wyl_fact_graph_key_init (&item->key, journal.tenant_id,
+            graph->graph_id);
+    gint64 remaining = drain_timeout_us;
+    if (rc == WYRELOG_E_OK && deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0)
+        rc = WYRELOG_E_BUSY;
+    }
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_commit_v7_quiesce (policy, lease, &resolver, runtime,
+              expected, &item->key, remaining, &item->quiescence);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
+              journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+  }
+  TenantFinalizeEffect effect = {
+    .binding = { .lease = lease, .resolver = &resolver,
+                 .runtime = runtime, .graphs = held,
+                 .graph_count = graph_count },
+    .journal = &journal, .canonical = canonical,
+  };
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_promotion_effect (canonical, &effect);
+  WylPolicyOfflineRestoreStoreResult result =
+      WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_tenant_restore_selected_promote_with_effect
+          (policy, expected, tenant_promotion_effect, &effect, &result,
+            &committed);
+  if (rc == WYRELOG_E_OK
+      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED)
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_decode (committed->journal_blob,
+            out_committed);
+  if (rc != WYRELOG_E_OK)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  for (guint i = 0; i < graph_count; i++) {
+    wyl_fact_graph_directory_clear (&held[i].directory);
+    g_clear_pointer (&held[i].quiescence,
+        wyl_fact_graph_quiescence_token_release);
+    wyl_fact_graph_key_clear (&held[i].key);
+  }
+  g_free (held);
+  wyl_policy_offline_restore_record_free (committed);
+  wyl_policy_offline_restore_record_free (expected);
+  wyl_fact_graph_resolver_clear (&resolver);
+  g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+  return rc;
+#endif
+}
+"""
+
 # The selected load and its every-graph wrapper (#1303 U6-10), exactly as
 # formatted in the source, inside the Apple block that encloses them.
 TENANT_SELECTED_PROVENANCE_FIXTURE = """\
@@ -9348,6 +10148,8 @@ POSITIVE = {
     TENANT_COMPANION_RUN: TENANT_COMPANION_FIXTURE,
     TENANT_SELECT_RUN: TENANT_SELECT_FIXTURE,
     TENANT_V7_PROVE: TENANT_V7_PROVE_FIXTURE,
+    TENANT_FINALIZE_RUN: TENANT_FINALIZE_FIXTURE,
+    TENANT_PROMOTE_RUN: TENANT_PROMOTE_FIXTURE,
     TENANT_SELECTED_PROVENANCE: TENANT_SELECTED_PROVENANCE_FIXTURE,
 }
 
@@ -10849,6 +11651,273 @@ V7_MUTANTS = (
         "  (void) tenant_darwin_selected_provenance_load_all (policy,"
         " &journal, held,\n            graph_count);\n", 1),
      "E_TENANT_V7_PROVE_ARM"),
+)
+
+
+TFN = TENANT_FINALIZE_RUN
+TPR = TENANT_PROMOTE_RUN
+TFN_SHAPE_ARM = (
+    "#ifdef __APPLE__\n"
+    "    /* By the old evidence rebuilt from the restore_selected record; the\n"
+    "     * Darwin shape is DUAL or TERMINAL, never PARTIAL. */\n"
+    "    if (rc == WYRELOG_E_OK)\n"
+    "      rc = darwin_post_publish_refusal\n"
+    "            (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open\n"
+    "                (effect->binding.resolver, &held->directory,\n"
+    "              effect->binding.lease, held->darwin_provisioning_uuid,\n"
+    "              &held->darwin_evidence, effect->journal->operation_uuid,\n"
+    "              graph->replacement_provisioning_uuid,\n"
+    "              &graph->expected_main_identity,"
+    " &graph->staged_main_identity,\n"
+    "              graph->logical_bytes, &shape));\n"
+    "#else\n"
+)
+TFN_LINUX_SHAPE = (
+    "    if (rc == WYRELOG_E_OK)\n"
+    "      rc = wyl_fact_graph_restore_selected_cleanup_shape_open\n"
+    "            (effect->binding.resolver, &held->directory,\n"
+    "              effect->binding.lease, graph->old_provisioning_uuid,\n"
+    "              effect->journal->operation_uuid,\n"
+    "              graph->replacement_provisioning_uuid,\n"
+    "              &graph->expected_main_identity,\n"
+    "              &graph->staged_main_identity, &shape);\n"
+)
+TFN_EXECUTE = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = darwin_post_publish_refusal\n"
+    "          (wyl_fact_graph_restore_darwin_selected_cleanup_execute\n"
+    "              (effect->binding.resolver,\n"
+    "            &effect->binding.graphs[effect->target].directory,\n"
+    "            effect->binding.lease,\n"
+    "            effect->binding.graphs[effect->target]."
+    "darwin_provisioning_uuid,\n"
+    "            &effect->binding.graphs[effect->target].darwin_evidence,\n"
+    "            effect->journal->operation_uuid,\n"
+    "            graph->replacement_provisioning_uuid,\n"
+    "            &graph->expected_main_identity,"
+    " &graph->staged_main_identity,\n"
+    "            graph->logical_bytes));\n"
+)
+TFN_LINUX_EXECUTE = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = wyl_fact_graph_restore_selected_cleanup_execute\n"
+    "          (effect->binding.resolver,\n"
+    "            &effect->binding.graphs[effect->target].directory,\n"
+    "            effect->binding.lease, graph->old_provisioning_uuid,\n"
+    "            effect->journal->operation_uuid,\n"
+    "            graph->replacement_provisioning_uuid,\n"
+    "            &graph->expected_main_identity,"
+    " &graph->staged_main_identity);\n"
+)
+TFN_COMPARE = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = darwin_post_publish_refusal\n"
+    "          (wyl_fact_graph_directory_compare_darwin_replacement_evidence\n"
+    "              (&held[target].directory,"
+    " selected->replacement_provisioning_uuid,\n"
+    "            &selected->staged_main_identity, selected->logical_bytes,\n"
+    "            selected->checksum,"
+    " &held[target].darwin_replacement_evidence));\n"
+)
+TFN_LOAD = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_darwin_selected_provenance_load_all (policy, &journal,"
+    " held,\n"
+    "            graph_count);\n"
+)
+TFN_LOADED = (
+    "#ifdef WYL_TEST_HANDLE_SEAMS\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_darwin_checkpoint"
+    " (\"tenant-finalize-darwin-loaded\");\n"
+    "#endif\n"
+)
+TFN_BEFORE_COMPARE = (
+    "#ifdef WYL_TEST_HANDLE_SEAMS\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_darwin_checkpoint\n"
+    "          (\"tenant-finalize-darwin-before-compare\");\n"
+    "#endif\n"
+)
+TFN_BEFORE_COMPLETE = (
+    "#ifdef __APPLE__\n"
+    "#ifdef WYL_TEST_HANDLE_SEAMS\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_darwin_checkpoint\n"
+    "          (\"tenant-finalize-darwin-before-complete\");\n"
+    "#endif\n"
+    "#endif\n"
+)
+TFN_SHAPES_CALL = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_shapes (&effect, FALSE);\n"
+)
+TFN_BEGIN = "  if (rc == WYRELOG_E_OK && fresh) {\n"
+TFN_QUIESCE_END = (
+    "      item->directory.checkpoint_data = finalize_checkpoint_data;\n"
+    "    }\n"
+    "#endif\n"
+    "  }\n"
+)
+TFN_CLEAR = (
+    "#ifdef __APPLE__\n"
+    "    tenant_darwin_graph_clear (&held[i]);\n"
+    "#endif\n"
+)
+TFN_SPLIT = (
+    "}\n#endif\n#ifdef __linux__\n\nstatic wyrelog_error_t\n"
+    "tenant_promotion_effect"
+)
+FINALIZE_MUTANTS = (
+    ("tenant finalize: gate back to #ifndef __linux__", TFN,
+     replace(V5_GATE_LINE, "#ifndef __linux__\n", 1),
+     "E_TENANT_FINALIZE_GATE"),
+    ("tenant finalize: journal record load before the gate", TFN,
+     replace(V5_GATE_LINE,
+             "  (void) wyl_policy_store_offline_restore_load (policy,\n"
+             "      operation_uuid, NULL);\n" + V5_GATE_LINE, 1),
+     "E_TENANT_FINALIZE_GATE"),
+    ("tenant finalize: shapes back to #ifdef __linux__", TFN, replace(
+        "#if defined(__linux__) || defined(__APPLE__)\ntypedef struct",
+        "#ifdef __linux__\ntypedef struct", 1), "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: shape arm dropped", TFN, replace(
+        TFN_SHAPE_ARM + TFN_LINUX_SHAPE + "#endif\n", TFN_LINUX_SHAPE, 1),
+     "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: Linux shape in the Apple arm", TFN, replace(
+        TFN_SHAPE_ARM, "#ifdef __APPLE__\n" + TFN_LINUX_SHAPE + "#else\n", 1),
+     "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: shape with the replacement evidence", TFN, replace(
+        "              &held->darwin_evidence, effect->journal",
+        "              &held->darwin_replacement_evidence, effect->journal",
+        1), "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: shape with the journal's old operation", TFN, replace(
+        "effect->binding.lease, held->darwin_provisioning_uuid,",
+        "effect->binding.lease, graph->old_provisioning_uuid,", 1),
+     "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: shape without the refusal mapping", TFN, replace(
+        "      rc = darwin_post_publish_refusal\n"
+        "            (wyl_fact_graph_restore_darwin_selected_cleanup_shape_"
+        "open",
+        "      rc = (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open",
+        1), "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: shape with a second statement in the arm", TFN,
+     replace("              graph->logical_bytes, &shape));\n#else\n",
+             "              graph->logical_bytes, &shape));\n"
+             "    rc = WYRELOG_E_OK;\n#else\n", 1),
+     "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: fresh graph accepted TERMINAL", TFN, replace(
+        "        || (!finalized && !pending && shape !=\n"
+        "        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL)",
+        "        || (!finalized && !pending && shape !=\n"
+        "        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL)", 1),
+     "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: shapes without the runtime check", TFN, replace(
+        "    rc = check_runtime (effect->binding.runtime, &held->key);\n",
+        "", 1), "E_TENANT_FINALIZE_SHAPES"),
+    ("tenant finalize: execute arm dropped", TFN, replace(
+        TFN_EXECUTE, "", 1), "E_TENANT_FINALIZE_EFFECT"),
+    ("tenant finalize: Linux execute in the Apple arm", TFN, replace(
+        TFN_EXECUTE, TFN_LINUX_EXECUTE, 1), "E_TENANT_FINALIZE_EFFECT"),
+    ("tenant finalize: execute on the first graph", TFN, replace(
+        "            &effect->binding.graphs[effect->target].directory,\n"
+        "            effect->binding.lease,\n",
+        "            &effect->binding.graphs[0].directory,\n"
+        "            effect->binding.lease,\n", 1), "E_TENANT_FINALIZE_EFFECT"),
+    ("tenant finalize: execute with the replacement evidence", TFN, replace(
+        "            &effect->binding.graphs[effect->target].darwin_evidence,",
+        "            &effect->binding.graphs[effect->target]."
+        "darwin_replacement_evidence,", 1), "E_TENANT_FINALIZE_EFFECT"),
+    ("tenant finalize: execute without the refusal mapping", TFN, replace(
+        "    rc = darwin_post_publish_refusal\n"
+        "          (wyl_fact_graph_restore_darwin_selected_cleanup_execute",
+        "    rc = (wyl_fact_graph_restore_darwin_selected_cleanup_execute", 1),
+     "E_TENANT_FINALIZE_EFFECT"),
+    ("tenant finalize: final shapes dropped", TFN, replace(
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = tenant_finalize_shapes (effect, TRUE);\n", "", 1),
+     "E_TENANT_FINALIZE_EFFECT"),
+    ("tenant finalize: effect answers BUSY", TFN, replace(
+        "    rc = tenant_finalize_shapes (effect, TRUE);\n",
+        "    rc = tenant_finalize_shapes (effect, TRUE);\n"
+        "  if (rc == WYRELOG_E_POLICY)\n    rc = WYRELOG_E_BUSY;\n", 1),
+     "E_TENANT_FINALIZE_EFFECT"),
+    ("tenant finalize: compare removed", TFN, replace(TFN_COMPARE, "", 1),
+     "E_TENANT_FINALIZE_COMPARE"),
+    ("tenant finalize: compare of the first graph", TFN, replace(
+        "              (&held[target].directory,",
+        "              (&held[0].directory,", 1), "E_TENANT_FINALIZE_COMPARE"),
+    ("tenant finalize: compare against the old evidence", TFN, replace(
+        " &held[target].darwin_replacement_evidence));",
+        " &held[target].darwin_evidence));", 1),
+     "E_TENANT_FINALIZE_COMPARE"),
+    ("tenant finalize: compare without the refusal mapping", TFN, replace(
+        "    rc = darwin_post_publish_refusal\n"
+        "          (wyl_fact_graph_directory_compare_darwin_replacement_"
+        "evidence",
+        "    rc = (wyl_fact_graph_directory_compare_darwin_replacement_"
+        "evidence", 1), "E_TENANT_FINALIZE_COMPARE"),
+    ("tenant finalize: compare before the shapes", TFN,
+     v7_moved(TFN_COMPARE, TFN_SHAPES_CALL), "E_TENANT_FINALIZE_COMPARE"),
+    ("tenant finalize: compare after BEGIN", TFN,
+     v7_moved(TFN_COMPARE, TFN_BEFORE_COMPLETE), "E_TENANT_FINALIZE_COMPARE"),
+    ("tenant finalize: selected load result cast away", TFN, replace(
+        TFN_LOAD,
+        "  (void) tenant_darwin_selected_provenance_load_all (policy,"
+        " &journal, held,\n            graph_count);\n", 1),
+     "E_TENANT_FINALIZE_COMPARE"),
+    ("tenant finalize: selected load removed", TFN, replace(TFN_LOAD, "", 1),
+     "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant finalize: selected load after the quiesce loop", TFN,
+     v7_moved(TFN_LOAD, TFN_QUIESCE_END, after=True),
+     "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant finalize: ACTIVE load in place of the selected one", TFN,
+     replace("    rc = tenant_darwin_selected_provenance_load_all (policy,",
+             "    rc = tenant_darwin_provenance_load_all (policy,", 1),
+     "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant finalize: held evidence never cleared", TFN,
+     replace(TFN_CLEAR, "", 1), "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant finalize: loaded point dropped", TFN,
+     replace(TFN_LOADED, "", 1), "E_TENANT_FINALIZE_POINTS"),
+    ("tenant finalize: loaded point after the quiesce loop", TFN,
+     v7_moved(TFN_LOADED, TFN_QUIESCE_END, after=True),
+     "E_TENANT_FINALIZE_POINTS"),
+    ("tenant finalize: before-compare point after the compare", TFN,
+     v7_moved(TFN_BEFORE_COMPARE, TFN_COMPARE, after=True),
+     "E_TENANT_FINALIZE_POINTS"),
+    ("tenant finalize: before-complete point before BEGIN", TFN,
+     v7_moved(TFN_BEFORE_COMPLETE, TFN_BEGIN), "E_TENANT_FINALIZE_POINTS"),
+    ("tenant finalize: before-complete point outside #ifdef __APPLE__", TFN,
+     replace(TFN_BEFORE_COMPLETE, TFN_BEFORE_COMPLETE[len("#ifdef __APPLE__\n"):
+                                                       -len("#endif\n")], 1),
+     "E_TENANT_FINALIZE_POINTS"),
+    ("tenant finalize: checkpoint helper outside the seams", TFN,
+     lambda text: replace(
+         "#endif\n#endif\nstatic wyrelog_error_t\ntenant_finalize_shapes",
+         "#endif\nstatic wyrelog_error_t\ntenant_finalize_shapes", 1)(
+         replace("#ifdef __APPLE__\n#ifdef WYL_TEST_HANDLE_SEAMS\n"
+                 "static wyrelog_error_t\ntenant_finalize_darwin_checkpoint",
+                 "#ifdef __APPLE__\nstatic wyrelog_error_t\n"
+                 "tenant_finalize_darwin_checkpoint", 1)(text)),
+     "E_TENANT_FINALIZE_POINTS"),
+    ("tenant finalize: promotion effect opened to macOS", TFN, replace(
+        TFN_SPLIT, "}\n\nstatic wyrelog_error_t\ntenant_promotion_effect", 1),
+     "E_TENANT_FINALIZE_FENCE"),
+    ("tenant finalize: promotion gate opened", TPR, replace(
+        "#ifndef __linux__\n  (void) drain_timeout_us;",
+        "#if !defined(__linux__) && !defined(__APPLE__)\n"
+        "  (void) drain_timeout_us;", 1), "E_TENANT_FINALIZE_FENCE"),
+    ("tenant finalize: unported shape outside the Apple arms", TFN, replace(
+        TFN_SHAPES_CALL, TFN_SHAPES_CALL
+        + "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
+        "    rc = wyl_fact_graph_restore_tenant_post_publish_shape_open"
+        " (NULL);\n", 1), "E_TENANT_FINALIZE_PORTED"),
+    # Only the transitive check sees this one: the run, its shapes and its
+    # effect still name no unported call, but a helper the run reaches does.
+    ("tenant finalize: unported call in a helper the run reaches", TFN,
+     replace("tenant_finalize_darwin_checkpoint (const gchar *point)\n{\n",
+             "tenant_finalize_darwin_checkpoint (const gchar *point)\n{\n"
+             "  (void) wyl_fact_graph_restore_selected_cleanup_shape_open"
+             " (NULL);\n", 1), "E_TENANT_FINALIZE_PORTED"),
 )
 
 
@@ -13061,7 +14130,7 @@ MUTANTS = (
              "    held = g_try_new0 (TenantBindGraph, journal.graphs->len);\n"
              "    graph_count = journal.graphs->len;\n", 1),
      "E_TENANT_HELD_ALLOC"),
-) + V7_MUTANTS
+) + V7_MUTANTS + FINALIZE_MUTANTS
 
 
 FR = FINALIZE_RESUME_RUN
