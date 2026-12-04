@@ -209,7 +209,7 @@ static wyrelog_error_t (*tenant_reserve_checkpoint)
 static gpointer tenant_reserve_checkpoint_data;
 static wyrelog_error_t (*tenant_companion_checkpoint) (const gchar *, gpointer);
 static gpointer tenant_companion_checkpoint_data;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static wyrelog_error_t (*finalize_checkpoint) (const gchar *, gpointer);
 static gpointer finalize_checkpoint_data;
 #endif
@@ -3526,8 +3526,9 @@ tenant_select_darwin_checkpoint (const gchar *point)
  * held ACTIVE operation must be the journal's old one, and the old ACTIVE
  * evidence rebuilt from the row's bytes, the old operation and the old
  * main must equal the held ACTIVE evidence: the transaction deletes that
- * record, and the rebuild is what FINALIZE (#1303 U6-10) will need, so a
- * wedge on any row refuses before any main is hashed.  Then, under the
+ * record, and the v7 proof and FINALIZE rebuild it from the same bytes on
+ * the restore_selected record, so a wedge on any row refuses before any
+ * main is hashed.  Then, under the
  * root lease and every graph's quiescence, each graph's published
  * namespace by its old ACTIVE evidence and the journal pins, and each
  * row's bytes compared on a fresh descriptor.  *out_rows is the rows as
@@ -3852,7 +3853,7 @@ wyl_fact_offline_restore_tenant_select_replacements_run
 #endif
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 typedef struct
 {
   TenantBindEffect binding;
@@ -3861,6 +3862,17 @@ typedef struct
   guint target;
 } TenantFinalizeEffect;
 
+#ifdef __APPLE__
+#ifdef WYL_TEST_HANDLE_SEAMS
+static wyrelog_error_t
+tenant_finalize_darwin_checkpoint (const gchar *point)
+{
+  return finalize_checkpoint == NULL ? WYRELOG_E_OK
+         : finalize_checkpoint (point, finalize_checkpoint_data);
+}
+
+#endif
+#endif
 static wyrelog_error_t
 tenant_finalize_shapes (TenantFinalizeEffect *effect,
     gboolean target_completed)
@@ -3875,6 +3887,19 @@ tenant_finalize_shapes (TenantFinalizeEffect *effect,
     rc = check_runtime (effect->binding.runtime, &held->key);
     WylFactGraphRestoreSelectedCleanupShape shape =
         WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
+#ifdef __APPLE__
+    /* By the old evidence rebuilt from the restore_selected record; the
+     * Darwin shape is DUAL or TERMINAL, never PARTIAL. */
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
+                (effect->binding.resolver, &held->directory,
+              effect->binding.lease, held->darwin_provisioning_uuid,
+              &held->darwin_evidence, effect->journal->operation_uuid,
+              graph->replacement_provisioning_uuid,
+              &graph->expected_main_identity, &graph->staged_main_identity,
+              graph->logical_bytes, &shape));
+#else
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_graph_restore_selected_cleanup_shape_open
             (effect->binding.resolver, &held->directory,
@@ -3883,6 +3908,7 @@ tenant_finalize_shapes (TenantFinalizeEffect *effect,
               graph->replacement_provisioning_uuid,
               &graph->expected_main_identity,
               &graph->staged_main_identity, &shape);
+#endif
     if (rc != WYRELOG_E_OK)
       break;
     gboolean finalized = graph->transition_state ==
@@ -3914,6 +3940,23 @@ tenant_finalize_effect (GBytes *canonical_journal, gpointer user_data)
   wyrelog_error_t rc = tenant_finalize_shapes (effect, FALSE);
   const WylFactOfflineRestoreJournalGraph *graph =
       g_ptr_array_index (effect->journal->graphs, effect->target);
+#ifdef __APPLE__
+  /* The Darwin cleanup proves the target's old main at the rollback name
+   * by its rebuilt evidence before it unlinks that name, and ends in a
+   * TERMINAL proof. */
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_restore_darwin_selected_cleanup_execute
+              (effect->binding.resolver,
+            &effect->binding.graphs[effect->target].directory,
+            effect->binding.lease,
+            effect->binding.graphs[effect->target].darwin_provisioning_uuid,
+            &effect->binding.graphs[effect->target].darwin_evidence,
+            effect->journal->operation_uuid,
+            graph->replacement_provisioning_uuid,
+            &graph->expected_main_identity, &graph->staged_main_identity,
+            graph->logical_bytes));
+#else
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_graph_restore_selected_cleanup_execute
           (effect->binding.resolver,
@@ -3922,10 +3965,13 @@ tenant_finalize_effect (GBytes *canonical_journal, gpointer user_data)
             effect->journal->operation_uuid,
             graph->replacement_provisioning_uuid,
             &graph->expected_main_identity, &graph->staged_main_identity);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = tenant_finalize_shapes (effect, TRUE);
   return rc;
 }
+#endif
+#ifdef __linux__
 
 static wyrelog_error_t
 tenant_promotion_effect (GBytes *canonical_journal, gpointer user_data)
@@ -3951,7 +3997,7 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
       || runtime == NULL || operation_uuid == NULL || graph_id == NULL
       || expected_revision == 0 || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -4024,6 +4070,17 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
     else
       graph_count = journal.graphs->len;
   }
+#ifdef __APPLE__
+  /* Every graph's restore_selected record and rebuilt old evidence, read
+   * before any graph is quiesced or opened. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_selected_provenance_load_all (policy, &journal, held,
+            graph_count);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint ("tenant-finalize-darwin-loaded");
+#endif
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -4065,6 +4122,22 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
   };
   if (rc == WYRELOG_E_OK)
     rc = tenant_finalize_shapes (&effect, FALSE);
+#ifdef __APPLE__
+  /* The shapes prove the target's new main by device, inode and size
+   * only, so its replacement evidence is compared on a fresh descriptor
+   * before anything is journaled (ADR 0006). */
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint
+          ("tenant-finalize-darwin-before-compare");
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+              (&held[target].directory, selected->replacement_provisioning_uuid,
+            &selected->staged_main_identity, selected->logical_bytes,
+            selected->checksum, &held[target].darwin_replacement_evidence));
+#endif
   WylPolicyOfflineRestoreStoreResult result =
       WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
   if (rc == WYRELOG_E_OK && fresh) {
@@ -4089,6 +4162,13 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
       }
     }
   }
+#ifdef __APPLE__
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint
+          ("tenant-finalize-darwin-before-complete");
+#endif
+#endif
   if (rc == WYRELOG_E_OK) {
     result = WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
     rc = wyl_policy_store_tenant_restore_selected_finalize_step
@@ -4109,6 +4189,9 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_policy_offline_restore_record_free (committed);
@@ -5250,7 +5333,7 @@ static wyrelog_error_t (*sync_retained_checkpoint) (const gchar *, gpointer);
 static gpointer sync_retained_checkpoint_data;
 static wyrelog_error_t (*publish_checkpoint) (const gchar *, gpointer);
 static gpointer publish_checkpoint_data;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
 static wyrelog_error_t (*finalize_checkpoint) (const gchar *, gpointer);
 static gpointer finalize_checkpoint_data;
 #endif

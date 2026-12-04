@@ -529,7 +529,8 @@ if get_option('enable_fact_store').allowed() and \
   # run there, and 79.6 seconds on the macos-latest CI runner.  The
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
   # macos/tenant/reserve, macos/tenant/companion, macos/tenant/select,
-  # macos/tenant/replacements and macos/tenant/v7 cases show as SKIP here.
+  # macos/tenant/replacements, macos/tenant/v7 and macos/tenant/finalize
+  # cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -539,7 +540,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/macos/tenant/companion',
             '-x', '/fact-offline-backup-source/macos/tenant/select',
             '-x', '/fact-offline-backup-source/macos/tenant/replacements',
-            '-x', '/fact-offline-backup-source/macos/tenant/v7'],
+            '-x', '/fact-offline-backup-source/macos/tenant/v7',
+            '-x', '/fact-offline-backup-source/macos/tenant/finalize'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -687,6 +689,51 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/v7'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant FINALIZE (#1303 U6-10), one child component of the
+  # first suite above, which excludes it, split by path into four suites,
+  # one -r prefix and one TAP plan each, since every case first takes
+  # twelve steps to bring both graphs to PUBLISHED_DURABLE, then reserves,
+  # syncs both companions and selects, and most cases finalize once or
+  # twice.  finalize/step, 4 cases: 13.0 seconds alone and 57.8 inside
+  # the full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-finalize',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/finalize/step'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # finalize/recovery, 4 cases: 13.2 seconds alone and 52.4 inside the
+  # full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-finalize-recovery',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/finalize/recovery'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # finalize/evidence, 6 cases: 19.9 seconds alone and 70.1 inside the
+  # full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-finalize-evidence',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/finalize/evidence'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # finalize/namespace, 6 cases: 19.7 seconds alone and 70.8 inside the
+  # full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-finalize-namespace',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/finalize/namespace'],
     protocol : 'tap',
     timeout : 300,
   )

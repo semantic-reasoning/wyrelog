@@ -188,7 +188,12 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_select_replacements_run
     WylFactOfflineRestoreJournal *out_committed);
 
 /* Journal selected FINALIZE intent before unlink. On retry, an UNKNOWN
- * attempt resumes from an exact DUAL, PARTIAL or TERMINAL shape. */
+ * attempt resumes from an exact DUAL, PARTIAL or TERMINAL shape. On macOS
+ * each graph's old evidence is rebuilt from its restore_selected record
+ * before any graph is opened; a DUAL graph's old main is proved by it and
+ * a TERMINAL graph by its journaled identities. The target's replacement
+ * evidence is compared on a fresh descriptor before BEGIN, and the shape
+ * is DUAL or TERMINAL (ADR 0006). */
 wyrelog_error_t wyl_fact_offline_restore_tenant_finalize_graph_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,

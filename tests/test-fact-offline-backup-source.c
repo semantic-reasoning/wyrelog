@@ -21296,8 +21296,9 @@ static GBytes *darwin_tenant_companion_evidence (BackupFixture *fixture,
 static GBytes *darwin_flip_evidence (GBytes *evidence, const gchar *uuid,
     gsize offset);
 
-/* The tenant companion and select checkpoint of the macOS cases: records
- * each tenant-companion-darwin-* and tenant-select-darwin-* point and each
+/* The tenant companion, select and finalize checkpoint of the macOS
+ * cases: records each tenant-companion-darwin-*, tenant-select-darwin-*,
+ * tenant-finalize-darwin-* and restore-selected-darwin-* point and each
  * darwin-replacement-main-read and -chunk, in order, and acts once, at the
  * hit-th call of act_at, on graph_id's directory: IO, BUSY as a failing
  * primitive would answer, a same-bytes main on a new inode, a stray
@@ -21340,6 +21341,8 @@ darwin_tenant_companion_probe (const gchar *point, gpointer data)
   DarwinTenantCompanionProbe *probe = data;
   if (g_str_has_prefix (point, "tenant-companion-darwin-")
       || g_str_has_prefix (point, "tenant-select-darwin-")
+      || g_str_has_prefix (point, "tenant-finalize-darwin-")
+      || g_str_has_prefix (point, "restore-selected-darwin-")
       || g_str_equal (point, DARWIN_MAIN_READ)
       || g_str_equal (point, DARWIN_MAIN_READ_CHUNK))
     g_ptr_array_add (probe->seen, g_strdup (point));
@@ -21952,6 +21955,34 @@ darwin_tenant_selected_evidence (BackupFixture *fixture,
   return g_bytes_ref (record->darwin_operation_evidence);
 }
 
+/* Each graph's provisioning records as they were in was, which this
+ * releases. */
+static void
+darwin_tenant_provisioning_unchanged (BackupFixture *fixture,
+    GPtrArray **was)
+{
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    g_autoptr (GPtrArray) now = darwin_tenant_select_provisioning (fixture,
+            graphs[i]);
+    g_assert_cmpuint (now->len, ==, was[i]->len);
+    for (guint j = 0; j < now->len; j++) {
+      const WylPolicyGraphProvisioningRecord *record =
+          g_ptr_array_index (now, j);
+      const WylPolicyGraphProvisioningRecord *before =
+          g_ptr_array_index (was[i], j);
+      g_assert_cmpstr (record->op_uuid, ==, before->op_uuid);
+      g_assert_cmpint (record->phase, ==, before->phase);
+      g_assert_true (record->darwin_operation_evidence == NULL
+          ? before->darwin_operation_evidence == NULL
+          : before->darwin_operation_evidence != NULL
+          && g_bytes_equal (record->darwin_operation_evidence,
+          before->darwin_operation_evidence));
+    }
+    g_ptr_array_unref (was[i]);
+  }
+}
+
 /* The tenant v7 proof at revision, with probe, which may be NULL, as the
  * tenant select checkpoint.  It is read-only: whatever it answers, the
  * journal and each graph's provisioning records are as they were.  A
@@ -21999,25 +22030,103 @@ darwin_tenant_v7 (BackupFixture *fixture, DarwinTenantCompanionProbe *probe,
   }
   assert_restore_journal_unchanged (fixture->policy, operation, before,
       current);
-  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
-    g_autoptr (GPtrArray) now = darwin_tenant_select_provisioning (fixture,
-            graphs[i]);
-    g_assert_cmpuint (now->len, ==, provisioning[i]->len);
-    for (guint j = 0; j < now->len; j++) {
-      const WylPolicyGraphProvisioningRecord *record =
-          g_ptr_array_index (now, j);
-      const WylPolicyGraphProvisioningRecord *was =
-          g_ptr_array_index (provisioning[i], j);
-      g_assert_cmpstr (record->op_uuid, ==, was->op_uuid);
-      g_assert_cmpint (record->phase, ==, was->phase);
-      g_assert_true (record->darwin_operation_evidence == NULL
-          ? was->darwin_operation_evidence == NULL
-          : was->darwin_operation_evidence != NULL
-          && g_bytes_equal (record->darwin_operation_evidence,
-          was->darwin_operation_evidence));
-    }
-    g_ptr_array_unref (provisioning[i]);
+  darwin_tenant_provisioning_unchanged (fixture, provisioning);
+}
+
+#define TENANT_FINALIZE_LOADED "tenant-finalize-darwin-loaded"
+#define TENANT_FINALIZE_BEFORE_COMPARE "tenant-finalize-darwin-before-compare"
+#define TENANT_FINALIZE_BEFORE_COMPLETE \
+  "tenant-finalize-darwin-before-complete"
+#define TENANT_FINALIZE_BEFORE_UNLINK \
+  "restore-selected-darwin-before-rollback-unlink"
+#define TENANT_FINALIZE_PROVED "restore-selected-darwin-rollback-proved"
+#define TENANT_FINALIZE_AFTER_UNLINK \
+  "restore-selected-darwin-after-rollback-unlink"
+#define TENANT_FINALIZE_AFTER_SYNC \
+  "restore-selected-darwin-after-final-dir-sync"
+
+/* Whether graph_id's rollback name for operation is present. */
+static gboolean
+darwin_tenant_rollback_present (BackupFixture *fixture,
+    const gchar *operation, const gchar *graph_id)
+{
+  g_autofree gchar *path = darwin_tenant_rollback_path (fixture, operation,
+          graph_id);
+  return g_file_test (path, G_FILE_TEST_EXISTS);
+}
+
+/* FINALIZE of graph_id at revision, with probe, which may be NULL, as the
+ * finalize checkpoint.  The provisioning records never change.  A success
+ * returns the stored journal byte for byte, at after, with graph_id
+ * FINALIZED and its rollback name gone.  A refusal leaves the output
+ * cleared and the journal as it was when after is its revision, or else
+ * at after with graph_id's FINALIZE begun and unknown. */
+static void
+darwin_tenant_finalize (BackupFixture *fixture,
+    DarwinTenantCompanionProbe *probe, const gchar *operation,
+    const gchar *graph_id, guint64 revision, gint64 drain_timeout_us,
+    guint64 after, wyrelog_error_t expected)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  const guint64 current = journal.revision;
+  g_autoptr (GBytes) before = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &before), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  GPtrArray *provisioning[] = {
+    darwin_tenant_select_provisioning (fixture, "alpha"),
+    darwin_tenant_select_provisioning (fixture, "zeta"),
+  };
+  if (probe != NULL) {
+    g_ptr_array_set_size (probe->seen, 0);
+    probe->calls = 0;
+    probe->acted = 0;
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (darwin_tenant_companion_probe, probe);
   }
+  wyrelog_error_t rc = wyl_fact_offline_restore_tenant_finalize_graph_run
+        (fixture->policy, fixture->root, fixture->runtime, operation,
+          graph_id, revision, drain_timeout_us, &journal);
+  if (probe != NULL)
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+  g_assert_cmpint (rc, ==, expected);
+  if (expected == WYRELOG_E_OK) {
+    g_autoptr (GBytes) out = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &out), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (journal.revision, ==, after);
+    const WylFactOfflineRestoreJournalGraph *graph =
+        darwin_journal_graph (&journal, graph_id);
+    g_assert_cmpint (graph->transition_state, ==,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_FINALIZED);
+    g_assert_cmpint (graph->pending_op, ==,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    assert_restore_journal_unchanged (fixture->policy, operation, out, after);
+    g_assert_false (darwin_tenant_rollback_present (fixture, operation,
+        graph_id));
+  } else {
+    g_assert_null (journal.operation_uuid);
+    if (after == current) {
+      assert_restore_journal_unchanged (fixture->policy, operation, before,
+          current);
+    } else {
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (journal.revision, ==, after);
+      const WylFactOfflineRestoreJournalGraph *graph =
+          darwin_journal_graph (&journal, graph_id);
+      g_assert_cmpint (graph->attempt, ==,
+          WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+      g_assert_cmpint (graph->pending_op, ==,
+          WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE);
+      wyl_fact_offline_restore_journal_clear (&journal);
+    }
+  }
+  darwin_tenant_provisioning_unchanged (fixture, provisioning);
 }
 #endif
 
@@ -22592,9 +22701,10 @@ test_tenant_select_macos (gconstpointer data)
     darwin_tenant_companion_files (&fixture, operation, identities, FALSE);
     /* Selected: neither the selected nor the earlier revision selects
      * again; the replacements dispatcher goes straight to the v7 proof,
-     * which answers OK and returns the journal as stored; finalize,
-     * promotion, the selected-cleanup dispatcher and resume_one answer
-     * POLICY, each with the journal unchanged. */
+     * which answers OK and returns the journal as stored; promotion, the
+     * selected-cleanup dispatcher and resume_one answer POLICY, each with
+     * the journal unchanged.  FINALIZE has its own cases under
+     * macos/tenant/finalize. */
     darwin_tenant_select (&fixture, NULL, operation, ready, 0, FALSE,
         WYRELOG_E_POLICY);
     darwin_tenant_select (&fixture, NULL, operation, selected, 0, FALSE,
@@ -22625,12 +22735,6 @@ test_tenant_select_macos (gconstpointer data)
       assert_restore_journal_unchanged (fixture.policy, operation, v7,
           selected);
     }
-    g_assert_cmpint (wyl_fact_offline_restore_tenant_finalize_graph_run
-          (fixture.policy, fixture.root, fixture.runtime, operation,
-        "alpha", selected, 0, &journal), ==, WYRELOG_E_POLICY);
-    g_assert_null (journal.operation_uuid);
-    assert_restore_journal_unchanged (fixture.policy, operation, v7,
-        selected);
     darwin_tenant_select_assert_selected (&fixture, operation, selected,
         NULL);
     control = FALSE;
@@ -22958,9 +23062,9 @@ test_tenant_replacements_macos (gconstpointer data)
     selected = durable + 2;
     darwin_tenant_companion_files (&fixture, operation, identities, FALSE);
     /* At v7 the dispatcher goes straight to the v7 proof and answers OK
-     * again with the journal unchanged; finalize, promotion, the
-     * selected-cleanup dispatcher and resume_one answer POLICY, each with
-     * the journal unchanged. */
+     * again with the journal unchanged; promotion, the selected-cleanup
+     * dispatcher and resume_one answer POLICY, each with the journal
+     * unchanged.  FINALIZE has its own cases under macos/tenant/finalize. */
     WylFactOfflineRestoreJournal journal = { 0 };
     g_autoptr (GBytes) v7 = NULL;
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -22987,12 +23091,6 @@ test_tenant_replacements_macos (gconstpointer data)
       assert_restore_journal_unchanged (fixture.policy, operation, v7,
           selected);
     }
-    g_assert_cmpint (wyl_fact_offline_restore_tenant_finalize_graph_run
-          (fixture.policy, fixture.root, fixture.runtime, operation,
-        "alpha", selected, 0, &journal), ==, WYRELOG_E_POLICY);
-    g_assert_null (journal.operation_uuid);
-    assert_restore_journal_unchanged (fixture.policy, operation, v7,
-        selected);
   } else if (g_str_equal (mode, "from-reserved")) {
     /* Journal order: stopped at the second capture, alpha is synced and
      * zeta still reserved, and the step's IO reaches the caller as it is;
@@ -23173,8 +23271,8 @@ test_tenant_v7_macos (gconstpointer data)
     darwin_tenant_companion_files (&fixture, operation, identities, FALSE);
     /* The proof is read-only, so it answers the same again. */
     darwin_tenant_v7 (&fixture, NULL, operation, selected, 0, WYRELOG_E_OK);
-    /* FINALIZE is not opened by this unit's first step: POLICY, with the
-     * journal unchanged. */
+    /* FINALIZE at the revision before selection answers POLICY, with the
+     * journal unchanged; its own cases are under macos/tenant/finalize. */
     WylFactOfflineRestoreJournal journal = { 0 };
     g_autoptr (GBytes) v7 = NULL;
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -23184,7 +23282,7 @@ test_tenant_v7_macos (gconstpointer data)
     wyl_fact_offline_restore_journal_clear (&journal);
     g_assert_cmpint (wyl_fact_offline_restore_tenant_finalize_graph_run
           (fixture.policy, fixture.root, fixture.runtime, operation,
-        "alpha", selected, 0, &journal), ==, WYRELOG_E_POLICY);
+        "alpha", selected - 1, 0, &journal), ==, WYRELOG_E_POLICY);
     g_assert_null (journal.operation_uuid);
     assert_restore_journal_unchanged (fixture.policy, operation, v7,
         selected);
@@ -23359,6 +23457,474 @@ test_tenant_v7_macos (gconstpointer data)
   }
   /* The positive control for every refusal above. */
   darwin_tenant_v7 (&fixture, NULL, operation, selected, 0, WYRELOG_E_OK);
+  g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
+  remove_tree (bundle_root);
+  destination_capture_clear (&capture);
+  fixture_clear (&fixture);
+#endif
+}
+
+/* macOS (#1303 U6-10): at v7 FINALIZE of one graph reads, with no graph
+ * I/O, each graph's one restore_selected record and rebuilds its old
+ * main's evidence; then, under the root lease and every graph's
+ * quiescence, it requires each graph's selected cleanup shape by that
+ * evidence and the journal, compares the target's replacement evidence on
+ * a fresh descriptor, begins FINALIZE when fresh, and in the completing
+ * transaction proves the shapes again, unlinks the target's rollback name
+ * after proving the old main there by its evidence, and requires the
+ * target TERMINAL.  The provisioning records never change.  A sibling's
+ * bytes are not compared here; that graph's own FINALIZE compares them.
+ * A stale revision, an unknown graph and a finalized target answer
+ * POLICY, a held lease or a spent drain BUSY.  A crash before BEGIN leaves
+ * nothing, after BEGIN the target UNKNOWN, which the next call at that
+ * revision finishes, from DUAL or from TERMINAL after the unlink.  A lost
+ * BEGIN response is that state; a lost COMPLETE response leaves the
+ * target FINALIZED, which no FINALIZE replays.  The
+ * tenant-finalize-darwin-loaded point fires once every record is loaded
+ * and before any graph is quiesced, so a refusal without it is the
+ * store's or the loader's. */
+static void
+test_tenant_finalize_macos (gconstpointer data)
+{
+#if !defined(__APPLE__) || !defined(WYL_TEST_HANDLE_SEAMS)
+  (void) data;
+  g_test_skip ("macOS tenant FINALIZE by evidence");
+#else
+  const gchar *mode = data;
+  const gchar *operation = "018f22d0-7b6d-7a5b-8c31-1234567a0082";
+  BackupFixture fixture = { 0 };
+  DestinationCapture capture;
+  g_autofree gchar *bundle_root = NULL;
+  g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
+  darwin_restore_fixture_init (&fixture,
+      "wyl-offline-restore-tenant-finalize-mac-XXXXXX", &capture,
+      &bundle_root, &bundle);
+  g_autoptr (GPtrArray) seen = g_ptr_array_new_with_free_func (g_free);
+  DarwinTenantCompanionProbe probe = {
+    .fixture = &fixture, .operation = operation, .seen = seen,
+  };
+  const guint64 durable = darwin_tenant_both_durable (&fixture, &capture,
+          bundle, operation);
+  const guint64 ready = darwin_tenant_select_ready (&fixture, operation,
+          durable);
+  const guint64 s = darwin_tenant_select (&fixture, NULL, operation, ready,
+          0, FALSE, WYRELOG_E_OK);
+  g_autofree gchar *alpha_replacement = darwin_tenant_select_replacement
+        (&fixture, operation, "alpha");
+  g_autofree gchar *zeta_replacement = darwin_tenant_select_replacement
+        (&fixture, operation, "zeta");
+  g_autoptr (GBytes) alpha = darwin_tenant_selected_evidence (&fixture,
+          "alpha");
+  g_autoptr (GBytes) zeta = darwin_tenant_selected_evidence (&fixture,
+          "zeta");
+  /* The positive control: FINALIZE of control_graph at control_revision. */
+  const gchar *control_graph = "alpha";
+  guint64 control_revision = s;
+  guint64 control_after = s + 2;
+  if (g_str_equal (mode, "applied")) {
+    WylFactOfflineRestoreJournal journal = { 0 };
+    darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s - 1, 0,
+        s, WYRELOG_E_POLICY);
+    darwin_tenant_finalize (&fixture, NULL, operation, "omega", s, 0, s,
+        WYRELOG_E_POLICY);
+    WylFactRootWriterLease *lease = NULL;
+    g_assert_cmpint (wyl_fact_root_writer_lease_acquire (fixture.root,
+        &lease), ==, WYRELOG_E_OK);
+    darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s, 0, s,
+        WYRELOG_E_BUSY);
+    wyl_fact_root_writer_lease_release (lease);
+    darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s, 1, s,
+        WYRELOG_E_BUSY);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 2, WYRELOG_E_OK);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_LOADED), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_MAIN_READ), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPLETE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_PROVED), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_AFTER_SYNC), ==, 1);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "zeta"));
+    darwin_tenant_finalize (&fixture, NULL, operation, "zeta", s + 2, 0,
+        s + 4, WYRELOG_E_OK);
+    /* Both finalized: FINALIZE again, the v7 proof, promotion, the
+     * selected-cleanup dispatcher and resume_one answer POLICY, each with
+     * the journal unchanged. */
+    darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s + 4, 0,
+        s + 4, WYRELOG_E_POLICY);
+    darwin_tenant_v7 (&fixture, NULL, operation, s + 4, 0,
+        WYRELOG_E_POLICY);
+    g_autoptr (GBytes) finalized = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &finalized), ==, WYRELOG_E_OK);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    wyrelog_error_t (*const closed[]) (wyl_policy_store_t *, const gchar *,
+        WylFactGraphRuntimeManager *, const gchar *, guint64, gint64,
+        WylFactOfflineRestoreJournal *) = {
+      wyl_fact_offline_restore_tenant_promote_run,
+      wyl_fact_offline_restore_tenant_selected_cleanup_run,
+      wyl_fact_offline_restore_tenant_commit_resume_one,
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (closed); i++) {
+      g_assert_cmpint (closed[i] (fixture.policy, fixture.root,
+          fixture.runtime, operation, s + 4, 0, &journal), ==,
+          WYRELOG_E_POLICY);
+      g_assert_null (journal.operation_uuid);
+      assert_restore_journal_unchanged (fixture.policy, operation,
+          finalized, s + 4);
+    }
+    control_graph = NULL;
+  } else if (g_str_equal (mode, "crash-before-compare")) {
+    /* Nothing is written before BEGIN. */
+    probe.act_at = TENANT_FINALIZE_BEFORE_COMPARE;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_IO);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_MAIN_READ), ==, 0);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    probe.act_at = NULL;
+  } else if (g_str_equal (mode, "crash-before-complete")) {
+    /* BEGIN is durable: the target is UNKNOWN, its rollback name present,
+     * and only the next revision finishes it. */
+    probe.act_at = TENANT_FINALIZE_BEFORE_COMPLETE;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_IO);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_PROVED), ==, 0);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    probe.act_at = NULL;
+    darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s, 0, s + 1,
+        WYRELOG_E_POLICY);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s + 1, 0,
+        s + 2, WYRELOG_E_OK);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPLETE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_PROVED), ==, 1);
+    control_graph = NULL;
+  } else if (g_str_equal (mode, "crash-before-unlink")) {
+    /* Inside the completing transaction, before the unlink: rolled back,
+     * the rollback name present. */
+    probe.act_at = TENANT_FINALIZE_PROVED;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_IO);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    probe.act_at = NULL;
+    control_revision = s + 1;
+  } else if (g_str_equal (mode, "crash-after-unlink")) {
+    /* The transaction rolls back but the unlink stays: the target is
+     * TERMINAL and UNKNOWN, and the next call compares the new main as the
+     * only proof of its bytes. */
+    probe.act_at = TENANT_FINALIZE_AFTER_UNLINK;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_IO);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    g_assert_false (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    probe.act_at = NULL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s + 1, 0,
+        s + 2, WYRELOG_E_OK);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_MAIN_READ), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_PROVED), ==, 0);
+    control_graph = NULL;
+  } else if (g_str_equal (mode, "lost-begin")
+      || g_str_equal (mode, "lost-complete")) {
+    /* BEGIN durable but reported as IO: after a restart of the store the
+     * target is UNKNOWN at the next revision. */
+    WylFactOfflineRestoreJournal journal = { 0 };
+    wyl_policy_store_offline_restore_fail_once (fixture.policy,
+        WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_finalize_graph_run
+          (fixture.policy, fixture.root, fixture.runtime, operation,
+        "alpha", s, 0, &journal), ==, WYRELOG_E_IO);
+    g_assert_null (journal.operation_uuid);
+    darwin_policy_reopen (&fixture);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (journal.revision, ==, s + 1);
+    g_assert_cmpint (darwin_journal_graph (&journal, "alpha")->attempt, ==,
+        WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    control_revision = s + 1;
+    if (g_str_equal (mode, "lost-complete")) {
+      /* COMPLETE durable but reported as IO: the target is FINALIZED, its
+       * rollback name gone, and no FINALIZE replays it. */
+      wyl_policy_store_offline_restore_fail_once (fixture.policy,
+          WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+      g_assert_cmpint (wyl_fact_offline_restore_tenant_finalize_graph_run
+            (fixture.policy, fixture.root, fixture.runtime, operation,
+          "alpha", s + 1, 0, &journal), ==, WYRELOG_E_IO);
+      g_assert_null (journal.operation_uuid);
+      darwin_policy_reopen (&fixture);
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (journal.revision, ==, s + 2);
+      g_assert_cmpint (darwin_journal_graph (&journal,
+          "alpha")->transition_state, ==,
+          WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_FINALIZED);
+      wyl_fact_offline_restore_journal_clear (&journal);
+      g_assert_false (darwin_tenant_rollback_present (&fixture, operation,
+          "alpha"));
+      darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s + 2, 0,
+          s + 2, WYRELOG_E_POLICY);
+      control_graph = "zeta";
+      control_revision = s + 2;
+      control_after = s + 4;
+    }
+  } else if (g_str_equal (mode, "sibling-pending")) {
+    /* alpha begun, zeta refused by BEGIN after its compare, with nothing
+     * written; then each finishes in turn. */
+    probe.act_at = TENANT_FINALIZE_BEFORE_COMPLETE;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_IO);
+    probe.act_at = NULL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "zeta", s + 1, 0,
+        s + 1, WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPLETE), ==, 0);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "zeta"));
+    darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s + 1, 0,
+        s + 2, WYRELOG_E_OK);
+    control_graph = "zeta";
+    control_revision = s + 2;
+    control_after = s + 4;
+  } else if (g_str_equal (mode, "no-evidence")) {
+    /* zeta's row and record both without evidence: refused by the loader
+     * before any graph is quiesced. */
+    darwin_tenant_selected_force_both (&fixture, "zeta", NULL);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (seen->len, ==, 0);
+    darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
+  } else if (g_str_equal (mode, "foreign-evidence")) {
+    /* alpha's bytes on zeta's row and record do not decode against zeta's
+     * replacement: refused by the loader's rebuild. */
+    darwin_tenant_selected_force_both (&fixture, "zeta", alpha);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (seen->len, ==, 0);
+    darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
+  } else if (g_str_equal (mode, "rebuild-mismatch")) {
+    /* Bytes that decode but carry another graph directory (alpha) or
+     * volume (zeta): the rebuilt evidence names no object, so the shapes
+     * refuse before the compare. */
+    g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
+            alpha_replacement, 40);
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha_bad);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_LOADED), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 0);
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha);
+    g_autoptr (GBytes) zeta_bad = darwin_flip_evidence (zeta,
+            zeta_replacement, 24);
+    darwin_tenant_selected_force_both (&fixture, "zeta", zeta_bad);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_LOADED), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 0);
+    darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
+  } else if (g_str_equal (mode, "sibling-artifact")) {
+    /* Bytes that rebuild but name another artifact refuse at their own
+     * graph's compare, before the main-read point; a sibling's do not
+     * stop the target, and that sibling's own FINALIZE refuses them. */
+    g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
+            alpha_replacement, 48);
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha_bad);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_MAIN_READ), ==, 0);
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha);
+    g_autoptr (GBytes) zeta_bad = darwin_flip_evidence (zeta,
+            zeta_replacement, 48);
+    darwin_tenant_selected_force_both (&fixture, "zeta", zeta_bad);
+    darwin_tenant_finalize (&fixture, NULL, operation, "alpha", s, 0, s + 2,
+        WYRELOG_E_OK);
+    darwin_tenant_finalize (&fixture, &probe, operation, "zeta", s + 2, 0,
+        s + 2, WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_MAIN_READ), ==, 0);
+    darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
+    control_graph = "zeta";
+    control_revision = s + 2;
+    control_after = s + 4;
+  } else if (g_str_equal (mode, "selected-diverged")) {
+    /* alpha's record alone no longer carrying its row's bytes: the record
+     * is what the loader rebuilds and the compare reads, so alpha's
+     * compare refuses before the main-read point and before BEGIN. */
+    g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
+            alpha_replacement, 48);
+    darwin_tenant_selected_force (&fixture, "alpha", alpha_bad);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_MAIN_READ), ==, 0);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPLETE), ==, 0);
+    darwin_tenant_selected_force (&fixture, "alpha", alpha);
+  } else if (g_str_equal (mode, "row-diverged")) {
+    /* alpha's row alone no longer carrying its record's bytes: every fact
+     * proof passes, and only the store's equality of the two inside the
+     * transaction refuses, fresh at BEGIN and, once begun, before the
+     * completing effect, so before any unlink. */
+    g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
+            alpha_replacement, 48);
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha_bad);
+    darwin_tenant_selected_force (&fixture, "alpha", alpha);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_MAIN_READ), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPLETE), ==, 0);
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha);
+    probe.act_at = TENANT_FINALIZE_BEFORE_COMPLETE;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_IO);
+    probe.act_at = NULL;
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha_bad);
+    darwin_tenant_selected_force (&fixture, "alpha", alpha);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s + 1, 0,
+        s + 1, WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPLETE), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_UNLINK), ==, 0);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    darwin_tenant_selected_force_both (&fixture, "alpha", alpha);
+    control_revision = s + 1;
+  } else if (g_str_equal (mode, "substituted-main")) {
+    /* zeta's main substituted: refused by zeta's shape, before the target
+     * is compared. */
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        FALSE, NULL);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_LOADED), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_COMPARE), ==, 0);
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        TRUE, NULL);
+  } else if (g_str_equal (mode, "main-bytes")) {
+    /* The target's main rewritten in place keeps its device, inode and
+     * size, so only its compare refuses; the main read point follows a
+     * matching digest, so it never fires. */
+    const gchar *graphs[] = { "alpha", "zeta" };
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      g_autofree gchar *main_path = graph_file_path (&fixture, graphs[i],
+              "facts.duckdb");
+      darwin_flip_file_byte (main_path, 4096);
+      darwin_tenant_finalize (&fixture, &probe, operation, graphs[i], s, 0,
+          s, WYRELOG_E_POLICY);
+      g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+          TENANT_FINALIZE_BEFORE_COMPARE), ==, 1);
+      g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+          DARWIN_MAIN_READ), ==, 0);
+      darwin_flip_file_byte (main_path, 4096);
+    }
+  } else if (g_str_equal (mode, "rollback-missing")) {
+    /* A fresh graph's rollback name parked, the target's or a sibling's:
+     * that shape is no longer DUAL. */
+    const gchar *graphs[] = { "alpha", "zeta" };
+    g_autofree gchar *parked = g_build_filename (fixture.root,
+            "parked-rollback.duckdb", NULL);
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      g_autofree gchar *rollback = darwin_tenant_rollback_path (&fixture,
+              operation, graphs[i]);
+      g_assert_cmpint (g_rename (rollback, parked), ==, 0);
+      darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+          WYRELOG_E_POLICY);
+      g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+          TENANT_FINALIZE_LOADED), ==, 1);
+      g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+          TENANT_FINALIZE_BEFORE_COMPARE), ==, 0);
+      g_assert_cmpint (g_rename (parked, rollback), ==, 0);
+    }
+  } else if (g_str_equal (mode, "stray-in-effect")) {
+    /* A stray beside zeta's main after BEGIN: the shapes inside the
+     * completing transaction refuse before the unlink. */
+    probe.act_at = TENANT_FINALIZE_BEFORE_COMPLETE;
+    probe.action = DARWIN_TENANT_COMPANION_STRAY;
+    probe.graph_id = "zeta";
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_POLICY);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_BEFORE_UNLINK), ==, 0);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    probe.act_at = NULL;
+    darwin_tenant_stray (&fixture, "zeta", "facts.duckdb.wal", FALSE);
+    control_revision = s + 1;
+  } else if (g_str_equal (mode, "stray-after-unlink")) {
+    /* A stray beside alpha's main after the unlink: the final TERMINAL
+     * proof refuses, the unlink stays, and the next call finishes. */
+    probe.act_at = TENANT_FINALIZE_AFTER_UNLINK;
+    probe.action = DARWIN_TENANT_COMPANION_STRAY;
+    probe.graph_id = "alpha";
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_POLICY);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    g_assert_false (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    probe.act_at = NULL;
+    darwin_tenant_stray (&fixture, "alpha", "facts.duckdb.wal", FALSE);
+    control_revision = s + 1;
+  } else if (g_str_equal (mode, "compare-busy")) {
+    /* The locator's BUSY while it hashes the target's main, as a writer
+     * would cause, is an operator wedge: POLICY. */
+    probe.act_at = DARWIN_MAIN_READ_CHUNK;
+    probe.action = DARWIN_TENANT_COMPANION_RETURN_BUSY;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    probe.act_at = NULL;
+  } else {
+    g_assert_not_reached ();
+  }
+  if (control_graph != NULL)
+    darwin_tenant_finalize (&fixture, NULL, operation, control_graph,
+        control_revision, 0, control_after, WYRELOG_E_OK);
   g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
   remove_tree (bundle_root);
   destination_capture_clear (&capture);
@@ -32647,6 +33213,66 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/v7/compare-busy",
       "compare-busy", test_tenant_v7_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/step/applied",
+      "applied", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/step/crash-before-compare",
+      "crash-before-compare", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/step/crash-before-complete",
+      "crash-before-complete", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/step/crash-before-unlink",
+      "crash-before-unlink", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/recovery/crash-after-unlink",
+      "crash-after-unlink", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/recovery/lost-begin",
+      "lost-begin", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/recovery/lost-complete",
+      "lost-complete", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/recovery/sibling-pending",
+      "sibling-pending", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/evidence/no-evidence",
+      "no-evidence", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/evidence/foreign-evidence",
+      "foreign-evidence", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/evidence/rebuild-mismatch",
+      "rebuild-mismatch", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/evidence/sibling-artifact",
+      "sibling-artifact", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/evidence/selected-diverged",
+      "selected-diverged", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/evidence/row-diverged",
+      "row-diverged", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/namespace/substituted-main",
+      "substituted-main", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/namespace/main-bytes",
+      "main-bytes", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/namespace/rollback-missing",
+      "rollback-missing", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/namespace/stray-in-effect",
+      "stray-in-effect", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/namespace/stray-after-unlink",
+      "stray-after-unlink", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/namespace/compare-busy",
+      "compare-busy", test_tenant_finalize_macos);
   /* macOS ports of the graph commit steps; each case skips off macOS. */
   g_test_add_data_func ("/fact-offline-backup-source/macos/commit-sync-staged",
       "applied", test_graph_commit_sync_staged_macos);
