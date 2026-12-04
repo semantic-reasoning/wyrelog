@@ -528,15 +528,16 @@ if get_option('enable_fact_store').allowed() and \
   # dropped the interim mode: 45.3 seconds alone and 112.0 inside the full
   # run there, and 79.6 seconds on the macos-latest CI runner.  The
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
-  # macos/tenant/reserve and macos/tenant/companion cases show as SKIP
-  # here.
+  # macos/tenant/reserve, macos/tenant/companion and macos/tenant/select
+  # cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
             '-x', '/fact-offline-backup-source/macos/tenant/publish',
             '-x', '/fact-offline-backup-source/macos/tenant/v5',
             '-x', '/fact-offline-backup-source/macos/tenant/reserve',
-            '-x', '/fact-offline-backup-source/macos/tenant/companion'],
+            '-x', '/fact-offline-backup-source/macos/tenant/companion',
+            '-x', '/fact-offline-backup-source/macos/tenant/select'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -623,6 +624,40 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/companion'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant selection (#1303 U6-9), one child component of the
+  # first suite above, which excludes it, split by path into three suites,
+  # one -r prefix and one TAP plan each, since every case first takes
+  # twelve steps to bring both graphs to PUBLISHED_DURABLE, then reserves
+  # and syncs both companions.  select/step, 5 cases: 18.8 seconds alone
+  # and 60.0 inside the full run on one Apple M2 Max; the macos-latest
+  # CI runner has not measured it yet.
+  test('fact-offline-restore-macos-tenant-select',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/select/step'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # select/evidence, 8 cases: 27.2 seconds alone and 86.7 inside the
+  # full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-select-evidence',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/select/evidence'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # select/namespace, 6 cases: 20.8 seconds alone and 65.5 inside
+  # the full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-select-namespace',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/select/namespace'],
     protocol : 'tap',
     timeout : 300,
   )

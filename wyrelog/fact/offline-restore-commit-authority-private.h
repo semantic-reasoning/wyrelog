@@ -172,7 +172,12 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_companion_sync_run
 
 /* Prove every tenant graph's exact dual post-publish pair under one root
  * lease and all-graph quiescence, then atomically select the full replacement
- * vector in policy. Leaves old rollback and companion files in place. */
+ * vector in policy. Leaves old rollback and companion files in place. On
+ * macOS, before the transaction, it requires each old ACTIVE evidence
+ * rebuilt from the row's replacement evidence, the journal's old operation
+ * and the old main's file ID to equal the ACTIVE record's stored evidence,
+ * and compares every row's replacement evidence on a fresh descriptor (ADR
+ * 0006). */
 wyrelog_error_t wyl_fact_offline_restore_tenant_select_replacements_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
@@ -361,6 +366,8 @@ void wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
   (wyrelog_error_t (*checkpoint) (const gchar *, gpointer), gpointer data);
 #ifdef __APPLE__
 void wyl_fact_offline_restore_graph_commit_select_set_checkpoint_for_test
+  (wyrelog_error_t (*checkpoint) (const gchar *, gpointer), gpointer data);
+void wyl_fact_offline_restore_tenant_select_set_checkpoint_for_test
   (wyrelog_error_t (*checkpoint) (const gchar *, gpointer), gpointer data);
 #endif
 /* The persisted replacement-row comparison behind check_persisted. */
