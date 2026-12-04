@@ -305,11 +305,17 @@ typedef struct
   WylFactGraphDirectory directory;
   WylFactArtifactTransitionPosix *provider;
 #ifdef __APPLE__
-  /* The ACTIVE record's operation and its ADR 0006 evidence, decoded
-   * against it, read before the transaction by
-   * tenant_darwin_provenance_load. */
+  /* The old main's operation and its ADR 0006 evidence, read before the
+   * transaction: before selection the ACTIVE record's, decoded against
+   * it, by tenant_darwin_provenance_load; after selection the journal's
+   * old operation and the evidence rebuilt from the restore_selected
+   * record, by tenant_darwin_selected_provenance_load. */
   gchar *darwin_provisioning_uuid;
   WylFactGraphDarwinOperationEvidence darwin_evidence;
+  /* After selection only: the restore_selected record's evidence, decoded
+   * against the graph's replacement, which the caller compares with the
+   * new main on a fresh descriptor. */
+  WylFactGraphDarwinOperationEvidence darwin_replacement_evidence;
 #endif
 } TenantBindGraph;
 
@@ -563,7 +569,7 @@ tenant_commit_v6_quiesce (wyl_policy_store_t *policy,
   return rc;
 }
 #endif
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 
 static wyrelog_error_t
 tenant_commit_v7_quiesce (wyl_policy_store_t *policy,
@@ -601,6 +607,8 @@ tenant_commit_v7_quiesce (wyl_policy_store_t *policy,
     g_clear_pointer (out_token, wyl_fact_graph_quiescence_token_release);
   return rc;
 }
+#endif
+#ifdef __linux__
 
 static wyrelog_error_t
 tenant_commit_v8_quiesce (wyl_policy_store_t *policy,
@@ -694,12 +702,83 @@ tenant_darwin_provenance_load_all (wyl_policy_store_t *policy,
   return rc;
 }
 
-/* Frees what tenant_darwin_provenance_load stored in a held graph. */
+/* Frees what either provenance load stored in a held graph. */
 static void
 tenant_darwin_graph_clear (TenantBindGraph *held)
 {
   g_clear_pointer (&held->darwin_provisioning_uuid, g_free);
   memset (&held->darwin_evidence, 0, sizeof held->darwin_evidence);
+  memset (&held->darwin_replacement_evidence, 0,
+      sizeof held->darwin_replacement_evidence);
+}
+
+/* After selection a graph's old ACTIVE record is gone, and its one
+ * provisioning record is RESTORE_SELECTED under the journal's replacement
+ * operation, carrying the replacement evidence the selection copied from
+ * the tenant replacement row.  That evidence, decoded against the
+ * replacement, keeps its volume and graph directory file IDs; with the
+ * journal's old operation and old main file ID it rebuilds the old main's
+ * evidence (ADR 0006, "Restore replacement evidence"), which the selection
+ * proved equal to the deleted ACTIVE record's.  Any other record, missing
+ * or short evidence, or bytes that do not decode against the replacement,
+ * are refused with no graph I/O.  The record's evidence is written once:
+ * the provisioning immutable trigger refuses any change to it once set,
+ * the selection inserts the only restore_selected record and no path
+ * deletes one, and the tenant row's evidence admits only its first write
+ * (store.c tenant_restore_replacement_update_guard_sql; the phase updates
+ * that drop that guard write no evidence).  The store requires the two
+ * equal in its v7 reacquire and inside each FINALIZE transaction, so the
+ * bytes read here are the bytes those checks hold. */
+static wyrelog_error_t
+tenant_darwin_selected_provenance_load (wyl_policy_store_t *policy,
+    const gchar *tenant_id, const WylFactOfflineRestoreJournalGraph *graph,
+    TenantBindGraph *held)
+{
+  g_autoptr (GPtrArray) provisioning = NULL;
+  wyrelog_error_t rc = wyl_policy_store_graph_provisioning_list_for_graph
+        (policy, tenant_id, graph->graph_id, &provisioning);
+  if (rc == WYRELOG_E_OK && provisioning->len != 1)
+    rc = WYRELOG_E_POLICY;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  const WylPolicyGraphProvisioningRecord *row =
+      g_ptr_array_index (provisioning, 0);
+  if (row->phase != WYL_POLICY_GRAPH_PROVISIONING_RESTORE_SELECTED
+      || g_strcmp0 (row->op_uuid, graph->replacement_provisioning_uuid) != 0
+      || g_strcmp0 (row->store_uuid, graph->store_uuid) != 0
+      || graph->old_provisioning_uuid == NULL
+      || row->darwin_operation_evidence == NULL
+      || g_bytes_get_size (row->darwin_operation_evidence)
+      != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)
+    return WYRELOG_E_POLICY;
+  memcpy (held->darwin_replacement_evidence.bytes,
+      g_bytes_get_data (row->darwin_operation_evidence, NULL),
+      sizeof held->darwin_replacement_evidence.bytes);
+  if (wyl_fact_graph_darwin_evidence_rebind
+        (&held->darwin_replacement_evidence,
+      graph->replacement_provisioning_uuid, graph->old_provisioning_uuid,
+      graph->expected_main_identity.object, &held->darwin_evidence)
+      != WYRELOG_E_OK) {
+    tenant_darwin_graph_clear (held);
+    return WYRELOG_E_POLICY;
+  }
+  held->darwin_provisioning_uuid = g_strdup (graph->old_provisioning_uuid);
+  return WYRELOG_E_OK;
+}
+
+/* Every graph's restore_selected record and rebuilt evidence, into the
+ * held graph of the same index, read before any graph is quiesced or
+ * opened. */
+static wyrelog_error_t
+tenant_darwin_selected_provenance_load_all (wyl_policy_store_t *policy,
+    const WylFactOfflineRestoreJournal *journal, TenantBindGraph *held,
+    guint graph_count)
+{
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++)
+    rc = tenant_darwin_selected_provenance_load (policy, journal->tenant_id,
+            g_ptr_array_index (journal->graphs, i), &held[i]);
+  return rc;
 }
 
 /* The one call through which a tenant step names the provisioned capture
@@ -4704,7 +4783,7 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
       || expected_revision == 0 || expected_revision >= G_MAXINT64
       || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -4767,6 +4846,18 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
     else
       graph_count = journal.graphs->len;
   }
+#ifdef __APPLE__
+  /* Every graph's restore_selected record and rebuilt old evidence, read
+   * after the store proved the selected vector and before any graph is
+   * quiesced or opened. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_selected_provenance_load_all (policy, &journal, held,
+            graph_count);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_select_darwin_checkpoint ("tenant-select-darwin-v7-loaded");
+#endif
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -4797,6 +4888,40 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
   for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);
+#ifdef __APPLE__
+    /* DUAL by the rebuilt old evidence proves the new main by device,
+     * inode and size only, so every graph's replacement evidence is
+     * compared on a fresh descriptor (ADR 0006). */
+#ifdef WYL_TEST_HANDLE_SEAMS
+    held[i].directory.checkpoint = tenant_select_checkpoint;
+    held[i].directory.checkpoint_data = tenant_select_checkpoint_data;
+#endif
+    WylFactGraphRestoreSelectedCleanupShape shape =
+        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
+    rc = check_runtime (runtime, &held[i].key);
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
+                (&resolver, &held[i].directory, lease,
+              held[i].darwin_provisioning_uuid, &held[i].darwin_evidence,
+              operation_uuid, graph->replacement_provisioning_uuid,
+              &graph->expected_main_identity, &graph->staged_main_identity,
+              graph->logical_bytes, &shape));
+    if (rc == WYRELOG_E_OK
+        && shape != WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL)
+      rc = WYRELOG_E_POLICY;
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_select_darwin_checkpoint
+            ("tenant-select-darwin-v7-before-compare");
+#endif
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+                (&held[i].directory, graph->replacement_provisioning_uuid,
+              &graph->staged_main_identity, graph->logical_bytes,
+              graph->checksum, &held[i].darwin_replacement_evidence));
+#else
     WylFactGraphRestoreSelectedCleanupShape shape =
         WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
     rc = check_runtime (runtime, &held[i].key);
@@ -4810,6 +4935,7 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
     if (rc == WYRELOG_E_OK
         && shape != WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL)
       rc = WYRELOG_E_POLICY;
+#endif
   }
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
@@ -4823,6 +4949,9 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_policy_offline_restore_record_free (expected);

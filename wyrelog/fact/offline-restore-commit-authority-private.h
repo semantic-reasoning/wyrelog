@@ -21,7 +21,10 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_commit_v5_prove_complete
     WylFactOfflineRestoreJournal *out_committed);
 
 /* Read-only selected-vector proof with all rollback and replacement pairs
- * present under the root lease and all-graph quiescence. */
+ * present under the root lease and all-graph quiescence. On macOS each
+ * graph's old main is proved by evidence rebuilt, before any graph is
+ * opened, from its restore_selected record, and each replacement's
+ * evidence is compared on a fresh descriptor (ADR 0006). */
 wyrelog_error_t wyl_fact_offline_restore_tenant_commit_v7_prove_selected
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,

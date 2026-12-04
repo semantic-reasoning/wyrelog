@@ -471,6 +471,17 @@
 /fact-offline-backup-source/macos/tenant/v5/prove/stale-active
 /fact-offline-backup-source/macos/tenant/v5/prove/strays
 /fact-offline-backup-source/macos/tenant/v5/prove/substituted-main
+/fact-offline-backup-source/macos/tenant/v7/applied
+/fact-offline-backup-source/macos/tenant/v7/compare-busy
+/fact-offline-backup-source/macos/tenant/v7/foreign-evidence
+/fact-offline-backup-source/macos/tenant/v7/main-bytes
+/fact-offline-backup-source/macos/tenant/v7/namespace
+/fact-offline-backup-source/macos/tenant/v7/no-evidence
+/fact-offline-backup-source/macos/tenant/v7/rebuild-mismatch
+/fact-offline-backup-source/macos/tenant/v7/rollback-missing
+/fact-offline-backup-source/macos/tenant/v7/selected-diverged
+/fact-offline-backup-source/macos/tenant/v7/shape-busy
+/fact-offline-backup-source/macos/tenant/v7/sibling-artifact
 /fact-offline-backup-source/multi-graph-copy
 /fact-offline-backup-source/publication-authority/corrupt
 /fact-offline-backup-source/publication-authority/policy
