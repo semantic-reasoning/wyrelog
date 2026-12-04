@@ -3304,8 +3304,10 @@ wyl_fact_offline_restore_tenant_companion_sync_run
     rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
   if (rc == WYRELOG_E_OK
       && (journal.revision != expected_revision
-      || !g_bytes_equal (canonical, expected->journal_blob)
-      || journal.version !=
+      || !g_bytes_equal (canonical, expected->journal_blob)))
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK
+      && (journal.version !=
       WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMENTS_VERSION
       || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
       || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT

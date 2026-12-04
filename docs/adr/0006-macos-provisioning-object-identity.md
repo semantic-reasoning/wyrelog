@@ -904,14 +904,14 @@ binds the replacement main by evidence and advances that graph's
 replacement row from `reserved` to `companion_synced`. The journal never
 changes, and the run returns the stored v6 journal at the same revision.
 
-Its shared prologue is unchanged. It takes the root writer lease and binds
-the fact root, then answers `WYRELOG_E_POLICY` unless the journal is at
-the expected revision, the stored record holds its canonical bytes, and it
-is a decided tenant `COMMIT` at the `TENANT_REPLACEMENTS` (v6) version
-with at least one graph. A stale revision therefore answers
-`WYRELOG_E_POLICY`, where the reservation answers `WYRELOG_E_BUSY`; that
-is Linux parity, and unifying the two is a follow-up candidate. The
-prologue checks no graph's state, next step or attempt; the store does,
+The shared Linux and macOS prologue takes the root writer lease and binds
+the fact root. Like reservation, it answers `WYRELOG_E_BUSY` when the
+journal's revision differs from the expected revision or its canonical
+bytes differ from the separately loaded stored record. Callers can
+reload the journal and retry. For a matching snapshot, the prologue
+requires a decided tenant `COMMIT` at the `TENANT_REPLACEMENTS` (v6)
+version with at least one graph and answers `WYRELOG_E_POLICY` if that
+check fails. The store checks each graph's state, next step and attempt
 both in `wyl_policy_store_tenant_restore_replacement_rows_load`, which the
 step runs first, and in `tenant_restore_v6_published_locked`, which the
 evidence setter and the companion transaction each run: every graph
@@ -1067,11 +1067,11 @@ the damage is undone. They run in their own meson suite,
 `fact-offline-restore-macos-tenant` excludes: 19 cases, 61.1 seconds alone
 and 166.2 inside the full run on one Apple M2 Max.
 
-- `step/applied`: a stale revision either way, a held lease and a spent
-  drain refuse; alpha and then zeta sync, every main, rollback name and
-  lock keeps its identity, and no provisioning name appears; selection,
-  `FINALIZE`, promotion, the replacements dispatcher and `resume_one`
-  stay closed.
+- `step/applied` expects `WYRELOG_E_BUSY` for a stale revision either way,
+  a held lease and a spent drain. Alpha and then zeta sync. Every main,
+  rollback name and lock keeps its identity, and the namespace still
+  contains only the expected files. Selection, `FINALIZE`, promotion, the
+  replacements dispatcher and `resume_one` stay closed.
 - `step/replay`: a synced row compares again and replays with the same
   bytes, without recapture.
 - `step/crash-before-capture`, `step/resume-after-evidence`,
