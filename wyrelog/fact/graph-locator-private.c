@@ -3378,6 +3378,142 @@ wyl_fact_graph_restore_darwin_selected_cleanup_execute
   wyl_fact_artifact_transition_names_clear (&names);
   return rc;
 }
+
+/* The live namespace after promotion: `facts.duckdb`, which must still
+ * name the evidence-proved descriptor held_main, and at most the lock, each
+ * one-link 0600 and owned; every other name is refused.  Unlike
+ * darwin_post_publish_inventory it pins no size, as a live main grows, and
+ * no journal device, which a remount may change.  The lock is refused as
+ * the old main by file ID alone: on a volume that passed the capability
+ * gate in the caller's evidence compare, file IDs are not recycled. */
+static wyrelog_error_t
+darwin_published_inventory (WylFactGraphDirectory *directory,
+    const struct stat *held_main,
+    const WylFactArtifactInventoryIdentity *old_identity)
+{
+  const gchar *allowed[] = { WYL_FACT_ARTIFACT_TRANSITION_FINAL_NAME,
+                             WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME };
+  gboolean seen[G_N_ELEMENTS (allowed)] = { FALSE };
+  gint scan_fd = openat (directory->graph_fd, ".",
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (scan_fd < 0)
+    return errno_to_resolver_error (errno);
+  struct stat before = { 0 }, after = { 0 };
+  wyrelog_error_t rc = fstat (scan_fd, &before) == 0
+      ? WYRELOG_E_OK : WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK
+      && !stat_matches (&before, directory->graph_device,
+      directory->graph_inode, TRUE, 0700))
+    rc = WYRELOG_E_POLICY;
+  DIR *scan = NULL;
+  if (rc == WYRELOG_E_OK) {
+    scan = fdopendir (scan_fd);
+    if (scan == NULL)
+      rc = errno_to_resolver_error (errno);
+    else
+      scan_fd = -1;
+  }
+  guint count = 0;
+  while (rc == WYRELOG_E_OK) {
+    errno = 0;
+    struct dirent *entry = readdir (scan);
+    if (entry == NULL) {
+      if (errno != 0)
+        rc = errno_to_resolver_error (errno);
+      break;
+    }
+    if (++count > 4) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+    if (strcmp (entry->d_name, ".") == 0
+        || strcmp (entry->d_name, "..") == 0)
+      continue;
+    guint slot = 0;
+    while (slot < G_N_ELEMENTS (allowed)
+        && strcmp (entry->d_name, allowed[slot]) != 0)
+      slot++;
+    if (slot == G_N_ELEMENTS (allowed) || seen[slot]) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+    seen[slot] = TRUE;
+    struct stat named = { 0 };
+    if (fstatat (directory->graph_fd, allowed[slot], &named,
+        AT_SYMLINK_NOFOLLOW) != 0) {
+      rc = errno == ENOENT ? WYRELOG_E_POLICY : errno_to_resolver_error (errno);
+      break;
+    }
+    if (!S_ISREG (named.st_mode) || named.st_nlink != 1
+        || named.st_uid != geteuid ()
+        || (named.st_mode & 07777) != 0600
+        || (slot == 0 && (named.st_dev != held_main->st_dev
+        || named.st_ino != held_main->st_ino))
+        || (slot == 1 && (guint64) named.st_ino == old_identity->object)) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+  }
+  if (rc == WYRELOG_E_OK && !seen[0])
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK && fstat (directory->graph_fd, &after) != 0)
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK
+      && !restore_inventory_same_stat (&before, &after))
+    rc = WYRELOG_E_POLICY;
+  if (scan != NULL)
+    closedir (scan);
+  if (scan_fd >= 0)
+    close (scan_fd);
+  return rc;
+}
+
+wyrelog_error_t
+wyl_fact_graph_restore_darwin_published_terminal_prove
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *replacement_uuid,
+    const WylFactGraphDarwinOperationEvidence *replacement_evidence,
+    const WylFactArtifactInventoryIdentity *expected_old_main)
+{
+  if (resolver == NULL || directory == NULL || lease == NULL
+      || replacement_evidence == NULL || expected_old_main == NULL
+      || !wyl_fact_graph_darwin_operation_uuid_is_valid (replacement_uuid)
+      || !restore_inventory_identity_valid (expected_old_main)
+      || expected_old_main->object == 0)
+    return WYRELOG_E_INVALID;
+  /* The decode is pure, so evidence for another operation, or malformed, is
+   * refused before any filesystem access; the compare decodes it again. */
+  WylFactGraphDarwinOperationEvidence decoded = { 0 };
+  wyrelog_error_t rc = wyl_fact_graph_darwin_evidence_decode
+        (replacement_evidence->bytes, sizeof replacement_evidence->bytes,
+          replacement_uuid, &decoded);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_authority (resolver, directory, lease);
+  /* Once the namespace is TERMINAL a missing main is a substitution, not an
+   * absence. */
+  gint fd = -1;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_directory_open_file (directory,
+            WYL_FACT_ARTIFACT_TRANSITION_FINAL_NAME, FALSE, &fd);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    rc = WYRELOG_E_POLICY;
+  struct stat held = { 0 };
+  if (rc == WYRELOG_E_OK && fstat (fd, &held) != 0)
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_evidence_compare (directory->graph_fd, fd,
+            replacement_uuid, &decoded);
+  if (rc == WYRELOG_E_OK && directory->checkpoint != NULL)
+    rc = directory->checkpoint ("darwin-published-terminal",
+            directory->checkpoint_data);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_published_inventory (directory, &held, expected_old_main);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_authority (resolver, directory, lease);
+  if (fd >= 0)
+    close (fd);
+  return rc;
+}
 #endif
 
 wyrelog_error_t

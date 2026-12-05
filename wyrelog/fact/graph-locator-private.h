@@ -665,6 +665,23 @@ wyrelog_error_t wyl_fact_graph_restore_darwin_selected_cleanup_execute
     const WylFactArtifactInventoryIdentity *expected_old_main,
     const WylFactArtifactInventoryIdentity *expected_new_main,
     guint64 logical_bytes);
+/* TERMINAL for a live graph after promotion (#1303 U6-11), read-only.
+ * `facts.duckdb` is opened through the held directory and proved by
+ * replacement_evidence, which must decode against replacement_uuid: the
+ * volume UUID and ATTR_CMN_FILEID of the held directory and of the main,
+ * under the ADR 0006 capability gate.  The namespace is then that main by
+ * name, one link, 0600, owned, at most `facts.duckdb.lock` beside it,
+ * which must not be expected_old_main by file ID, and nothing else.  No
+ * size is pinned, because a live graph grows, and no journal device is
+ * compared, because a remount or reboot may change it.  The main's bytes
+ * are not read.  Argument refusals are INVALID before any filesystem
+ * access; evidence for another operation is POLICY; no descriptor
+ * escapes. */
+wyrelog_error_t wyl_fact_graph_restore_darwin_published_terminal_prove
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *replacement_uuid,
+    const WylFactGraphDarwinOperationEvidence *replacement_evidence,
+    const WylFactArtifactInventoryIdentity *expected_old_main);
 #endif
 /* For a durable RESERVED row, classify the replacement basename once and
  * prove only the selected layout. A completed link may precede the policy
