@@ -426,9 +426,9 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
     after ``revision = result.revision;``, so a step counts towards the
     N + 1 limit once and only after its result is checked
     (E_TENANT_SELECTED_CLEANUP_RUN_LIMIT).
-  - On macOS its last step, promotion, answers POLICY, so it stops there
-    with every graph FINALIZED.  Promotion's refusal there is
-    E_TENANT_FINALIZE_FENCE's (check_tenant_finalize_rules).
+  - On macOS, after promotion, its v8 step answers POLICY, so it stops
+    there with the journal published.  That refusal is E_TENANT_V8_FENCE's
+    (check_tenant_finalize_rules).
 
 - NO_RETRY of both dispatchers (check_rc_pins).  It reads the #else as
   the compiler does, every backslash-newline removed, and each clause has
@@ -948,14 +948,42 @@ U6-10):
   once, after the first and before the second
   wyl_policy_store_tenant_restore_selected_finalize_step call, each only
   inside ``#ifdef __APPLE__`` arms (E_TENANT_FINALIZE_POINTS);
-- tenant_promotion_effect is defined directly inside ``#ifdef
-  __linux__``, and wyl_fact_offline_restore_tenant_promote_run keeps an
-  ``#ifndef __linux__`` gate that refuses, so promotion, and every v8
-  step after it, stays closed on macOS (E_TENANT_FINALIZE_FENCE);
+- wyl_fact_offline_restore_tenant_commit_v8_prove_terminal keeps an
+  ``#ifndef __linux__`` gate that refuses, so every v8 step stays closed
+  on macOS (E_TENANT_V8_FENCE checks the gate only; its helpers are
+  Linux-only today, so opening the gate alone does not build there);
 - the gate's ``#else``, tenant_finalize_shapes and tenant_finalize_effect,
   without the ``#else`` arms of their ``#ifdef __APPLE__`` blocks, name no
   TENANT_UNPORTED_CALLS member, and no function the run reaches names one
   outside such an arm either (E_TENANT_FINALIZE_PORTED).
+
+Tenant promotion rules (check_tenant_promote_rules), on the authority
+source, for wyl_fact_offline_restore_tenant_promote_run, opened to macOS
+in place (#1303 U6-11):
+- its first conditional is the refusing REPLAY_GATE and it reads nothing
+  before it (E_TENANT_PROMOTE_GATE);
+- tenant_promotion_effect is defined directly inside
+  ``#if defined(__linux__) || defined(__APPLE__)``, and its first
+  ``#ifdef __APPLE__`` arm is exactly: the shapes, one loop over every graph
+  passing tenant-promote-darwin-before-compare and then comparing that
+  graph's replacement evidence by one statement wrapped in
+  darwin_post_publish_refusal, with no other exit, then the lease check
+  and one loop checking every graph's runtime, then ``return rc;``; its
+  ``#else`` is exactly ``return tenant_finalize_shapes (effect, FALSE);``
+  (E_TENANT_PROMOTE_EFFECT);
+- before the store call the run's one ``#ifdef __APPLE__`` arm with an
+  ``#else`` is exactly ``if (rc == WYRELOG_E_OK) rc =
+  tenant_finalize_shapes (&effect, FALSE);`` and the
+  tenant-promote-darwin-before-transaction point, its ``#else`` the Linux
+  pre-transaction effect call, directly followed by the result and the
+  store call, and the run compares nothing itself
+  (E_TENANT_PROMOTE_PRETXN);
+- tenant-promote-darwin-loaded directly follows the rc-assigning
+  tenant_darwin_selected_provenance_load_all call (E_TENANT_PROMOTE_POINTS);
+- the gate's ``#else`` and tenant_promotion_effect, without the ``#else``
+  arms of their ``#ifdef __APPLE__`` blocks, name no TENANT_UNPORTED_CALLS
+  member, and no function the run reaches names one outside such an arm
+  (E_TENANT_PROMOTE_PORTED).
 
 Tenant held-allocation rule (check_tenant_held_alloc), on the authority
 source: every function defined there that calls ``g_try_new0
@@ -2418,6 +2446,7 @@ def check_source(source: str) -> None:
     check_tenant_select_rules(source)
     check_tenant_v7_rules(source)
     check_tenant_finalize_rules(source)
+    check_tenant_promote_rules(source)
     check_tenant_held_alloc(source)
 
 
@@ -3669,6 +3698,10 @@ TENANT_APPLE_RUNS = (
     ("wyl_fact_offline_restore_tenant_finalize_graph_run",
      (OPEN_GRAPH_DIRECTORY,
       "wyl_policy_store_tenant_restore_selected_finalize_step"), False,
+     TENANT_SELECTED_PROVENANCE_ALL, ()),
+    ("wyl_fact_offline_restore_tenant_promote_run",
+     (OPEN_GRAPH_DIRECTORY,
+      "wyl_policy_store_tenant_restore_selected_promote_with_effect"), False,
      TENANT_SELECTED_PROVENANCE_ALL, ()),
 )
 TENANT_HELD_ALLOC = re.compile(
@@ -5599,18 +5632,15 @@ def check_tenant_finalize_rules(source: str) -> None:
             " #ifdef __APPLE__ arms"
         )
 
-    code = "E_TENANT_FINALIZE_FENCE"
-    stack = enclosing_conditionals(source, TENANT_PROMOTION_EFFECT)
-    split = gate_arms(function_body(source, TENANT_PROMOTE_RUN),
-                      TENANT_PROMOTE_RUN, code)
-    if (not stack or stack[-1] != ("#ifdef __linux__", False)
-            or split is None or split[0] != "#ifndef __linux__"
+    code = "E_TENANT_V8_FENCE"
+    split = gate_arms(function_body(source, TENANT_V8_TAIL), TENANT_V8_TAIL,
+                      code)
+    if (split is None or split[0] != "#ifndef __linux__"
             or not refuses(split[1])):
         raise ContractError(
-            f"{code}: {TENANT_PROMOTION_EFFECT} must be defined directly"
-            f" inside #ifdef __linux__, and {TENANT_PROMOTE_RUN} must keep"
-            " its refusing #ifndef __linux__ gate, so promotion stays"
-            " closed on macOS"
+            f"{code}: {TENANT_V8_TAIL} must keep its refusing #ifndef"
+            " __linux__ gate, so the v8 terminal proof stays closed on"
+            " macOS"
         )
 
     texts = (shared, shapes, effect)
@@ -5629,6 +5659,127 @@ def check_tenant_finalize_rules(source: str) -> None:
     if unported:
         raise ContractError(
             f"E_TENANT_FINALIZE_PORTED: {TENANT_FINALIZE_RUN} is open on"
+            f" macOS, but {', '.join(unported)} still names a call that"
+            " does not prove a one-link Darwin main"
+        )
+
+
+TENANT_PROMOTE_STORE = (
+    "wyl_policy_store_tenant_restore_selected_promote_with_effect")
+TENANT_PROMOTE_LOOP = (
+    "for(guinti=0;rc==WYRELOG_E_OK&&i<effect->binding.graph_count;i++)")
+TENANT_PROMOTE_HELD = "effect->binding.graphs[i]"
+
+
+def tenant_promote_point(name: str) -> str:
+    """The flat statement passing the promotion seam point ``name``."""
+    return ("if(rc==WYRELOG_E_OK)rc=" + TENANT_FINALIZE_CHECKPOINT
+            + '("tenant-promote-darwin-' + name + '");')
+
+
+# The macOS arm of tenant_promotion_effect, flat: the shapes, every
+# graph's compare after its seam point, then the lease and every runtime.
+TENANT_PROMOTE_EFFECT_ARM = (
+    "wyrelog_error_trc=tenant_finalize_shapes(effect,FALSE);"
+    + TENANT_PROMOTE_LOOP + "{constWylFactOfflineRestoreJournalGraph*graph="
+    "g_ptr_array_index(effect->journal->graphs,i);"
+    + tenant_promote_point("before-compare")
+    + "if(rc==WYRELOG_E_OK)rc=darwin_post_publish_refusal(" + COMPARE_CALL
+    + "(&" + TENANT_PROMOTE_HELD + ".directory,"
+    "graph->replacement_provisioning_uuid,&graph->staged_main_identity,"
+    "graph->logical_bytes,graph->checksum,&" + TENANT_PROMOTE_HELD
+    + ".darwin_replacement_evidence));}"
+    "if(rc==WYRELOG_E_OK)rc=wyl_fact_root_writer_lease_authorizes_resolver("
+    "effect->binding.lease,effect->binding.resolver);"
+    + TENANT_PROMOTE_LOOP + "rc=check_runtime(effect->binding.runtime,&"
+    + TENANT_PROMOTE_HELD + ".key);returnrc;")
+TENANT_PROMOTE_EFFECT_ELSE = "returntenant_finalize_shapes(effect,FALSE);"
+# Before the transaction: the macOS arm, then its #else, then the result
+# and the store call, contiguous in the run's flat text.
+TENANT_PROMOTE_PRETXN_ARM = (
+    TENANT_FINALIZE_RUN_SHAPES + tenant_promote_point("before-transaction"))
+TENANT_PROMOTE_PRETXN_ELSE = (
+    "if(rc==WYRELOG_E_OK)rc=tenant_promotion_effect(canonical,&effect);")
+TENANT_PROMOTE_PRETXN_STORE = (
+    "WylPolicyOfflineRestoreStoreResultresult="
+    "WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;if(rc==WYRELOG_E_OK)rc="
+    + TENANT_PROMOTE_STORE + "(policy,expected,tenant_promotion_effect,"
+    "&effect,&result,&committed);")
+
+
+def check_tenant_promote_rules(source: str) -> None:
+    """The tenant promotion, opened to macOS in place (#1303 U6-11)."""
+    body = function_body(source, TENANT_PROMOTE_RUN)
+    shared = check_refusing_gate(body, TENANT_PROMOTE_RUN,
+                                 "E_TENANT_PROMOTE_GATE")
+    head = body[:re.search(r"^\s*#\s*if", body, re.M).start()]
+    store = STORE_ENTRY.search(head)
+    if store is not None:
+        raise ContractError(
+            f"E_TENANT_PROMOTE_GATE: {TENANT_PROMOTE_RUN} calls"
+            f" {store.group(0).rstrip('( ')} before its gate, but off Linux"
+            " and macOS it must refuse before it reads anything"
+        )
+
+    code = "E_TENANT_PROMOTE_EFFECT"
+    stack = enclosing_conditionals(source, TENANT_PROMOTION_EFFECT)
+    effect = function_body(source, TENANT_PROMOTION_EFFECT)
+    arms = apple_arms(effect)
+    apple, other = arms[0] if arms else ("", "")
+    if (not stack or stack[-1] != (TENANT_BOTH_GATE, False)
+            or flat_code(apple) != TENANT_PROMOTE_EFFECT_ARM
+            or flat_code(other) != TENANT_PROMOTE_EFFECT_ELSE):
+        raise ContractError(
+            f"{code}: {TENANT_PROMOTION_EFFECT} must be defined directly"
+            f" inside {TENANT_BOTH_GATE!r}, its first #ifdef __APPLE__ arm"
+            " running the shapes, then for every graph passes"
+            " tenant-promote-darwin-before-compare and compares its"
+            f" replacement evidence by {COMPARE_CALL} wrapped in"
+            " darwin_post_publish_refusal, then checks the lease and every"
+            " graph's runtime, exactly, and its #else exactly the shapes"
+        )
+
+    code = "E_TENANT_PROMOTE_PRETXN"
+    text = flat_code(shared)
+    pairs = [(arm, alt) for arm, alt in apple_arms(shared) if alt.strip()]
+    if ([(flat_code(arm), flat_code(alt)) for arm, alt in pairs]
+            != [(TENANT_PROMOTE_PRETXN_ARM, TENANT_PROMOTE_PRETXN_ELSE)]
+            or text.count(TENANT_PROMOTE_PRETXN_ARM
+                          + TENANT_PROMOTE_PRETXN_ELSE
+                          + TENANT_PROMOTE_PRETXN_STORE) != 1
+            or count_calls(body, COMPARE_CALL) != 0):
+        raise ContractError(
+            f"{code}: before {TENANT_PROMOTE_STORE},"
+            f" {TENANT_PROMOTE_RUN} must hold one #ifdef __APPLE__ arm that"
+            f" is exactly {TENANT_FINALIZE_SHAPES} (&effect, FALSE) and the"
+            " tenant-promote-darwin-before-transaction point, its #else the"
+            f" one {TENANT_PROMOTION_EFFECT} call, directly followed by the"
+            " store call, and compare nothing itself"
+        )
+
+    code = "E_TENANT_PROMOTE_POINTS"
+    loaded = TENANT_FINALIZE_LOAD_STMT + tenant_promote_point("loaded")
+    if text.count(loaded) != 1:
+        raise ContractError(
+            f"{code}: {TENANT_PROMOTE_RUN} must pass"
+            " tenant-promote-darwin-loaded directly after its"
+            f" rc-assigning {TENANT_SELECTED_PROVENANCE_ALL} call"
+        )
+
+    if any(count_calls(outside_apple_else(part), call) != 0
+           for part in (shared, effect) for call in TENANT_UNPORTED_CALLS):
+        raise ContractError(
+            f"E_TENANT_PROMOTE_PORTED: {TENANT_PROMOTE_RUN} or"
+            f" {TENANT_PROMOTION_EFFECT} names a call that does not prove a"
+            " one-link Darwin main outside the #else of an #ifdef __APPLE__"
+        )
+    unported = sorted(name for name in tenant_closure(source,
+                                                      TENANT_PROMOTE_RUN)
+                      - {TENANT_PROMOTE_RUN}
+                      if not tenant_ported(source, name))
+    if unported:
+        raise ContractError(
+            f"E_TENANT_PROMOTE_PORTED: {TENANT_PROMOTE_RUN} is open on"
             f" macOS, but {', '.join(unported)} still names a call that"
             " does not prove a one-link Darwin main"
         )
@@ -6986,8 +7137,9 @@ restore_unseal_policy_active (RestoreUnsealContext *context,
 }
 """
 
-# The published tenant tail's unseal loop (#1569), reduced to that loop and
-# its terminalize, and the real body of its operator-state helper.
+# The published tenant tail's unseal loop (#1569), reduced to its gate,
+# that loop and its terminalize, and the real body of its operator-state
+# helper.
 TENANT_V8_TAIL_FIXTURE = """\
 wyrelog_error_t
 wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
@@ -6996,6 +7148,10 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed)
 {
+#ifndef __linux__
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
   wyrelog_error_t rc = WYRELOG_E_OK;
   for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
@@ -7010,6 +7166,7 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
     rc = wyl_policy_store_offline_restore_commit_terminalize (policy,
             expected);
   return rc;
+#endif
 }
 """
 
@@ -10354,8 +10511,7 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
 """
 
 # The tenant FINALIZE block, exact source: the effect, the Apple seams
-# helper, the shapes, the effect and the Linux-only promotion effect, then
-# the run.
+# helper, the shapes, the effect and the promotion effect, then the run.
 TENANT_FINALIZE_FIXTURE = """\
 #if defined(__linux__) || defined(__APPLE__)
 typedef struct
@@ -10475,7 +10631,7 @@ tenant_finalize_effect (GBytes *canonical_journal, gpointer user_data)
   return rc;
 }
 #endif
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 
 static wyrelog_error_t
 tenant_promotion_effect (GBytes *canonical_journal, gpointer user_data)
@@ -10484,7 +10640,43 @@ tenant_promotion_effect (GBytes *canonical_journal, gpointer user_data)
   if (!g_bytes_equal (canonical_journal, effect->canonical)
       || effect->journal->graphs->len != effect->binding.graph_count)
     return WYRELOG_E_POLICY;
+#ifdef __APPLE__
+  /* Inside the promoting transaction: the shapes again, then every
+   * graph's replacement evidence compared on a fresh descriptor, then the
+   * lease and every runtime again.  Promotion makes each record's
+   * evidence ACTIVE and cannot be undone, so no byte may change between
+   * a compare and the commit; the compares hold the store's mutexes for a
+   * full read of every main (ADR 0006). */
+  wyrelog_error_t rc = tenant_finalize_shapes (effect, FALSE);
+  for (guint i = 0; rc == WYRELOG_E_OK
+      && i < effect->binding.graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (effect->journal->graphs, i);
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_finalize_darwin_checkpoint
+            ("tenant-promote-darwin-before-compare");
+#endif
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+                (&effect->binding.graphs[i].directory,
+              graph->replacement_provisioning_uuid,
+              &graph->staged_main_identity, graph->logical_bytes,
+              graph->checksum,
+              &effect->binding.graphs[i].darwin_replacement_evidence));
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver
+          (effect->binding.lease, effect->binding.resolver);
+  for (guint i = 0; rc == WYRELOG_E_OK
+      && i < effect->binding.graph_count; i++)
+    rc = check_runtime (effect->binding.runtime,
+            &effect->binding.graphs[i].key);
+  return rc;
+#else
   return tenant_finalize_shapes (effect, FALSE);
+#endif
 }
 #endif
 
@@ -10706,7 +10898,7 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
 #endif
 }
 """
-# The tenant promotion run, exact source, for its refusing gate.
+# The tenant promotion run, exact source (#1303 U6-11).
 TENANT_PROMOTE_FIXTURE = """\
 wyrelog_error_t
 wyl_fact_offline_restore_tenant_promote_run
@@ -10721,7 +10913,7 @@ wyl_fact_offline_restore_tenant_promote_run
       || runtime == NULL || operation_uuid == NULL || expected_revision == 0
       || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -10779,6 +10971,17 @@ wyl_fact_offline_restore_tenant_promote_run
     else
       graph_count = journal.graphs->len;
   }
+#ifdef __APPLE__
+  /* Every graph's restore_selected record and replacement evidence, read
+   * before any graph is quiesced or opened. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_selected_provenance_load_all (policy, &journal, held,
+            graph_count);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint ("tenant-promote-darwin-loaded");
+#endif
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -10805,6 +11008,14 @@ wyl_fact_offline_restore_tenant_promote_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK) {
+      item->directory.checkpoint = finalize_checkpoint;
+      item->directory.checkpoint_data = finalize_checkpoint_data;
+    }
+#endif
+#endif
   }
   TenantFinalizeEffect effect = {
     .binding = { .lease = lease, .resolver = &resolver,
@@ -10812,8 +11023,20 @@ wyl_fact_offline_restore_tenant_promote_run
                  .graph_count = graph_count },
     .journal = &journal, .canonical = canonical,
   };
+#ifdef __APPLE__
+  /* Before the transaction the shapes only: every main is read once, by
+   * the compare inside the effect. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_shapes (&effect, FALSE);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint
+          ("tenant-promote-darwin-before-transaction");
+#endif
+#else
   if (rc == WYRELOG_E_OK)
     rc = tenant_promotion_effect (canonical, &effect);
+#endif
   WylPolicyOfflineRestoreStoreResult result =
       WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
   if (rc == WYRELOG_E_OK)
@@ -10833,6 +11056,9 @@ wyl_fact_offline_restore_tenant_promote_run
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_policy_offline_restore_record_free (committed);
@@ -12594,8 +12820,50 @@ TFN_CLEAR = (
     "#endif\n"
 )
 TFN_SPLIT = (
-    "}\n#endif\n#ifdef __linux__\n\nstatic wyrelog_error_t\n"
-    "tenant_promotion_effect"
+    "}\n#endif\n#if defined(__linux__) || defined(__APPLE__)\n\n"
+    "static wyrelog_error_t\ntenant_promotion_effect"
+)
+TPE_COMPARE = (
+    "    if (rc == WYRELOG_E_OK)\n"
+    "      rc = darwin_post_publish_refusal\n"
+    "            (wyl_fact_graph_directory_compare_darwin_replacement"
+    "_evidence\n"
+    "                (&effect->binding.graphs[i].directory,\n"
+    "              graph->replacement_provisioning_uuid,\n"
+    "              &graph->staged_main_identity, graph->logical_bytes,\n"
+    "              graph->checksum,\n"
+    "              &effect->binding.graphs[i].darwin_replacement_evidence));\n"
+)
+TPE_RUNTIME = (
+    "  for (guint i = 0; rc == WYRELOG_E_OK\n"
+    "      && i < effect->binding.graph_count; i++)\n"
+    "    rc = check_runtime (effect->binding.runtime,\n"
+    "            &effect->binding.graphs[i].key);\n"
+    "  return rc;\n"
+)
+TPE_ELSE = "#else\n  return tenant_finalize_shapes (effect, FALSE);\n#endif\n"
+TPR_PRETXN = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_shapes (&effect, FALSE);\n"
+    "#ifdef WYL_TEST_HANDLE_SEAMS\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_darwin_checkpoint\n"
+    "          (\"tenant-promote-darwin-before-transaction\");\n"
+    "#endif\n"
+)
+TPR_QUIESCE_END = (
+    "      item->directory.checkpoint_data = finalize_checkpoint_data;\n"
+    "    }\n"
+    "#endif\n"
+    "#endif\n"
+    "  }\n"
+)
+TPR_LOADED = (
+    "#ifdef WYL_TEST_HANDLE_SEAMS\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_darwin_checkpoint"
+    " (\"tenant-promote-darwin-loaded\");\n"
+    "#endif\n"
 )
 FINALIZE_MUTANTS = (
     ("tenant finalize: gate back to #ifndef __linux__", TFN,
@@ -12728,18 +12996,145 @@ FINALIZE_MUTANTS = (
                  "#ifdef __APPLE__\nstatic wyrelog_error_t\n"
                  "tenant_finalize_darwin_checkpoint", 1)(text)),
      "E_TENANT_FINALIZE_POINTS"),
-    ("tenant finalize: promotion effect opened to macOS", TFN, replace(
-        TFN_SPLIT, "}\n\nstatic wyrelog_error_t\ntenant_promotion_effect", 1),
-     "E_TENANT_FINALIZE_FENCE"),
-    ("tenant finalize: promotion gate opened", TPR, replace(
+    ("tenant v8: gate opened", TENANT_V8_TAIL, replace(
         "#ifndef __linux__\n  (void) drain_timeout_us;",
         "#if !defined(__linux__) && !defined(__APPLE__)\n"
-        "  (void) drain_timeout_us;", 1), "E_TENANT_FINALIZE_FENCE"),
+        "  (void) drain_timeout_us;", 1), "E_TENANT_V8_FENCE"),
     ("tenant finalize: unported shape outside the Apple arms", TFN, replace(
         TFN_SHAPES_CALL, TFN_SHAPES_CALL
         + "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
         "    rc = wyl_fact_graph_restore_tenant_post_publish_shape_open"
         " (NULL);\n", 1), "E_TENANT_FINALIZE_PORTED"),
+    # The tenant promotion (#1303 U6-11): the run and its effect, which
+    # lives in the FINALIZE fixture.
+    ("tenant promote: gate back to #ifndef __linux__", TPR,
+     replace(V5_GATE_LINE, "#ifndef __linux__\n", 1),
+     "E_TENANT_PROMOTE_GATE"),
+    ("tenant promote: journal record load before the gate", TPR,
+     replace(V5_GATE_LINE,
+             "  (void) wyl_policy_store_offline_restore_load (policy,\n"
+             "      operation_uuid, NULL);\n" + V5_GATE_LINE, 1),
+     "E_TENANT_PROMOTE_GATE"),
+    ("tenant promote: effect under #ifdef __linux__", TFN, replace(
+        TFN_SPLIT, "}\n#endif\n#ifdef __linux__\n\nstatic wyrelog_error_t\n"
+        "tenant_promotion_effect", 1), "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect's macOS arm dropped", TFN, lambda text: re.sub(
+        r"#ifdef __APPLE__\n  /\* Inside the promoting.*?#else\n(  return "
+        r"tenant_finalize_shapes \(effect, FALSE\);\n)#endif\n", r"\1", text,
+        count=1, flags=re.S), "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect compares nothing", TFN,
+     replace(TPE_COMPARE, "", 1), "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect compares the first graph only", TFN,
+     replace(TPE_COMPARE, "    if (i == 0)\n  {\n" + TPE_COMPARE + "  }\n", 1),
+     "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect leaves after the first compare", TFN,
+     replace(TPE_COMPARE, TPE_COMPARE + "    break;\n", 1),
+     "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect compares against the old evidence", TFN,
+     replace("              &effect->binding.graphs[i]."
+             "darwin_replacement_evidence));\n",
+             "              &effect->binding.graphs[i]."
+             "darwin_evidence));\n", 1),
+     "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect's compare unwrapped", TFN, replace(
+        TPE_COMPARE, TPE_COMPARE.replace(
+            "darwin_post_publish_refusal\n            (", "(", 1), 1),
+     "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect's runtime recheck dropped", TFN,
+     replace(TPE_RUNTIME, "  return rc;\n", 1), "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect's lease recheck dropped", TFN, replace(
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_root_writer_lease_authorizes_resolver\n"
+        "          (effect->binding.lease, effect->binding.resolver);\n"
+        + TPE_RUNTIME, TPE_RUNTIME, 1), "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: effect's #else compares too", TFN, replace(
+        TPE_ELSE, "#else\n  (void) " + COMPARE_CALL + ";\n"
+        "  return tenant_finalize_shapes (effect, FALSE);\n#endif\n", 1),
+     "E_TENANT_PROMOTE_EFFECT"),
+    ("tenant promote: compare before the transaction", TPR, replace(
+        TPR_PRETXN, TPR_PRETXN + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = darwin_post_publish_refusal\n"
+        "          (" + COMPARE_CALL + "\n"
+        "              (&held[0].directory, NULL, NULL, 0, NULL,\n"
+        "            &held[0].darwin_replacement_evidence));\n", 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: macOS runs the effect before the transaction", TPR,
+     replace(TPR_PRETXN, TPR_PRETXN.replace(
+         "tenant_finalize_shapes (&effect, FALSE)",
+         "tenant_promotion_effect (canonical, &effect)", 1), 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: no shapes before the transaction on macOS", TPR,
+     replace(TPR_PRETXN, TPR_PRETXN.split("#ifdef", 1)[0].replace(
+         "tenant_finalize_shapes (&effect, FALSE)",
+         "wyl_fact_root_writer_lease_verify (lease)", 1)
+         + "#ifdef" + TPR_PRETXN.split("#ifdef", 1)[1], 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: before-transaction point ahead of the shapes", TPR,
+     replace(TPR_PRETXN, "#ifdef WYL_TEST_HANDLE_SEAMS\n"
+             + TPR_PRETXN.split("#ifdef WYL_TEST_HANDLE_SEAMS\n", 1)[1]
+             + TPR_PRETXN.split("#ifdef WYL_TEST_HANDLE_SEAMS\n", 1)[0], 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: shapes run twice before the transaction", TPR,
+     replace(TPR_PRETXN, TPR_PRETXN.split("#ifdef", 1)[0] + TPR_PRETXN, 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: before-transaction point in the #else", TPR,
+     replace(TPR_PRETXN + "#else\n", TPR_PRETXN.split("#ifdef", 1)[0]
+             + "#else\n" + "#ifdef" + TPR_PRETXN.split("#ifdef", 1)[1], 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: a check between the point and the store call", TPR,
+     replace("#endif\n  WylPolicyOfflineRestoreStoreResult result =",
+             "#endif\n  if (rc == WYRELOG_E_OK)\n"
+             "    rc = wyl_fact_root_writer_lease_verify (lease);\n"
+             "  WylPolicyOfflineRestoreStoreResult result =", 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: compare in its own macOS block before the shapes", TPR,
+     replace("  };\n#ifdef __APPLE__\n", "  };\n#ifdef __APPLE__\n"
+             "  if (rc == WYRELOG_E_OK)\n"
+             "    rc = darwin_post_publish_refusal\n"
+             "          (" + COMPARE_CALL + "\n"
+             "              (&held[0].directory, NULL, NULL, 0, NULL,\n"
+             "            &held[0].darwin_replacement_evidence));\n"
+             "#endif\n#ifdef __APPLE__\n", 1),
+     "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: loaded point dropped", TPR,
+     replace(TPR_LOADED, "", 1), "E_TENANT_PROMOTE_POINTS"),
+    ("tenant promote: loaded point after the quiesce loop", TPR,
+     v7_moved(TPR_LOADED, TPR_QUIESCE_END, after=True),
+     "E_TENANT_PROMOTE_POINTS"),
+    ("tenant promote: unported shape in the pre-transaction arm", TPR, replace(
+        TPR_PRETXN, TPR_PRETXN + "  if (rc == WYRELOG_E_OK && graph_count"
+        " == 0)\n    rc = wyl_fact_graph_restore_tenant_post_publish_shape"
+        "_open (NULL);\n", 1), "E_TENANT_PROMOTE_PRETXN"),
+    ("tenant promote: unported shape after the store call", TPR, replace(
+        "  if (rc == WYRELOG_E_OK\n"
+        "      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED)\n",
+        "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
+        "    rc = wyl_fact_graph_restore_tenant_post_publish_shape_open"
+        " (NULL);\n  if (rc == WYRELOG_E_OK\n"
+        "      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED)\n", 1),
+     "E_TENANT_PROMOTE_PORTED"),
+    # Only the transitive check sees this one: a helper only promotion
+    # reaches, so the FINALIZE rules do not see it first.
+    ("tenant promote: unported call in a helper the run reaches", TPR,
+     lambda text: replace(
+         "wyrelog_error_t\nwyl_fact_offline_restore_tenant_promote_run\n",
+         "static void\ntenant_promote_extra (void)\n{\n"
+         "  (void) wyl_fact_graph_restore_selected_cleanup_shape_open"
+         " (NULL);\n}\n\n"
+         "wyrelog_error_t\nwyl_fact_offline_restore_tenant_promote_run\n",
+         1)(replace("  if (rc == WYRELOG_E_OK\n"
+                    "      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_"
+                    "APPLIED)\n",
+                    "  tenant_promote_extra ();\n  if (rc == WYRELOG_E_OK\n"
+                    "      && result != WYL_POLICY_OFFLINE_RESTORE_STORE_"
+                    "APPLIED)\n", 1)(text)), "E_TENANT_PROMOTE_PORTED"),
+    ("tenant promote: evidence not loaded", TPR, replace(
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = tenant_darwin_selected_provenance_load_all (policy,"
+        " &journal, held,\n            graph_count);\n", "", 1),
+     "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant promote: held evidence not cleared", TPR, replace(
+        TFN_CLEAR, "", 1), "E_TENANT_RUN_PROVENANCE_ORDER"),
     # Only the transitive check sees this one: the run, its shapes and its
     # effect still name no unported call, but a helper the run reaches does.
     ("tenant finalize: unported call in a helper the run reaches", TFN,

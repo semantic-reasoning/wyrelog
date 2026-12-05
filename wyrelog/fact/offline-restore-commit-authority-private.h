@@ -202,7 +202,12 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_finalize_graph_run
     gint64 drain_timeout_us, WylFactOfflineRestoreJournal *out_committed);
 
 /* Publish the complete finalized tenant vector through the scoped policy
- * transaction only while every graph has exact TERMINAL file shape. */
+ * transaction only while every graph has exact TERMINAL file shape. On
+ * macOS each graph's restore_selected record and replacement evidence are
+ * read before any graph is opened, and inside the transaction's effect
+ * every graph's replacement evidence is compared on a fresh descriptor
+ * after the shapes, before the lease and runtimes are checked again (ADR
+ * 0006). */
 wyrelog_error_t wyl_fact_offline_restore_tenant_promote_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
