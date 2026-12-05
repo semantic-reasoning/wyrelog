@@ -35,10 +35,12 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_replacements_run
  * successful scoped finalize or promote result is followed by an exact
  * journal reload. A handoff failure leaves the published stores in place
  * and the graph runtime closed so a retry can finish without republishing
- * files. On macOS, where promotion is not ported, it finalizes every graph
- * by ADR 0006 evidence, the UNKNOWN one first, and then returns
- * promotion's POLICY; a FINALIZE refusal is returned as is, leaving the
- * graphs finalized before it FINALIZED. */
+ * files. On macOS it finalizes every graph by ADR 0006 evidence, the
+ * UNKNOWN one first, and then promotes the vector, which publishes the
+ * journal and makes each graph's record ACTIVE; the v8 terminal proof is
+ * not ported there, so it then returns that proof's POLICY with the
+ * journal published. A FINALIZE or promotion refusal is returned as is;
+ * the graphs finalized before it stay FINALIZED. */
 wyrelog_error_t wyl_fact_offline_restore_tenant_selected_cleanup_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,

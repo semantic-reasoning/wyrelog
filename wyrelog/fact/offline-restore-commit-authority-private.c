@@ -3971,7 +3971,7 @@ tenant_finalize_effect (GBytes *canonical_journal, gpointer user_data)
   return rc;
 }
 #endif
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 
 static wyrelog_error_t
 tenant_promotion_effect (GBytes *canonical_journal, gpointer user_data)
@@ -3980,7 +3980,43 @@ tenant_promotion_effect (GBytes *canonical_journal, gpointer user_data)
   if (!g_bytes_equal (canonical_journal, effect->canonical)
       || effect->journal->graphs->len != effect->binding.graph_count)
     return WYRELOG_E_POLICY;
+#ifdef __APPLE__
+  /* Inside the promoting transaction: the shapes again, then every
+   * graph's replacement evidence compared on a fresh descriptor, then the
+   * lease and every runtime again.  Promotion makes each record's
+   * evidence ACTIVE and cannot be undone, so no byte may change between
+   * a compare and the commit; the compares hold the store's mutexes for a
+   * full read of every main (ADR 0006). */
+  wyrelog_error_t rc = tenant_finalize_shapes (effect, FALSE);
+  for (guint i = 0; rc == WYRELOG_E_OK
+      && i < effect->binding.graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (effect->journal->graphs, i);
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_finalize_darwin_checkpoint
+            ("tenant-promote-darwin-before-compare");
+#endif
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+                (&effect->binding.graphs[i].directory,
+              graph->replacement_provisioning_uuid,
+              &graph->staged_main_identity, graph->logical_bytes,
+              graph->checksum,
+              &effect->binding.graphs[i].darwin_replacement_evidence));
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver
+          (effect->binding.lease, effect->binding.resolver);
+  for (guint i = 0; rc == WYRELOG_E_OK
+      && i < effect->binding.graph_count; i++)
+    rc = check_runtime (effect->binding.runtime,
+            &effect->binding.graphs[i].key);
+  return rc;
+#else
   return tenant_finalize_shapes (effect, FALSE);
+#endif
 }
 #endif
 
@@ -4215,7 +4251,7 @@ wyl_fact_offline_restore_tenant_promote_run
       || runtime == NULL || operation_uuid == NULL || expected_revision == 0
       || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -4273,6 +4309,17 @@ wyl_fact_offline_restore_tenant_promote_run
     else
       graph_count = journal.graphs->len;
   }
+#ifdef __APPLE__
+  /* Every graph's restore_selected record and replacement evidence, read
+   * before any graph is quiesced or opened. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_selected_provenance_load_all (policy, &journal, held,
+            graph_count);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint ("tenant-promote-darwin-loaded");
+#endif
+#endif
   gint64 deadline = 0;
   if (drain_timeout_us > 0) {
     gint64 now = g_get_monotonic_time ();
@@ -4299,6 +4346,14 @@ wyl_fact_offline_restore_tenant_promote_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK) {
+      item->directory.checkpoint = finalize_checkpoint;
+      item->directory.checkpoint_data = finalize_checkpoint_data;
+    }
+#endif
+#endif
   }
   TenantFinalizeEffect effect = {
     .binding = { .lease = lease, .resolver = &resolver,
@@ -4306,8 +4361,20 @@ wyl_fact_offline_restore_tenant_promote_run
                  .graph_count = graph_count },
     .journal = &journal, .canonical = canonical,
   };
+#ifdef __APPLE__
+  /* Before the transaction the shapes only: every main is read once, by
+   * the compare inside the effect. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_shapes (&effect, FALSE);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint
+          ("tenant-promote-darwin-before-transaction");
+#endif
+#else
   if (rc == WYRELOG_E_OK)
     rc = tenant_promotion_effect (canonical, &effect);
+#endif
   WylPolicyOfflineRestoreStoreResult result =
       WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
   if (rc == WYRELOG_E_OK)
@@ -4327,6 +4394,9 @@ wyl_fact_offline_restore_tenant_promote_run
     g_clear_pointer (&held[i].quiescence,
         wyl_fact_graph_quiescence_token_release);
     wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
   }
   g_free (held);
   wyl_policy_offline_restore_record_free (committed);

@@ -532,8 +532,9 @@ if get_option('enable_fact_store').allowed() and \
   # run there, and 79.6 seconds on the macos-latest CI runner.  The
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
   # macos/tenant/reserve, macos/tenant/companion, macos/tenant/select,
-  # macos/tenant/replacements, macos/tenant/v7, macos/tenant/finalize and
-  # macos/tenant/selected-cleanup cases show as SKIP here.
+  # macos/tenant/replacements, macos/tenant/v7, macos/tenant/finalize,
+  # macos/tenant/selected-cleanup and macos/tenant/promote cases show as
+  # SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -545,7 +546,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/macos/tenant/replacements',
             '-x', '/fact-offline-backup-source/macos/tenant/v7',
             '-x', '/fact-offline-backup-source/macos/tenant/finalize',
-            '-x', '/fact-offline-backup-source/macos/tenant/selected-cleanup'],
+            '-x', '/fact-offline-backup-source/macos/tenant/selected-cleanup',
+            '-x', '/fact-offline-backup-source/macos/tenant/promote'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -744,13 +746,46 @@ if get_option('enable_fact_store').allowed() and \
   # The macOS tenant selected-cleanup dispatcher (#1303 U6-10), one child
   # component of the first suite above, which excludes it: each case
   # brings both graphs to v7 as the FINALIZE cases do, and then finalizes
-  # both through the dispatcher.  6 cases: 19.7 seconds alone and 61.5
-  # inside the full run on one Apple M2 Max; the macos-latest CI runner
-  # has not measured it yet.
+  # and promotes both through the dispatcher (#1303 U6-11).  6 cases:
+  # 20.4 seconds alone and 52.7 inside the full run on one Apple M2 Max;
+  # the macos-latest CI runner has not measured it yet.
   test('fact-offline-restore-macos-tenant-selected-cleanup',
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/selected-cleanup'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant promotion (#1303 U6-11), one child component of the
+  # first suite above, which excludes it, split by path into three suites:
+  # each case brings both graphs to v7 and finalizes both, as the FINALIZE
+  # cases do, before it promotes.  promote/step, 4 cases: 13.3 seconds
+  # alone and 35.0 inside the full run on one Apple M2 Max; the
+  # macos-latest CI runner has not measured it yet.
+  test('fact-offline-restore-macos-tenant-promote',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/promote/step'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # promote/evidence, 6 cases: 20.2 seconds alone and 46.0 inside the
+  # full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-promote-evidence',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/promote/evidence'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # promote/namespace, 5 cases: 16.6 seconds alone and 36.9 inside the
+  # full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-promote-namespace',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/promote/namespace'],
     protocol : 'tap',
     timeout : 300,
   )
