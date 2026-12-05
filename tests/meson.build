@@ -532,8 +532,8 @@ if get_option('enable_fact_store').allowed() and \
   # run there, and 79.6 seconds on the macos-latest CI runner.  The
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
   # macos/tenant/reserve, macos/tenant/companion, macos/tenant/select,
-  # macos/tenant/replacements, macos/tenant/v7 and macos/tenant/finalize
-  # cases show as SKIP here.
+  # macos/tenant/replacements, macos/tenant/v7, macos/tenant/finalize and
+  # macos/tenant/selected-cleanup cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -544,7 +544,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/macos/tenant/select',
             '-x', '/fact-offline-backup-source/macos/tenant/replacements',
             '-x', '/fact-offline-backup-source/macos/tenant/v7',
-            '-x', '/fact-offline-backup-source/macos/tenant/finalize'],
+            '-x', '/fact-offline-backup-source/macos/tenant/finalize',
+            '-x', '/fact-offline-backup-source/macos/tenant/selected-cleanup'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -737,6 +738,19 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/finalize/namespace'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant selected-cleanup dispatcher (#1303 U6-10), one child
+  # component of the first suite above, which excludes it: each case
+  # brings both graphs to v7 as the FINALIZE cases do, and then finalizes
+  # both through the dispatcher.  6 cases: 19.7 seconds alone and 61.5
+  # inside the full run on one Apple M2 Max; the macos-latest CI runner
+  # has not measured it yet.
+  test('fact-offline-restore-macos-tenant-selected-cleanup',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/selected-cleanup'],
     protocol : 'tap',
     timeout : 300,
   )

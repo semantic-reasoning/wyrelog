@@ -475,6 +475,12 @@
 /fact-offline-backup-source/macos/tenant/select/step/crash-before-compare
 /fact-offline-backup-source/macos/tenant/select/step/crash-in-effect
 /fact-offline-backup-source/macos/tenant/select/step/lost-response
+/fact-offline-backup-source/macos/tenant/selected-cleanup/from-finalized-one
+/fact-offline-backup-source/macos/tenant/selected-cleanup/from-selected
+/fact-offline-backup-source/macos/tenant/selected-cleanup/lost-complete
+/fact-offline-backup-source/macos/tenant/selected-cleanup/stale-revision
+/fact-offline-backup-source/macos/tenant/selected-cleanup/unknown-first
+/fact-offline-backup-source/macos/tenant/selected-cleanup/wedged-sibling
 /fact-offline-backup-source/macos/tenant/v5/dispatch/deadline
 /fact-offline-backup-source/macos/tenant/v5/dispatch/full
 /fact-offline-backup-source/macos/tenant/v5/dispatch/mixed/published

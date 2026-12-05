@@ -30,11 +30,15 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_replacements_run
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed);
 
-/* Resume a durable v7 selected vector through exact v8 publication and then
- * the normal per-graph unseal/replay lifecycle. Each successful scoped
- * finalize or promote result is followed by an exact journal reload. A
- * handoff failure leaves the published stores in place and the graph runtime
- * closed so a retry can finish without republishing files. */
+/* On Linux, resume a durable v7 selected vector through exact v8
+ * publication and then the normal per-graph unseal/replay lifecycle. Each
+ * successful scoped finalize or promote result is followed by an exact
+ * journal reload. A handoff failure leaves the published stores in place
+ * and the graph runtime closed so a retry can finish without republishing
+ * files. On macOS, where promotion is not ported, it finalizes every graph
+ * by ADR 0006 evidence, the UNKNOWN one first, and then returns
+ * promotion's POLICY; a FINALIZE refusal is returned as is, leaving the
+ * graphs finalized before it FINALIZED. */
 wyrelog_error_t wyl_fact_offline_restore_tenant_selected_cleanup_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
