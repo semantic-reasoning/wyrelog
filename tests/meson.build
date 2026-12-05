@@ -711,7 +711,7 @@ if get_option('enable_fact_store').allowed() and \
     protocol : 'tap',
     timeout : 300,
   )
-  # finalize/recovery, 4 cases: 13.2 seconds alone and 52.4 inside the
+  # finalize/recovery, 5 cases: 19.4 seconds alone and 68.2 inside the
   # full run on one Apple M2 Max; the macos-latest CI runner has not
   # measured it yet.
   test('fact-offline-restore-macos-tenant-finalize-recovery',
@@ -721,7 +721,7 @@ if get_option('enable_fact_store').allowed() and \
     protocol : 'tap',
     timeout : 300,
   )
-  # finalize/evidence, 6 cases: 19.9 seconds alone and 70.1 inside the
+  # finalize/evidence, 7 cases: 26.0 seconds alone and 88.8 inside the
   # full run on one Apple M2 Max; the macos-latest CI runner has not
   # measured it yet.
   test('fact-offline-restore-macos-tenant-finalize-evidence',

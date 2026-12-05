@@ -23792,6 +23792,36 @@ test_tenant_finalize_macos (gconstpointer data)
     control_graph = "zeta";
     control_revision = s + 2;
     control_after = s + 4;
+  } else if (g_str_equal (mode, "replacements-after-begin")) {
+    /* alpha begun (S+1): the replacements dispatcher at S answers BUSY
+     * from its reload, and at S+1 hands the v7 journal to the v7 proof,
+     * which answers POLICY; neither writes. */
+    WylFactOfflineRestoreJournal journal = { 0 };
+    probe.act_at = TENANT_FINALIZE_BEFORE_COMPLETE;
+    probe.action = DARWIN_TENANT_COMPANION_FAIL;
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0,
+        s + 1, WYRELOG_E_IO);
+    probe.act_at = NULL;
+    g_autoptr (GBytes) begun = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &begun), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (journal.version, ==,
+        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_SELECTED_VERSION);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    darwin_tenant_replacements (&fixture, &probe, operation, s,
+        WYRELOG_E_BUSY);
+    g_assert_cmpuint (probe.seen->len, ==, 0);
+    assert_restore_journal_unchanged (fixture.policy, operation, begun,
+        s + 1);
+    darwin_tenant_replacements (&fixture, &probe, operation, s + 1,
+        WYRELOG_E_POLICY);
+    assert_restore_journal_unchanged (fixture.policy, operation, begun,
+        s + 1);
+    g_assert_true (darwin_tenant_rollback_present (&fixture, operation,
+        "alpha"));
+    control_revision = s + 1;
   } else if (g_str_equal (mode, "no-evidence")) {
     /* zeta's row and record both without evidence: refused by the loader
      * before any graph is quiesced. */
@@ -23910,6 +23940,23 @@ test_tenant_finalize_macos (gconstpointer data)
         "alpha"));
     darwin_tenant_selected_force_both (&fixture, "alpha", alpha);
     control_revision = s + 1;
+  } else if (g_str_equal (mode, "no-runtime-entry")) {
+    /* A fresh runtime manager holds no entry for either graph, so the v7
+     * quiesce runs the store's v7 proof before it opens any graph:
+     * alpha's record alone diverged is refused there, after the loader
+     * and before any shape or compare. */
+    g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
+            alpha_replacement, 48);
+    g_clear_pointer (&fixture.runtime, wyl_fact_graph_runtime_manager_unref);
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_new (&fixture.runtime),
+        ==, WYRELOG_E_OK);
+    darwin_tenant_selected_force (&fixture, "alpha", alpha_bad);
+    darwin_tenant_finalize (&fixture, &probe, operation, "alpha", s, 0, s,
+        WYRELOG_E_POLICY);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_FINALIZE_LOADED), ==, 1);
+    g_assert_cmpuint (probe.seen->len, ==, 1);
+    darwin_tenant_selected_force (&fixture, "alpha", alpha);
   } else if (g_str_equal (mode, "substituted-main")) {
     /* zeta's main substituted: refused by zeta's shape, before the target
      * is compared. */
@@ -33493,6 +33540,9 @@ main (int argc, char **argv)
     ("/fact-offline-backup-source/macos/tenant/finalize/recovery/sibling-pending",
       "sibling-pending", test_tenant_finalize_macos);
   g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/recovery/replacements-after-begin",
+      "replacements-after-begin", test_tenant_finalize_macos);
+  g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/finalize/evidence/no-evidence",
       "no-evidence", test_tenant_finalize_macos);
   g_test_add_data_func
@@ -33510,6 +33560,9 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/finalize/evidence/row-diverged",
       "row-diverged", test_tenant_finalize_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/finalize/evidence/no-runtime-entry",
+      "no-runtime-entry", test_tenant_finalize_macos);
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/finalize/namespace/substituted-main",
       "substituted-main", test_tenant_finalize_macos);

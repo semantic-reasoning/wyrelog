@@ -411,12 +411,21 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
     (E_TENANT_SELECTED_CLEANUP_RUN_DIRECT).
   - UNKNOWN_FIRST: exactly one
     ``if (selected == NULL || (unknown && !selected_unknown))``, so an
-    UNKNOWN graph is finished before any fresh one is begun
+    UNKNOWN graph is finished before any fresh one is begun, and its body
+    is exactly ``{ selected = graph; selected_unknown = unknown; }``, so
+    a later UNKNOWN graph does not displace the first
     (E_TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST).
   - NO_RETRY (E_TENANT_SELECTED_CLEANUP_RUN_NO_RETRY): check_rc_pins with
     the pins named TENANT_SELECTED_CLEANUP_RUN_*.  Its jump pin holds the
     graph loop's one continue, past a FINALIZED graph, and its two
-    breaks, each after rc is set to POLICY.
+    breaks.  The rc and jump pins are separate sequences, so they do not
+    order statements under the same heads; a separate clause requires
+    ``rc = WYRELOG_E_POLICY; break;`` exactly twice, so each break
+    leaves with rc set.
+  - LIMIT: exactly one ``steps++``, the round's last statement, right
+    after ``revision = result.revision;``, so a step counts towards the
+    N + 1 limit once and only after its result is checked
+    (E_TENANT_SELECTED_CLEANUP_RUN_LIMIT).
   - On macOS its last step, promotion, answers POLICY, so it stops there
     with every graph FINALIZED.  Promotion's refusal there is
     E_TENANT_FINALIZE_FENCE's (check_tenant_finalize_rules).
@@ -2575,6 +2584,17 @@ TENANT_SELECTED_CLEANUP_RUN_STEPS = (
 # An UNKNOWN graph is selected before any fresh one.
 TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST = (
     "if(selected==NULL||(unknown&&!selected_unknown))")
+# What that head selects: the graph and whether it is UNKNOWN, so a later
+# UNKNOWN graph does not displace the first (#1303 U6-11).
+TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_KEPT = (
+    "{selected=graph;selected_unknown=unknown;}")
+# Each graph-loop refusal sets rc before it leaves the loop.  The rc and
+# jump pins read the two apart, so only this pin sees them swapped
+# (#1303 U6-10 C4 F6).
+TENANT_SELECTED_CLEANUP_RUN_REFUSAL_BREAK = "rc=WYRELOG_E_POLICY;break;"
+# The round's last statements: a step counts towards the limit only after
+# its result is checked, and exactly once.
+TENANT_SELECTED_CLEANUP_RUN_STEP_COUNT = "revision=result.revision;steps++;}"
 # Every call of the offline-restore family: a dispatcher may name only its
 # own steps and the journal helpers of it (#1303 U6-10 C3).
 TENANT_RUN_CALL = re.compile(
@@ -3254,6 +3274,28 @@ def check_tenant_resume_rules(source: str) -> None:
             f"E_TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST: {name} must"
             " select an UNKNOWN graph before any fresh one, by exactly one"
             f" {TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST}"
+        )
+    if flat(shared).count(TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST
+                          + TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_KEPT) != 1:
+        raise ContractError(
+            f"E_TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST: {name} must"
+            " keep what it selects, by exactly one"
+            f" {TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST}"
+            f" {TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_KEPT}"
+        )
+    if flat(shared).count(TENANT_SELECTED_CLEANUP_RUN_REFUSAL_BREAK) != 2:
+        raise ContractError(
+            f"E_TENANT_SELECTED_CLEANUP_RUN_NO_RETRY: {name} must set rc to"
+            " POLICY before each of the graph loop's two breaks, as"
+            f" {TENANT_SELECTED_CLEANUP_RUN_REFUSAL_BREAK} twice"
+        )
+    if (flat(shared).count("steps++") != 1
+            or flat(shared).count(TENANT_SELECTED_CLEANUP_RUN_STEP_COUNT)
+            != 1):
+        raise ContractError(
+            f"E_TENANT_SELECTED_CLEANUP_RUN_LIMIT: {name} must count a step"
+            " once, after its result is checked, as exactly one"
+            f" {TENANT_SELECTED_CLEANUP_RUN_STEP_COUNT}"
         )
     check_rc_pins(
         f"E_TENANT_SELECTED_CLEANUP_RUN_NO_RETRY: {name}", shared,
@@ -15796,6 +15838,42 @@ RESUME_MUTANTS = (
      cleanup_replaced("(unknown && !selected_unknown)",
                       "(!unknown && selected_unknown)"),
      "E_TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST"),
+    # Only the pins of #1303 U6-11 C1 see these: no head, rc write, return
+    # or jump moves.
+    ("tenant selected cleanup: the selected graph's UNKNOWN not kept", TV5,
+     cleanup_replaced("        selected_unknown = unknown;\n", ""),
+     "E_TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST"),
+    ("tenant selected cleanup: an unproven graph left before rc is set",
+     TV5, cleanup_replaced(
+         "        rc = WYRELOG_E_POLICY;\n        break;\n      }\n"
+         "      if (finalized)",
+         "        break;\n        rc = WYRELOG_E_POLICY;\n      }\n"
+         "      if (finalized)"),
+     "E_TENANT_SELECTED_CLEANUP_RUN_NO_RETRY"),
+    ("tenant selected cleanup: an unready graph left before rc is set",
+     TV5, cleanup_replaced(
+         "        rc = WYRELOG_E_POLICY;\n        break;\n      }\n"
+         "      if (selected == NULL",
+         "        break;\n        rc = WYRELOG_E_POLICY;\n      }\n"
+         "      if (selected == NULL"),
+     "E_TENANT_SELECTED_CLEANUP_RUN_NO_RETRY"),
+    ("tenant selected cleanup: a step not counted", TV5,
+     cleanup_replaced("    steps++;\n", ""),
+     "E_TENANT_SELECTED_CLEANUP_RUN_LIMIT"),
+    ("tenant selected cleanup: a step counted twice", TV5,
+     cleanup_replaced("    steps++;\n", "    steps++;\n    steps++;\n"),
+     "E_TENANT_SELECTED_CLEANUP_RUN_LIMIT"),
+    ("tenant selected cleanup: a step also counted per graph", TV5,
+     cleanup_replaced("      if (finalized)\n",
+                      "      steps++;\n      if (finalized)\n"),
+     "E_TENANT_SELECTED_CLEANUP_RUN_LIMIT"),
+    ("tenant selected cleanup: a step counted before its result is"
+     " checked", TV5,
+     lambda text: cleanup_replaced(
+         "    if (result.version !=\n",
+         "    steps++;\n    if (result.version !=\n")(
+             cleanup_replaced("    steps++;\n", "")(text)),
+     "E_TENANT_SELECTED_CLEANUP_RUN_LIMIT"),
     ("tenant selected cleanup: a FINALIZE refusal swallowed", TV5,
      cleanup_replaced(
          "    if (result.version !=\n",
