@@ -873,18 +873,37 @@ test_provisioned_restore_witness_evidence (void)
         (witness, &f.graph), ==, WYRELOG_E_OK);
   wyl_fact_graph_provisioned_restore_witness_free (witness);
 
-  /* The legacy provisioning stage name must stay absent on Darwin. */
-  witness_create_extra_file (&f, f.legacy_stage, 0600);
-  assert_witness_open_refused (&f, &f.evidence, &f.old_main,
-      WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, WYRELOG_E_POLICY);
-  g_assert_cmpint (unlinkat (f.graph.graph_fd, f.legacy_stage, 0), ==, 0);
+  g_autofree gchar *foreign_name = g_strdup_printf ("provision-%s.sqlite",
+          witness_other_operation_uuid);
+  const gchar *provision_names[] = { f.legacy_stage, foreign_name };
+  for (guint i = 0; i < G_N_ELEMENTS (provision_names); i++) {
+    const gchar *name = provision_names[i];
+    witness = witness_open_ready (&f);
+    witness_create_extra_file (&f, name, 0600);
+    assert_witness_open_refused (&f, &f.evidence, &f.old_main,
+        WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, WYRELOG_E_POLICY);
+    g_assert_cmpint (wyl_fact_graph_provisioned_restore_witness_revalidate
+          (witness, &f.graph), ==, WYRELOG_E_POLICY);
+    g_assert_cmpint (unlinkat (f.graph.graph_fd, name, 0), ==, 0);
+    g_assert_cmpint (wyl_fact_graph_provisioned_restore_witness_revalidate
+          (witness, &f.graph), ==, WYRELOG_E_OK);
+    wyl_fact_graph_provisioned_restore_witness_free (witness);
+  }
+
+  /* The exact ACTIVE name lookup also covers aliases on case-insensitive
+   * volumes. Check what this fixture's filesystem resolves. */
   witness = witness_open_ready (&f);
-  witness_create_extra_file (&f, f.legacy_stage, 0600);
+  g_autofree gchar *case_alias = g_ascii_strup (f.legacy_stage, -1);
+  witness_create_extra_file (&f, case_alias, 0600);
+  struct stat alias = { 0 };
+  gboolean aliases_active = fstatat (f.graph.graph_fd, f.legacy_stage, &alias,
+          AT_SYMLINK_NOFOLLOW) == 0;
+  if (!aliases_active)
+    g_assert_cmpint (errno, ==, ENOENT);
   g_assert_cmpint (wyl_fact_graph_provisioned_restore_witness_revalidate
-        (witness, &f.graph), ==, WYRELOG_E_POLICY);
-  g_assert_cmpint (unlinkat (f.graph.graph_fd, f.legacy_stage, 0), ==, 0);
-  g_assert_cmpint (wyl_fact_graph_provisioned_restore_witness_revalidate
-        (witness, &f.graph), ==, WYRELOG_E_OK);
+        (witness, &f.graph), ==,
+      aliases_active ? WYRELOG_E_POLICY : WYRELOG_E_OK);
+  g_assert_cmpint (unlinkat (f.graph.graph_fd, case_alias, 0), ==, 0);
   wyl_fact_graph_provisioned_restore_witness_free (witness);
 
   /* Mode: 0644 is refused at open and after open.  An owner mismatch is not
@@ -2123,16 +2142,13 @@ shape_witness_open (ShapeFixture *s)
   return rc;
 }
 
-/* A legacy name and which proof refuses it: the witness alone, or the
- * closed inventory after the witness has accepted the namespace. */
+/* The witness and the published shape both refuse provisioning entries. */
 static void
-assert_shape_refuses_legacy (ShapeFixture *s, const gchar *name,
-    gboolean witness_refuses)
+assert_shape_refuses_legacy (ShapeFixture *s, const gchar *name)
 {
   g_test_message ("legacy name %s", name);
   shape_write (s, name, "x", 1, 0600);
-  g_assert_cmpint (shape_witness_open (s), ==,
-      witness_refuses ? WYRELOG_E_POLICY : WYRELOG_E_OK);
+  g_assert_cmpint (shape_witness_open (s), ==, WYRELOG_E_POLICY);
   assert_shape (s, WYRELOG_E_POLICY);
   replacement_unlink (&s->fixture, name);
   g_assert_cmpint (shape_witness_open (s), ==, WYRELOG_E_OK);
@@ -2150,17 +2166,15 @@ test_restore_darwin_unreserved_post_publish_shape (void)
   ReplacementFixture *f = &s.fixture;
   shape_suite (&s);
 
-  /* The old operation's legacy name is the witness's refusal; any other
-   * provision-*.sqlite, the would-be replacement's among them, is the
-   * inventory's. */
+  /* The witness refuses the old, foreign and would-be replacement names. */
   g_autofree gchar *old_legacy = g_strdup_printf ("provision-%s.sqlite",
           operation_uuid);
   /* A canonical UUID no fixture provisions or reserves. */
   static const gchar foreign[] =
       "provision-01890f47-3c4b-7cc2-b8c4-dc0c0c07054e.sqlite";
-  assert_shape_refuses_legacy (&s, old_legacy, TRUE);
-  assert_shape_refuses_legacy (&s, foreign, FALSE);
-  assert_shape_refuses_legacy (&s, f->legacy, FALSE);
+  assert_shape_refuses_legacy (&s, old_legacy);
+  assert_shape_refuses_legacy (&s, foreign);
+  assert_shape_refuses_legacy (&s, f->legacy);
 
   /* The old provisioning UUID still derives the witness's legacy name:
    * absent or non-canonical is INVALID.  That every INVALID precedes the

@@ -209,7 +209,9 @@ so the restore witness holds a descriptor on `facts.duckdb` opened through
 the validated graph chain and, on every revalidation, compares the
 descriptor-derived evidence with the provisioning evidence together with the
 journal-pinned device and inode, mode, owner, link count one and the absence
-of the legacy stage name.
+of any `provision-*.sqlite` directory entry. The witness also checks the
+exact `ACTIVE` operation's basename by lookup so an alias on a
+case-insensitive volume is refused.
 
 Before `RETAIN` the witness holds `facts.duckdb`. After it, the witness holds
 the old main at the restore operation's rollback name,
@@ -220,8 +222,8 @@ one link, so while it is at the rollback name it is at no other name, and a
 second link anywhere refuses the witness. Identity is compared through a held
 descriptor, whose volume, graph and artifact evidence a rename cannot change.
 Every revalidation runs the descriptor evidence, device, inode, mode, owner
-and legacy-stage checks twice, and requires `facts.duckdb` to be absent or a
-different one-link regular file with mode 0600 and the effective owner. The
+and provisioning-name checks twice, and requires `facts.duckdb` to be absent
+or a different one-link regular file with mode 0600 and the effective owner. The
 inequality with the old object is load-bearing: a rename of the rollback name
 onto `facts.duckdb` between the two name lookups keeps one link, and within a
 pass only that comparison refuses it.
@@ -462,10 +464,11 @@ reaches that compare; the guard pins it by its text only. Every graph of
 the tenant, not only the one being bound, is then proved at `READY_MAIN`
 through the restore witness by its own record's evidence (see "Restore
 witness"), with its stage re-verified. A substituted, hard-linked or
-symlinked main, a main with mode 0644, an unknown entry or the legacy
-companion name beside it, or a changed stage, in any graph, refuses the
-bind with the journal byte-identical. As on Linux, each bind re-reads every
-graph's stage.
+symlinked main, a main with mode 0644, a stray inventory entry or a
+changed stage in any graph refuses the bind with the journal
+byte-identical. The witness also refuses every `provision-*.sqlite` entry,
+including one whose UUID differs from that graph's `ACTIVE` operation.
+As on Linux, each bind re-reads every graph's stage.
 
 Bind-all still refuses on macOS, so the daemon still answers a tenant
 commit with 403 and the journal byte-identical. A `TENANT_BOUND` journal
@@ -649,10 +652,10 @@ a file at the empty main name by the transition's classification as a
 foreign main, so the no-replace rename is never reached, and a record
 without evidence by the pre-read. For a published graph, the selected one
 at `SYNC_PUBLISH_DIR` or a sibling at its `PUBLISH`: a substituted main
-and any unknown entry (a sidecar, a recreated stage, another operation's
-provisioning name) by the closed inventory; the old operation's own
-legacy name, a missing or substituted rollback object and evidence naming
-another volume by the witness inside the shape. A damage made after
+and extraneous entries such as a sidecar or a recreated stage are refused
+by the closed inventory. The witness inside the shape refuses provisioning
+names, a missing or substituted rollback object and evidence naming another
+volume. A damage made after
 `BEGIN` is refused by the `COMPLETE` transaction's preflight with the
 attempt kept `UNKNOWN`. A failed rename or flush answers `WYRELOG_E_BUSY`
 with the attempt `UNKNOWN`, and the retry completes it.
@@ -1221,8 +1224,8 @@ without one. The replacement UUID was never part of the proof: the graph
 shape uses it only to refuse a replacement equal to the old operation, and
 the closed inventory admits `facts.duckdb`, the rollback name and the lock
 and nothing else, so every `provision-*.sqlite` name is refused whatever its
-UUID. With no replacement the restore witness refuses the old operation's
-legacy name and the inventory every other one. The graph entry still refuses
+UUID. The restore witness also refuses every such name before the closed
+inventory runs. The graph entry still refuses
 a missing replacement UUID, so its callers' argument check is unchanged, and
 the guard rule `E_DARWIN_UNRESERVED_SHAPE` keeps both entries on that one
 core, so the unreserved entry cannot become a weaker copy of the inventory.
