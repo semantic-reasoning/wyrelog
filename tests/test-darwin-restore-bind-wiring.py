@@ -1069,6 +1069,34 @@ Every rule there fails with E_DARWIN_UNRESERVED_SHAPE.  Which proof refuses
 which name is shown at runtime by
 /fact/macos-object-identity/restore-darwin-unreserved-post-publish-shape.
 
+Published terminal rules (check_published_terminal, from
+check_locator_source), on the same text (#1303 U6-11).  The live graph's
+TERMINAL proof proves the main by its replacement evidence and must not
+pin anything a live graph or a remount changes:
+
+- wyl_fact_graph_restore_darwin_published_terminal_prove and its inventory,
+  darwin_published_inventory, are defined directly inside the true arm of
+  an ``#ifdef __APPLE__``;
+- the entry calls none of darwin_post_publish_inventory, the namespace
+  core, the RETAINED_ROLLBACK witness opener, the three Darwin shape
+  entries or the replacement byte compare;
+- it calls darwin_post_publish_authority, then
+  wyl_fact_graph_darwin_evidence_compare, then the inventory, and
+  darwin_post_publish_authority again after the inventory;
+- its last WYRELOG_E_INVALID precedes its first authority call;
+- neither function names ``st_size`` or ``domain``, so neither a size
+  nor a journal device is compared;
+- the inventory lists exactly the main and the lock, refuses any other or
+  repeated name, and refuses a link count other than one, a mode other
+  than 0600, another owner, a main that is not the held descriptor and a
+  lock with the old main's file ID.
+
+Every rule there fails with E_DARWIN_PUBLISHED_TERMINAL.  The behaviour is
+shown by /fact/macos-object-identity/restore-darwin-published-terminal/*.
+The rules do not see a size or device compare moved into a new helper, or
+wrong arguments to the evidence compare; the grown, device and evidence
+cases cover those.
+
 The five files are read separately, each with E_UNREADABLE on failure, and
 the authority rules run first.
 
@@ -3352,6 +3380,27 @@ SHAPE_AUTHORITY = "darwin_post_publish_authority"
 SHAPE_WITNESS = "wyl_fact_graph_provisioned_restore_witness_open_with_evidence"
 SHAPE_LEGACY = "provisioning_stage_name_from_operation"
 SHAPE_REVALIDATE = "wyl_fact_graph_provisioned_restore_witness_revalidate"
+PUBLISHED_TERMINAL = "wyl_fact_graph_restore_darwin_published_terminal_prove"
+PUBLISHED_INVENTORY = "darwin_published_inventory"
+PUBLISHED_EVIDENCE = "wyl_fact_graph_darwin_evidence_compare"
+PUBLISHED_FORBIDDEN = (
+    SHAPE_INVENTORY, SHAPE_CORE, SHAPE_WITNESS, GRAPH_SHAPE, UNRESERVED_SHAPE,
+    "wyl_fact_graph_restore_darwin_selected_cleanup_shape_open",
+    "wyl_fact_graph_directory_compare_darwin_replacement_evidence",
+)
+PUBLISHED_ALLOWED = (
+    "constgchar*allowed[]={WYL_FACT_ARTIFACT_TRANSITION_FINAL_NAME,"
+    "WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME};"
+)
+PUBLISHED_REFUSALS = (
+    "if(slot==G_N_ELEMENTS(allowed)||seen[slot]){rc=WYRELOG_E_POLICY;break;}",
+    "named.st_nlink!=1",
+    "(named.st_mode&07777)!=0600",
+    "named.st_uid!=geteuid()",
+    "(slot==0&&(named.st_dev!=held_main->st_dev"
+    "||named.st_ino!=held_main->st_ino))",
+    "(slot==1&&(guint64)named.st_ino==old_identity->object)",
+)
 TENANT_BIND_ALL_RUN = (
     "wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run"
 )
@@ -5986,6 +6035,48 @@ def check_locator_source(source: str) -> None:
             f"{code}: {SHAPE_CORE} must refuse every bad argument with"
             f" WYRELOG_E_INVALID before its first {SHAPE_AUTHORITY}"
         )
+    check_published_terminal(source)
+
+
+def check_published_terminal(source: str) -> None:
+    code = "E_DARWIN_PUBLISHED_TERMINAL"
+    entry = check_apple_only(source, PUBLISHED_TERMINAL, code)
+    inventory = check_apple_only(source, PUBLISHED_INVENTORY, code)
+    for forbidden in PUBLISHED_FORBIDDEN:
+        if count_calls(entry, forbidden) != 0:
+            raise ContractError(
+                f"{code}: {PUBLISHED_TERMINAL} must not call {forbidden}"
+            )
+    text = flat(entry)
+    first = text.find(SHAPE_AUTHORITY + "(")
+    evidence = text.find(PUBLISHED_EVIDENCE + "(")
+    listed = text.find(PUBLISHED_INVENTORY + "(")
+    last = text.rfind(SHAPE_AUTHORITY + "(")
+    if not 0 <= first < evidence < listed < last:
+        raise ContractError(
+            f"{code}: {PUBLISHED_TERMINAL} must call {SHAPE_AUTHORITY},"
+            f" {PUBLISHED_EVIDENCE}, {PUBLISHED_INVENTORY} and"
+            f" {SHAPE_AUTHORITY} again, in that order"
+        )
+    if text.rfind("WYRELOG_E_INVALID") > first:
+        raise ContractError(
+            f"{code}: {PUBLISHED_TERMINAL} must refuse every bad argument"
+            f" with WYRELOG_E_INVALID before its first {SHAPE_AUTHORITY}"
+        )
+    if re.search(r"\b(?:st_size|domain)\b", entry + inventory):
+        raise ContractError(
+            f"{code}: {PUBLISHED_TERMINAL} must pin neither a size nor a"
+            " journal device"
+        )
+    listing = flat(inventory)
+    if not listing.startswith("{" + PUBLISHED_ALLOWED) or any(
+            listing.count(refusal) != 1 for refusal in PUBLISHED_REFUSALS):
+        raise ContractError(
+            f"{code}: {PUBLISHED_INVENTORY} must list exactly the main and"
+            " the lock and refuse every other name, a second link, another"
+            " mode or owner, a main other than the held one and the old main"
+            " as the lock"
+        )
 
 
 def read_source(root: Path, name: str) -> str:
@@ -8312,7 +8403,8 @@ wyl_fact_offline_restore_graph_commit_admit_run
 """
 
 
-# The real core and both entries after #1303 U6-4a, inside their Apple arm.
+# The real core and both entries after #1303 U6-4a, inside their Apple arm,
+# and the published terminal proof and its inventory after #1303 U6-11.
 LOCATOR_FIXTURE = """\
 #ifndef G_OS_WIN32
 #ifdef __APPLE__
@@ -8407,6 +8499,142 @@ wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
   return darwin_post_publish_namespace (resolver, directory, lease,
              old_provisioning_uuid, old_evidence, restore_uuid, NULL,
              expected_old_main, expected_new_main, logical_bytes);
+}
+
+/* The live namespace after promotion: `facts.duckdb`, which must still
+ * name the evidence-proved descriptor held_main, and at most the lock, each
+ * one-link 0600 and owned; every other name is refused.  Unlike
+ * darwin_post_publish_inventory it pins no size, as a live main grows, and
+ * no journal device, which a remount may change.  The lock is refused as
+ * the old main by file ID alone: on a volume that passed the capability
+ * gate in the caller's evidence compare, file IDs are not recycled. */
+static wyrelog_error_t
+darwin_published_inventory (WylFactGraphDirectory *directory,
+    const struct stat *held_main,
+    const WylFactArtifactInventoryIdentity *old_identity)
+{
+  const gchar *allowed[] = { WYL_FACT_ARTIFACT_TRANSITION_FINAL_NAME,
+                             WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME };
+  gboolean seen[G_N_ELEMENTS (allowed)] = { FALSE };
+  gint scan_fd = openat (directory->graph_fd, ".",
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (scan_fd < 0)
+    return errno_to_resolver_error (errno);
+  struct stat before = { 0 }, after = { 0 };
+  wyrelog_error_t rc = fstat (scan_fd, &before) == 0
+      ? WYRELOG_E_OK : WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK
+      && !stat_matches (&before, directory->graph_device,
+      directory->graph_inode, TRUE, 0700))
+    rc = WYRELOG_E_POLICY;
+  DIR *scan = NULL;
+  if (rc == WYRELOG_E_OK) {
+    scan = fdopendir (scan_fd);
+    if (scan == NULL)
+      rc = errno_to_resolver_error (errno);
+    else
+      scan_fd = -1;
+  }
+  guint count = 0;
+  while (rc == WYRELOG_E_OK) {
+    errno = 0;
+    struct dirent *entry = readdir (scan);
+    if (entry == NULL) {
+      if (errno != 0)
+        rc = errno_to_resolver_error (errno);
+      break;
+    }
+    if (++count > 4) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+    if (strcmp (entry->d_name, ".") == 0
+        || strcmp (entry->d_name, "..") == 0)
+      continue;
+    guint slot = 0;
+    while (slot < G_N_ELEMENTS (allowed)
+        && strcmp (entry->d_name, allowed[slot]) != 0)
+      slot++;
+    if (slot == G_N_ELEMENTS (allowed) || seen[slot]) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+    seen[slot] = TRUE;
+    struct stat named = { 0 };
+    if (fstatat (directory->graph_fd, allowed[slot], &named,
+        AT_SYMLINK_NOFOLLOW) != 0) {
+      rc = errno == ENOENT ? WYRELOG_E_POLICY : errno_to_resolver_error (errno);
+      break;
+    }
+    if (!S_ISREG (named.st_mode) || named.st_nlink != 1
+        || named.st_uid != geteuid ()
+        || (named.st_mode & 07777) != 0600
+        || (slot == 0 && (named.st_dev != held_main->st_dev
+        || named.st_ino != held_main->st_ino))
+        || (slot == 1 && (guint64) named.st_ino == old_identity->object)) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+  }
+  if (rc == WYRELOG_E_OK && !seen[0])
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK && fstat (directory->graph_fd, &after) != 0)
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK
+      && !restore_inventory_same_stat (&before, &after))
+    rc = WYRELOG_E_POLICY;
+  if (scan != NULL)
+    closedir (scan);
+  if (scan_fd >= 0)
+    close (scan_fd);
+  return rc;
+}
+
+wyrelog_error_t
+wyl_fact_graph_restore_darwin_published_terminal_prove
+  (WylFactGraphResolver *resolver, WylFactGraphDirectory *directory,
+    WylFactRootWriterLease *lease, const gchar *replacement_uuid,
+    const WylFactGraphDarwinOperationEvidence *replacement_evidence,
+    const WylFactArtifactInventoryIdentity *expected_old_main)
+{
+  if (resolver == NULL || directory == NULL || lease == NULL
+      || replacement_evidence == NULL || expected_old_main == NULL
+      || !wyl_fact_graph_darwin_operation_uuid_is_valid (replacement_uuid)
+      || !restore_inventory_identity_valid (expected_old_main)
+      || expected_old_main->object == 0)
+    return WYRELOG_E_INVALID;
+  /* The decode is pure, so evidence for another operation, or malformed, is
+   * refused before any filesystem access; the compare decodes it again. */
+  WylFactGraphDarwinOperationEvidence decoded = { 0 };
+  wyrelog_error_t rc = wyl_fact_graph_darwin_evidence_decode
+        (replacement_evidence->bytes, sizeof replacement_evidence->bytes,
+          replacement_uuid, &decoded);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_authority (resolver, directory, lease);
+  /* Once the namespace is TERMINAL a missing main is a substitution, not an
+   * absence. */
+  gint fd = -1;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_directory_open_file (directory,
+            WYL_FACT_ARTIFACT_TRANSITION_FINAL_NAME, FALSE, &fd);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    rc = WYRELOG_E_POLICY;
+  struct stat held = { 0 };
+  if (rc == WYRELOG_E_OK && fstat (fd, &held) != 0)
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_evidence_compare (directory->graph_fd, fd,
+            replacement_uuid, &decoded);
+  if (rc == WYRELOG_E_OK && directory->checkpoint != NULL)
+    rc = directory->checkpoint ("darwin-published-terminal",
+            directory->checkpoint_data);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_published_inventory (directory, &held, expected_old_main);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_authority (resolver, directory, lease);
+  if (fd >= 0)
+    close (fd);
+  return rc;
 }
 #endif
 #endif
@@ -16514,6 +16742,160 @@ def locator_core_replace(old: str, new: str):
     return transform
 
 
+def locator_published_replace(name: str, old: str, new: str):
+    """Replace ``old`` once inside the definition of ``name`` only, so a
+    mutant applies the same way to the fixture and to the whole file, where
+    darwin_post_publish_inventory holds the same text."""
+    def transform(text: str) -> str:
+        start = re.search(r"\n" + re.escape(name) + r"\s*\(", text).start()
+        end = text.index("\n}\n", start)
+        return text[:start] + text[start:end].replace(old, new, 1) + text[end:]
+    return transform
+
+
+PUBLISHED_ENTRY_DEFINITION = (
+    "wyrelog_error_t\nwyl_fact_graph_restore_darwin_published_terminal_prove\n"
+)
+PUBLISHED_INVENTORY_DEFINITION = (
+    "static wyrelog_error_t\ndarwin_published_inventory ("
+)
+PUBLISHED_FSTAT = (
+    "  if (rc == WYRELOG_E_OK && fstat (fd, &held) != 0)\n"
+    "    rc = WYRELOG_E_IO;\n"
+)
+PUBLISHED_COMPARE = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = wyl_fact_graph_darwin_evidence_compare (directory->graph_fd, fd,"
+    "\n            replacement_uuid, &decoded);\n"
+)
+PUBLISHED_LISTING = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = darwin_published_inventory (directory, &held,"
+    " expected_old_main);\n"
+)
+PUBLISHED_LAST_AUTHORITY = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = darwin_post_publish_authority (resolver, directory, lease);\n"
+    "  if (fd >= 0)"
+)
+
+
+def published_entry(old: str, new: str):
+    return locator_published_replace(
+        "wyl_fact_graph_restore_darwin_published_terminal_prove", old, new)
+
+
+def published_inventory(old: str, new: str):
+    return locator_published_replace("darwin_published_inventory", old, new)
+
+
+PUBLISHED_MUTANTS = (
+    ("published: entry outside the Apple arm", replace(
+        PUBLISHED_ENTRY_DEFINITION, "#else\n" + PUBLISHED_ENTRY_DEFINITION,
+        1), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: inventory outside the Apple arm", lambda text: replace(
+        PUBLISHED_ENTRY_DEFINITION, "#endif\n#ifdef __APPLE__\n"
+        + PUBLISHED_ENTRY_DEFINITION, 1)(replace(
+            PUBLISHED_INVENTORY_DEFINITION, "#else\n"
+            + PUBLISHED_INVENTORY_DEFINITION, 1)(text)),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: size-pinned inventory beside", published_entry(
+        PUBLISHED_LISTING, PUBLISHED_LISTING + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = darwin_post_publish_inventory (directory, NULL, NULL, NULL,"
+        " 0, FALSE);\n"), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: byte compare beside", published_entry(
+        PUBLISHED_COMPARE, PUBLISHED_COMPARE + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_graph_directory_compare_darwin_replacement_evidence"
+        " (directory,\n        replacement_uuid, NULL, 0, NULL, NULL);\n"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: namespace core beside", published_entry(
+        PUBLISHED_COMPARE, PUBLISHED_COMPARE + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = darwin_post_publish_namespace (resolver, directory,\n"
+        "        lease, NULL, NULL, NULL, NULL, NULL, NULL, 0);\n"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: witness opener beside", published_entry(
+        PUBLISHED_COMPARE, PUBLISHED_COMPARE + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc ="
+        " wyl_fact_graph_provisioned_restore_witness_open_with_evidence\n"
+        "        (directory, NULL, NULL, NULL, NULL, 0, NULL);\n"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: graph DUAL shape beside", published_entry(
+        PUBLISHED_COMPARE, PUBLISHED_COMPARE + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_graph_restore_darwin_post_publish_shape_open\n"
+        "        (resolver, directory, lease, NULL, NULL, NULL, NULL, NULL,\n"
+        "        NULL, 0);\n"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: unreserved DUAL shape beside", published_entry(
+        PUBLISHED_COMPARE, PUBLISHED_COMPARE + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc =\n"
+        "      wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open"
+        "\n        (resolver, directory, lease, NULL, NULL, NULL, NULL, NULL,"
+        " 0);\n"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: selected-cleanup shape beside", published_entry(
+        PUBLISHED_COMPARE, PUBLISHED_COMPARE + "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_graph_restore_darwin_selected_cleanup_shape_open\n"
+        "        (resolver, directory, lease, NULL, NULL, NULL, NULL, NULL,\n"
+        "        NULL, 0, NULL);\n"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: evidence compare dropped", published_entry(
+        PUBLISHED_COMPARE, ""), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: inventory dropped", published_entry(
+        PUBLISHED_LISTING, ""), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: second authority dropped", published_entry(
+        PUBLISHED_LAST_AUTHORITY, "  if (fd >= 0)"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: inventory before the compare", published_entry(
+        PUBLISHED_COMPARE + "  if (rc == WYRELOG_E_OK && directory->checkpoint"
+        " != NULL)\n", PUBLISHED_LISTING + PUBLISHED_COMPARE
+        + "  if (rc == WYRELOG_E_OK && directory->checkpoint != NULL)\n"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: INVALID after the authority", published_entry(
+        PUBLISHED_FSTAT, PUBLISHED_FSTAT + "  if (rc == WYRELOG_E_OK"
+        " && expected_old_main->object_width != 0)\n"
+        "    rc = WYRELOG_E_INVALID;\n"), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: size pinned", published_entry(
+        PUBLISHED_FSTAT, PUBLISHED_FSTAT + "  static off_t pinned = -1;\n"
+        "  if (rc == WYRELOG_E_OK && pinned < 0)\n"
+        "    pinned = held.st_size;\n"
+        "  if (rc == WYRELOG_E_OK && held.st_size != pinned)\n"
+        "    rc = WYRELOG_E_POLICY;\n"), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: journal device compared", published_entry(
+        PUBLISHED_FSTAT, PUBLISHED_FSTAT + "  if (rc == WYRELOG_E_OK\n"
+        "      && expected_old_main->domain != (guint64) held.st_dev)\n"
+        "    rc = WYRELOG_E_POLICY;\n"), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: lock by device and inode", published_inventory(
+        "(slot == 1 && (guint64) named.st_ino == old_identity->object)",
+        "(slot == 1 && (guint64) named.st_dev == old_identity->domain\n"
+        "        && (guint64) named.st_ino == old_identity->object)"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: rollback name listed", published_inventory(
+        "WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME };",
+        "WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME, \"facts.duckdb.wal\" };"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: stray name skipped", published_inventory(
+        "    if (slot == G_N_ELEMENTS (allowed) || seen[slot]) {",
+        "    if (slot == G_N_ELEMENTS (allowed))\n      continue;\n"
+        "    if (seen[slot]) {"), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: link count dropped", published_inventory(
+        " || named.st_nlink != 1", ""), "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: mode dropped", published_inventory(
+        "\n        || (named.st_mode & 07777) != 0600", ""),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: owner dropped", published_inventory(
+        "\n        || named.st_uid != geteuid ()", ""),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: main not tied to the held descriptor", published_inventory(
+        "\n        || (slot == 0 && (named.st_dev != held_main->st_dev"
+        "\n        || named.st_ino != held_main->st_ino))", ""),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+    ("published: old main admitted as the lock", published_inventory(
+        "\n        || (slot == 1 && (guint64) named.st_ino"
+        " == old_identity->object)) {", ") {"),
+     "E_DARWIN_PUBLISHED_TERMINAL"),
+)
+
+
 LOCATOR_MUTANTS = (
     ("unreserved: forked inventory with FALSE", replace(
         LOCATOR_UNRESERVED_CALL, LOCATOR_FORKED_INVENTORY, 1),
@@ -16581,7 +16963,7 @@ LOCATOR_MUTANTS = (
         LOCATOR_FIRST_AUTHORITY, LOCATOR_FIRST_AUTHORITY
         + "  if (rc == WYRELOG_E_OK && logical_bytes == 0)\n"
         "    rc = WYRELOG_E_INVALID;\n", 1), "E_DARWIN_UNRESERVED_SHAPE"),
-)
+) + PUBLISHED_MUTANTS
 
 
 def expect_failure(label: str, expected: str, check, source: str) -> None:

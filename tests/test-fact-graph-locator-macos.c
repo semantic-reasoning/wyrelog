@@ -2718,6 +2718,432 @@ test_restore_darwin_selected_cleanup_execute (void)
   }
 }
 
+/* The live graph after promotion (#1303 U6-11): TERMINAL with the main
+ * proved by the replacement evidence through the held directory, at any
+ * size and whatever device the journal recorded for the old main. */
+#define PUBLISHED_TERMINAL_POINT "darwin-published-terminal"
+
+typedef struct
+{
+  ShapeFixture shape;
+  WylFactGraphDarwinOperationEvidence evidence;
+  gchar *outside;
+  guint hits;
+  gboolean substitute;
+} PublishedFixture;
+
+/* TERMINAL: the replacement evidence captured on the published main, then
+ * the rollback name parked outside the graph directory. */
+static void
+published_fixture_init (PublishedFixture *p)
+{
+  shape_fixture_init (&p->shape);
+  ReplacementFixture *f = &p->shape.fixture;
+  g_assert_cmpint (replacement_capture (f, &f->staged, f->logical_bytes,
+      f->checksum, &p->evidence), ==, WYRELOG_E_OK);
+  shape_park (&p->shape, f->rollback);
+  p->outside = g_build_filename (f->root, "published-outside", NULL);
+  p->hits = 0;
+  p->substitute = FALSE;
+}
+
+static void
+published_fixture_clear (PublishedFixture *p)
+{
+  g_clear_pointer (&p->outside, g_free);
+  shape_fixture_clear (&p->shape);
+}
+
+static wyrelog_error_t
+published_prove_with (PublishedFixture *p, WylFactRootWriterLease *lease,
+    const gchar *replacement,
+    const WylFactGraphDarwinOperationEvidence *evidence,
+    const WylFactArtifactInventoryIdentity *old_main)
+{
+  ReplacementFixture *f = &p->shape.fixture;
+  g_ptr_array_set_size (f->seen, 0);
+  guint fds = open_fd_count ();
+  wyrelog_error_t rc = wyl_fact_graph_restore_darwin_published_terminal_prove
+        (&f->resolver, &f->graph, lease, replacement, evidence, old_main);
+  g_assert_cmpuint (open_fd_count (), ==, fds);
+  return rc;
+}
+
+/* The expected code, with no descriptor left behind. */
+static void
+assert_published (PublishedFixture *p, wyrelog_error_t expected)
+{
+  ReplacementFixture *f = &p->shape.fixture;
+  g_assert_cmpint (published_prove_with (p, p->shape.lease, replacement_uuid,
+      &p->evidence, &f->old_main), ==, expected);
+}
+
+/* A name the live namespace must not hold: refused, and accepted again once
+ * it is gone. */
+static void
+assert_published_refuses_name (PublishedFixture *p, const gchar *name)
+{
+  g_test_message ("published: unlisted name %s", name);
+  shape_write (&p->shape, name, "x", 1, 0600);
+  assert_published (p, WYRELOG_E_POLICY);
+  replacement_unlink (&p->shape.fixture, name);
+  assert_published (p, WYRELOG_E_OK);
+}
+
+static void
+test_published_terminal_ok (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  assert_published (&p, WYRELOG_E_OK);
+  g_assert_cmpuint (replacement_seen (f, PUBLISHED_TERMINAL_POINT), ==, 1);
+  assert_published (&p, WYRELOG_E_OK);
+  /* At most the lock beside the main. */
+  shape_write (&p.shape, "facts.duckdb.lock", "", 0, 0600);
+  assert_published (&p, WYRELOG_E_OK);
+  /* A seam failure passes through. */
+  f->act_at = PUBLISHED_TERMINAL_POINT;
+  f->action = REPLACEMENT_FAIL;
+  assert_published (&p, WYRELOG_E_IO);
+  assert_published (&p, WYRELOG_E_OK);
+  /* Read-only: the main kept its object and bytes. */
+  struct stat status;
+  g_assert_cmpint (fstatat (f->graph.graph_fd, "facts.duckdb", &status,
+      AT_SYMLINK_NOFOLLOW), ==, 0);
+  g_assert_cmpuint ((guint64) status.st_ino, ==, f->staged.object);
+  g_assert_cmpuint ((guint64) status.st_size, ==, f->logical_bytes);
+  /* The graph directory swapped at the point: the held descriptor's own
+   * namespace is unchanged, so only the final authority sees it. */
+  f->act_at = PUBLISHED_TERMINAL_POINT;
+  f->action = REPLACEMENT_SWAP_GRAPH;
+  f->hits = 0;
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpuint (f->hits, ==, 1);
+  published_fixture_clear (&p);
+}
+
+/* A live graph grows: bytes appended to the same object are accepted. */
+static void
+test_published_terminal_grown (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  assert_published (&p, WYRELOG_E_OK);
+  replacement_pwrite (f, 0x5a, f->logical_bytes);
+  replacement_pwrite (f, 0xa5, f->logical_bytes + 65536);
+  struct stat status;
+  g_assert_cmpint (fstatat (f->graph.graph_fd, "facts.duckdb", &status,
+      AT_SYMLINK_NOFOLLOW), ==, 0);
+  g_assert_cmpuint ((guint64) status.st_ino, ==, f->staged.object);
+  g_assert_cmpuint ((guint64) status.st_size, ==, f->logical_bytes + 65537);
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* A remount or reboot may change the device the journal recorded: the
+ * proof never compares it, including for the lock. */
+static void
+test_published_terminal_device (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  WylFactArtifactInventoryIdentity shifted_old = f->old_main;
+  shifted_old.domain ^= 1;
+  g_assert_cmpint (published_prove_with (&p, p.shape.lease, replacement_uuid,
+      &p.evidence, &shifted_old), ==, WYRELOG_E_OK);
+  shape_write (&p.shape, "facts.duckdb.lock", "", 0, 0600);
+  g_assert_cmpint (published_prove_with (&p, p.shape.lease, replacement_uuid,
+      &p.evidence, &shifted_old), ==, WYRELOG_E_OK);
+  replacement_unlink (f, "facts.duckdb.lock");
+  /* The old main at the lock name is refused by its file ID alone. */
+  shape_unpark (&p.shape, "facts.duckdb.lock");
+  g_assert_cmpint (published_prove_with (&p, p.shape.lease, replacement_uuid,
+      &p.evidence, &shifted_old), ==, WYRELOG_E_POLICY);
+  shape_park (&p.shape, "facts.duckdb.lock");
+  g_assert_cmpint (published_prove_with (&p, p.shape.lease, replacement_uuid,
+      &p.evidence, &shifted_old), ==, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* The rollback name reappearing, before the proof or at its point. */
+static void
+test_published_terminal_rollback (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  shape_unpark (&p.shape, f->rollback);
+  assert_published (&p, WYRELOG_E_POLICY);
+  shape_park (&p.shape, f->rollback);
+  assert_published (&p, WYRELOG_E_OK);
+  CleanupProbe probe = { 0 };
+  cleanup_probe_start (&probe, &p.shape, PUBLISHED_TERMINAL_POINT,
+      CLEANUP_RESTORE_ROLLBACK);
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpuint (probe.hits, ==, 1);
+  cleanup_probe_stop (&probe, &p.shape);
+  shape_park (&p.shape, f->rollback);
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+static void
+test_published_terminal_stray (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  assert_published (&p, WYRELOG_E_OK);
+  assert_published_refuses_name (&p, "facts.duckdb.wal");
+  /* A WAL appearing at the point is refused by the inventory. */
+  CleanupProbe probe = { 0 };
+  cleanup_probe_start (&probe, &p.shape, PUBLISHED_TERMINAL_POINT,
+      CLEANUP_STRAY);
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpuint (probe.hits, ==, 1);
+  cleanup_probe_stop (&probe, &p.shape);
+  replacement_unlink (&p.shape.fixture, "facts.duckdb.wal");
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* Every other name: an extra file, the restore stage and both provisioning
+ * legacy names. */
+static void
+test_published_terminal_extra (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  g_autofree gchar *stage = g_strdup_printf ("restore-%s.duckdb",
+          witness_restore_uuid);
+  g_autofree gchar *old_legacy = g_strdup_printf ("provision-%s.sqlite",
+          operation_uuid);
+  assert_published (&p, WYRELOG_E_OK);
+  assert_published_refuses_name (&p, "extra");
+  assert_published_refuses_name (&p, stage);
+  assert_published_refuses_name (&p, f->legacy);
+  assert_published_refuses_name (&p, old_legacy);
+  published_fixture_clear (&p);
+}
+
+/* The old main renamed onto the lock name is a one-link 0600 file the
+ * inventory would otherwise admit there. */
+static void
+test_published_terminal_old_lock (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  assert_published (&p, WYRELOG_E_OK);
+  shape_unpark (&p.shape, "facts.duckdb.lock");
+  assert_published (&p, WYRELOG_E_POLICY);
+  shape_park (&p.shape, "facts.duckdb.lock");
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* A second link outside the graph directory, to the main or to the lock:
+ * only the open sees the first and only the inventory the second. */
+static void
+test_published_terminal_links (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  assert_published (&p, WYRELOG_E_OK);
+  g_assert_cmpint (linkat (f->graph.graph_fd, "facts.duckdb", AT_FDCWD,
+      p.outside, 0), ==, 0);
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpint (g_unlink (p.outside), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  shape_write (&p.shape, "facts.duckdb.lock", "", 0, 0600);
+  g_assert_cmpint (linkat (f->graph.graph_fd, "facts.duckdb.lock", AT_FDCWD,
+      p.outside, 0), ==, 0);
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpint (g_unlink (p.outside), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  /* The lock's mode, as the main's. */
+  g_assert_cmpint (fchmodat (f->graph.graph_fd, "facts.duckdb.lock", 0644,
+      AT_SYMLINK_NOFOLLOW), ==, 0);
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpint (fchmodat (f->graph.graph_fd, "facts.duckdb.lock", 0600,
+      AT_SYMLINK_NOFOLLOW), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* At the point, the main leaves the graph directory and, when
+ * p->substitute, a one-link 0600 object of the same bytes on another file
+ * ID takes its name. */
+static wyrelog_error_t
+published_substitute_checkpoint (const gchar *point, gpointer user_data)
+{
+  PublishedFixture *p = user_data;
+  ReplacementFixture *f = &p->shape.fixture;
+  if (g_strcmp0 (point, PUBLISHED_TERMINAL_POINT) != 0 || p->hits++ > 0)
+    return WYRELOG_E_OK;
+  g_assert_cmpint (renameat (f->graph.graph_fd, "facts.duckdb", AT_FDCWD,
+      p->outside), ==, 0);
+  if (p->substitute)
+    g_assert_cmpuint (replacement_write_file (f, "facts.duckdb").object, !=,
+        f->staged.object);
+  return WYRELOG_E_OK;
+}
+
+/* The main absent, or a same-bytes object on another file ID: before the
+ * proof, or at its point, after the evidence compare. */
+static void
+test_published_terminal_substituted (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  g_assert_cmpint (renameat (f->graph.graph_fd, "facts.duckdb", AT_FDCWD,
+      p.outside), ==, 0);
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpuint (replacement_write_file (f, "facts.duckdb").object, !=,
+      f->staged.object);
+  assert_published (&p, WYRELOG_E_POLICY);
+  replacement_unlink (f, "facts.duckdb");
+  g_assert_cmpint (renameat (AT_FDCWD, p.outside, f->graph.graph_fd,
+      "facts.duckdb"), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  /* Swapped after the evidence compare: the name no longer names the
+   * proved descriptor, and nothing else in the namespace changed. */
+  p.hits = 0;
+  p.substitute = TRUE;
+  f->graph.checkpoint = published_substitute_checkpoint;
+  f->graph.checkpoint_data = &p;
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpuint (p.hits, ==, 1);
+  f->graph.checkpoint = replacement_checkpoint;
+  f->graph.checkpoint_data = f;
+  replacement_unlink (f, "facts.duckdb");
+  g_assert_cmpint (renameat (AT_FDCWD, p.outside, f->graph.graph_fd,
+      "facts.duckdb"), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  /* Moved out after the evidence compare, with nothing at its name: the
+   * namespace no longer holds the main. */
+  p.hits = 0;
+  p.substitute = FALSE;
+  f->graph.checkpoint = published_substitute_checkpoint;
+  f->graph.checkpoint_data = &p;
+  assert_published (&p, WYRELOG_E_POLICY);
+  g_assert_cmpuint (p.hits, ==, 1);
+  f->graph.checkpoint = replacement_checkpoint;
+  f->graph.checkpoint_data = f;
+  g_assert_cmpint (renameat (AT_FDCWD, p.outside, f->graph.graph_fd,
+      "facts.duckdb"), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* Evidence naming another volume, or decoding against another operation. */
+static void
+test_published_terminal_evidence (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  WylFactGraphDarwinOperationEvidence flipped = p.evidence;
+  flipped.bytes[24] ^= 0xffu;
+  g_assert_cmpint (published_prove_with (&p, p.shape.lease, replacement_uuid,
+      &flipped, &f->old_main), ==, WYRELOG_E_POLICY);
+  g_assert_cmpint (published_prove_with (&p, p.shape.lease, replacement_uuid,
+      &f->old_evidence, &f->old_main), ==, WYRELOG_E_POLICY);
+  g_assert_cmpint (published_prove_with (&p, p.shape.lease, operation_uuid,
+      &p.evidence, &f->old_main), ==, WYRELOG_E_POLICY);
+  g_assert_cmpuint (replacement_seen (f, PUBLISHED_TERMINAL_POINT), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* Argument shape, refused before any filesystem access. */
+static void
+test_published_terminal_invalid (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  WylFactRootWriterLease *lease = p.shape.lease;
+  g_assert_cmpint (wyl_fact_graph_restore_darwin_published_terminal_prove
+        (NULL, &f->graph, lease, replacement_uuid, &p.evidence,
+      &f->old_main), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_fact_graph_restore_darwin_published_terminal_prove
+        (&f->resolver, NULL, lease, replacement_uuid, &p.evidence,
+      &f->old_main), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (published_prove_with (&p, NULL, replacement_uuid,
+      &p.evidence, &f->old_main), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (published_prove_with (&p, lease, NULL, &p.evidence,
+      &f->old_main), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (published_prove_with (&p, lease,
+      "01890f47-3c4b-4cc2-b8c4-dc0c0c07054a", &p.evidence, &f->old_main), ==,
+      WYRELOG_E_INVALID);
+  g_assert_cmpint (published_prove_with (&p, lease, replacement_uuid, NULL,
+      &f->old_main), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (published_prove_with (&p, lease, replacement_uuid,
+      &p.evidence, NULL), ==, WYRELOG_E_INVALID);
+  WylFactArtifactInventoryIdentity bad = f->old_main;
+  bad.object = 0;
+  g_assert_cmpint (published_prove_with (&p, lease, replacement_uuid,
+      &p.evidence, &bad), ==, WYRELOG_E_INVALID);
+  bad = f->old_main;
+  bad.object_width = 16;
+  g_assert_cmpint (published_prove_with (&p, lease, replacement_uuid,
+      &p.evidence, &bad), ==, WYRELOG_E_INVALID);
+  g_assert_cmpuint (replacement_seen (f, PUBLISHED_TERMINAL_POINT), ==, 0);
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
+/* A lease for another fact root: refused by the first authority check,
+ * before the main is opened or the point is reached. */
+static void
+test_published_terminal_authority (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  gchar *other_root = make_resolver_root ("wyl-macos-published-other-XXXXXX");
+  WylFactRootWriterLease *other = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (other_root, &other),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (published_prove_with (&p, other, replacement_uuid,
+      &p.evidence, &f->old_main), ==, WYRELOG_E_POLICY);
+  g_assert_cmpuint (replacement_seen (f, PUBLISHED_TERMINAL_POINT), ==, 0);
+  g_clear_pointer (&other, wyl_fact_root_writer_lease_release);
+  remove_tree (other_root);
+  g_free (other_root);
+  assert_published (&p, WYRELOG_E_OK);
+  g_assert_cmpuint (replacement_seen (f, PUBLISHED_TERMINAL_POINT), ==, 1);
+  published_fixture_clear (&p);
+}
+
+/* A FIFO at the lock name is one link, 0600 and owned, but not a regular
+ * file. */
+static void
+test_published_terminal_lock_type (void)
+{
+  PublishedFixture p;
+  published_fixture_init (&p);
+  ReplacementFixture *f = &p.shape.fixture;
+  assert_published (&p, WYRELOG_E_OK);
+  g_assert_cmpint (mkfifoat (f->graph.graph_fd, "facts.duckdb.lock", 0600),
+      ==, 0);
+  struct stat status;
+  g_assert_cmpint (fstatat (f->graph.graph_fd, "facts.duckdb.lock", &status,
+      AT_SYMLINK_NOFOLLOW), ==, 0);
+  g_assert_true (S_ISFIFO (status.st_mode));
+  g_assert_cmpuint (status.st_nlink, ==, 1);
+  g_assert_cmpuint (status.st_mode & 07777, ==, 0600);
+  assert_published (&p, WYRELOG_E_POLICY);
+  replacement_unlink (f, "facts.duckdb.lock");
+  assert_published (&p, WYRELOG_E_OK);
+  published_fixture_clear (&p);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -2772,5 +3198,44 @@ main (int argc, char **argv)
   g_test_add_func (
     "/fact/macos-object-identity/restore-darwin-selected-cleanup-execute",
     test_restore_darwin_selected_cleanup_execute);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/ok",
+    test_published_terminal_ok);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/grown",
+    test_published_terminal_grown);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/device",
+    test_published_terminal_device);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/rollback",
+    test_published_terminal_rollback);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/stray",
+    test_published_terminal_stray);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/extra",
+    test_published_terminal_extra);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/old-lock",
+    test_published_terminal_old_lock);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/links",
+    test_published_terminal_links);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/substituted",
+    test_published_terminal_substituted);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/evidence",
+    test_published_terminal_evidence);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/invalid",
+    test_published_terminal_invalid);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/authority",
+    test_published_terminal_authority);
+  g_test_add_func (
+    "/fact/macos-object-identity/restore-darwin-published-terminal/lock-type",
+    test_published_terminal_lock_type);
   return wyl_test_normalize_exit_status (g_test_run ());
 }
