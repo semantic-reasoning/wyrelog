@@ -363,6 +363,7 @@
 /fact-offline-backup-source/macos/tenant/companion/step/resume-after-evidence
 /fact-offline-backup-source/macos/tenant/finalize/evidence/foreign-evidence
 /fact-offline-backup-source/macos/tenant/finalize/evidence/no-evidence
+/fact-offline-backup-source/macos/tenant/finalize/evidence/no-runtime-entry
 /fact-offline-backup-source/macos/tenant/finalize/evidence/rebuild-mismatch
 /fact-offline-backup-source/macos/tenant/finalize/evidence/row-diverged
 /fact-offline-backup-source/macos/tenant/finalize/evidence/selected-diverged
@@ -376,6 +377,7 @@
 /fact-offline-backup-source/macos/tenant/finalize/recovery/crash-after-unlink
 /fact-offline-backup-source/macos/tenant/finalize/recovery/lost-begin
 /fact-offline-backup-source/macos/tenant/finalize/recovery/lost-complete
+/fact-offline-backup-source/macos/tenant/finalize/recovery/replacements-after-begin
 /fact-offline-backup-source/macos/tenant/finalize/recovery/sibling-pending
 /fact-offline-backup-source/macos/tenant/finalize/step/applied
 /fact-offline-backup-source/macos/tenant/finalize/step/crash-before-compare
