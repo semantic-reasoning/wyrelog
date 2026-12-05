@@ -18560,16 +18560,19 @@ darwin_tenant_damage_at (BackupFixture *fixture, const gchar *operation,
   } else if (g_str_equal (damage, "bad-mode")) {
     g_assert_cmpint (g_chmod (path, restore ? 0600 : 0644), ==, 0);
   } else if (g_str_equal (damage, "stray-sidecar")
-      || g_str_equal (damage, "stray-legacy")) {
-    /* An entry the closed inventory does not know, or the legacy companion
-     * name of the ACTIVE operation, next to the main.  The inventory knows
-     * every canonical provision-<uuid>.sqlite as a policy companion, so a
-     * foreign operation's name is not a stray to it. */
-    g_autofree gchar *active = darwin_active_provisioning (fixture,
-            graph_id, NULL);
-    g_autofree gchar *name = g_str_equal (damage, "stray-legacy")
-      ? g_strdup_printf ("provision-%s.sqlite", active)
-      : g_strdup ("facts.duckdb.stray");
+      || g_str_equal (damage, "stray-legacy")
+      || g_str_equal (damage, "stray-foreign-provision")) {
+    static const gchar foreign_uuid[] = "01890f47-3c4b-7cc2-b8c4-dc0c0c07054e";
+    g_autofree gchar *name = NULL;
+    if (g_str_equal (damage, "stray-sidecar")) {
+      name = g_strdup ("facts.duckdb.stray");
+    } else {
+      g_autofree gchar *active = darwin_active_provisioning (fixture,
+              graph_id, NULL);
+      g_assert_cmpstr (active, !=, foreign_uuid);
+      name = g_strdup_printf ("provision-%s.sqlite",
+              g_str_equal (damage, "stray-legacy") ? active : foreign_uuid);
+    }
     g_autofree gchar *stray = graph_file_path (fixture, graph_id, name);
     if (!restore) {
       g_autoptr (GError) error = NULL;
@@ -18695,6 +18698,34 @@ test_tenant_bind_macos (gconstpointer data)
     g_assert_null (committed.operation_uuid);
     assert_restore_journal_unchanged (fixture.policy, operation,
         bound_journal, revision);
+    if (g_str_equal (mode, "bound")) {
+      /* Exercise the real admission inventory for a fully bound tenant
+       * while the public Mac COMMIT entry point is still closed. */
+      g_autoptr (GBytes) manifest =
+          wyl_fact_offline_backup_bundle_manifest_bytes (bundle);
+      g_autoptr (WylFactOfflineRestoreValidationSession) session = NULL;
+      const gchar *graphs[] = { "alpha", "zeta" };
+      for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+        darwin_tenant_damage (&fixture, operation, graphs[i],
+            "stray-foreign-provision", FALSE, NULL);
+        g_assert_cmpint
+          (wyl_fact_offline_restore_validation_session_new_for_commit_admission
+              (fixture.policy, fixture.root, fixture.runtime, manifest,
+            operation, revision, 0, &session), ==, WYRELOG_E_POLICY);
+        g_assert_null (session);
+        assert_restore_journal_unchanged (fixture.policy, operation,
+            bound_journal, revision);
+        darwin_tenant_damage (&fixture, operation, graphs[i],
+            "stray-foreign-provision", TRUE, NULL);
+      }
+      g_assert_cmpint
+        (wyl_fact_offline_restore_validation_session_new_for_commit_admission
+            (fixture.policy, fixture.root, fixture.runtime, manifest,
+          operation, revision, 0, &session), ==, WYRELOG_E_OK);
+      g_assert_nonnull (session);
+      assert_restore_journal_unchanged (fixture.policy, operation,
+          bound_journal, revision);
+    }
     g_assert_cmpint (wyl_fact_replay_scheduler_shutdown (scheduler), ==,
         WYRELOG_E_OK);
     g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
@@ -20433,11 +20464,8 @@ test_tenant_commit_publish_macos (gconstpointer data)
   } else if (g_str_equal (mode, "strays")) {
     /* After alpha's PUBLISH, each refused by SYNC_PUBLISH_DIR's BEGIN effect
      * through the unreserved shape with the journal byte-identical: a
-     * sidecar, a recreated stage and a foreign operation's provisioning
-     * name by the closed post-publish inventory, darwin_post_publish_
-     * inventory, which knows only the main, the rollback name and the
-     * lock; the old ACTIVE operation's own legacy name earlier, by the
-     * RETAINED_ROLLBACK witness the shape opens first. */
+     * sidecar and a recreated stage by the closed post-publish inventory,
+     * and the provisioning names by the RETAINED_ROLLBACK witness. */
     g_autofree gchar *random = g_uuid_string_random ();
     g_autofree gchar *foreign = g_strdup_printf ("provision-%s.sqlite",
             random);
@@ -20742,9 +20770,8 @@ test_tenant_commit_v5_prove_macos (gconstpointer data)
     g_assert_cmpint (g_rename (parked, rollback), ==, 0);
     darwin_tenant_v5_prove (&fixture, operation, revision, 0, WYRELOG_E_OK);
   } else if (g_str_equal (mode, "strays")) {
-    /* A sidecar, a recreated stage and a foreign operation's provisioning
-     * name, refused by the closed post-publish inventory; the old ACTIVE
-     * operation's own legacy name, by the witness the shape opens first. */
+    /* The closed post-publish inventory refuses a sidecar and a recreated
+     * stage. The witness refuses the provisioning names. */
     g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
             operation);
     g_autofree gchar *random = g_uuid_string_random ();
@@ -21118,9 +21145,8 @@ test_tenant_reserve_macos (gconstpointer data)
         WYRELOG_E_POLICY);
     g_assert_cmpint (g_rename (parked, rollback), ==, 0);
   } else if (g_str_equal (mode, "strays")) {
-    /* A sidecar, a recreated stage and a foreign operation's provisioning
-     * name, refused by the closed post-publish inventory; the old ACTIVE
-     * operation's own legacy name, by the witness the shape opens first. */
+    /* The closed post-publish inventory refuses a sidecar and a recreated
+     * stage. The witness refuses the provisioning names. */
     g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
             operation);
     g_autofree gchar *random = g_uuid_string_random ();
@@ -28811,6 +28837,10 @@ admit_assert_decided (BackupFixture *fixture, const gchar *operation,
  *   admit-decided
  *     admit at 4 | OK, COMMIT at 5 | row reserved at 4; rollback then
  *     refuses with POLICY and the decided journal byte-identical
+ *   admit-foreign-provision
+ *     foreign provisioning file at bind and again at admission | POLICY
+ *     | prepared and bound journals stay byte-identical, respectively.
+ *     After removing the file, each retry succeeds.
  *   admit-lost-response
  *     IO at the proof (the row reserved), then the guarded write's response
  *     lost | IO, then OK at 5 from the store's read-back of the exact
@@ -28893,6 +28923,21 @@ test_graph_commit_admit_macos (gconstpointer data)
   g_assert_cmpuint (committed.revision, ==, 3);
   g_assert_true (((WylFactOfflineRestoreJournalGraph *)
       g_ptr_array_index (committed.graphs, 0))->replay_preflighted);
+  if (g_str_equal (mode, "admit-foreign-provision")) {
+    g_autoptr (GBytes) prepared_journal = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&committed,
+        &prepared_journal), ==, WYRELOG_E_OK);
+    darwin_tenant_damage (&fixture, operation, "zeta",
+        "stray-foreign-provision", FALSE, NULL);
+    g_assert_cmpint (wyl_fact_offline_restore_graph_bind_provisioned_old_run
+          (fixture.policy, fixture.root, fixture.runtime, operation, "zeta", 3,
+        0, &committed), ==, WYRELOG_E_POLICY);
+    g_assert_null (committed.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation,
+        prepared_journal, 3);
+    darwin_tenant_damage (&fixture, operation, "zeta",
+        "stray-foreign-provision", TRUE, NULL);
+  }
   wyl_fact_offline_restore_journal_clear (&committed);
   g_assert_cmpint (wyl_fact_offline_restore_graph_bind_provisioned_old_run
         (fixture.policy, fixture.root, fixture.runtime, operation, "zeta", 3,
@@ -28909,7 +28954,22 @@ test_graph_commit_admit_macos (gconstpointer data)
   g_assert_true (g_file_test (stage, G_FILE_TEST_EXISTS));
   gboolean proof_called = FALSE;
 
-  if (g_str_equal (mode, "admit-decided")) {
+  if (g_str_equal (mode, "admit-foreign-provision")) {
+    darwin_tenant_damage (&fixture, operation, "zeta",
+        "stray-foreign-provision", FALSE, NULL);
+    g_assert_cmpint (admit_run (&fixture, scheduler, bundle, operation, bound,
+        NULL, &committed), ==, WYRELOG_E_POLICY);
+    g_assert_null (committed.operation_uuid);
+    assert_restore_journal_unchanged (fixture.policy, operation,
+        bound_journal, bound);
+    admit_assert_row_absent (fixture.policy, operation);
+    darwin_tenant_damage (&fixture, operation, "zeta",
+        "stray-foreign-provision", TRUE, NULL);
+    g_assert_cmpint (admit_run (&fixture, scheduler, bundle, operation, bound,
+        NULL, &committed), ==, WYRELOG_E_OK);
+    admit_assert_decided (&fixture, operation, bound, &committed);
+    wyl_fact_offline_restore_journal_clear (&committed);
+  } else if (g_str_equal (mode, "admit-decided")) {
     g_assert_cmpint (admit_run (&fixture, scheduler, bundle, operation, bound,
         NULL, &committed), ==, WYRELOG_E_OK);
     admit_assert_decided (&fixture, operation, bound, &committed);
@@ -30806,6 +30866,12 @@ main (int argc, char **argv)
     ("/fact-offline-backup-source/macos/tenant/bind-stray-legacy",
       "stray-legacy", test_tenant_bind_macos);
   g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-stray-foreign-provision",
+      "stray-foreign-provision", test_tenant_bind_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-sibling-stray-foreign-provision",
+      "sibling-stray-foreign-provision", test_tenant_bind_macos);
+  g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/bind-substituted-stage",
       "substituted-stage", test_tenant_bind_macos);
   /* macOS tenant stage sync by evidence (#1303 U6-2); each case skips off
@@ -31777,6 +31843,9 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/commit-admit-decided",
       "admit-decided", test_graph_commit_admit_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/commit-admit-foreign-provision",
+      "admit-foreign-provision", test_graph_commit_admit_macos);
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/commit-admit-lost-response",
       "admit-lost-response", test_graph_commit_admit_macos);

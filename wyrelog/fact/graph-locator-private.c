@@ -2383,9 +2383,55 @@ struct WylFactGraphProvisionedRestoreWitness
 };
 #ifdef __APPLE__
 
+/* Look only at names. Darwin restore never uses a provisioning companion,
+ * and even a foreign or nonregular entry with that name must be refused. */
+static wyrelog_error_t
+darwin_restore_provisioning_names_absent (const WylFactGraphDirectory *directory)
+{
+  /* Open a fresh stream for each pass without sharing the graph fd's cursor. */
+  gint fd = openat (directory->graph_fd, ".",
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return errno_to_resolver_error (errno);
+  DIR *scan = fdopendir (fd);
+  if (scan == NULL) {
+    wyrelog_error_t rc = errno_to_resolver_error (errno);
+    close (fd);
+    return rc;
+  }
+  struct stat before = { 0 }, after = { 0 };
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  if (fstat (fd, &before) != 0)
+    rc = WYRELOG_E_IO;
+  else if (!stat_matches (&before, directory->graph_device,
+      directory->graph_inode, TRUE, 0700))
+    rc = WYRELOG_E_POLICY;
+  while (rc == WYRELOG_E_OK) {
+    errno = 0;
+    struct dirent *entry = readdir (scan);
+    if (entry == NULL) {
+      if (errno != 0)
+        rc = errno_to_resolver_error (errno);
+      break;
+    }
+    if (g_str_has_prefix (entry->d_name, "provision-")
+        && g_str_has_suffix (entry->d_name, ".sqlite")) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+  }
+  if (rc == WYRELOG_E_OK && fstat (fd, &after) != 0)
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK && !restore_inventory_same_stat (&before, &after))
+    rc = WYRELOG_E_POLICY;
+  if (closedir (scan) != 0 && rc == WYRELOG_E_OK)
+    rc = WYRELOG_E_IO;
+  return rc;
+}
+
 /* One pass of the Darwin proof: the held descriptor is still the
- * journal-pinned regular one-link 0600 object owned by this user, the legacy
- * stage name is absent, old_name binds that same object, and the
+ * journal-pinned regular one-link 0600 object owned by this user, the
+ * provisioning names are absent, old_name binds that same object, and the
  * descriptor-derived evidence equals the provisioning evidence.  For
  * RETAINED_ROLLBACK, `facts.duckdb` is absent or a different one-link 0600
  * file this user owns.  The dev/ino inequality there is load-bearing, not a
@@ -2410,6 +2456,10 @@ darwin_restore_witness_pass (WylFactGraphProvisionedRestoreWitness *witness,
     return WYRELOG_E_POLICY;
   if (errno != ENOENT)
     return errno_to_resolver_error (errno);
+  wyrelog_error_t rc = darwin_restore_provisioning_names_absent
+        (&witness->directory);
+  if (rc != WYRELOG_E_OK)
+    return rc;
   if (fstatat (witness->directory.graph_fd, witness->old_name, &named,
       AT_SYMLINK_NOFOLLOW) != 0)
     return errno_to_resolver_error (errno);
@@ -2418,8 +2468,7 @@ darwin_restore_witness_pass (WylFactGraphProvisionedRestoreWitness *witness,
     return WYRELOG_E_POLICY;
   if (witness->slot == WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK) {
     if (directory->checkpoint != NULL) {
-      wyrelog_error_t rc =
-          directory->checkpoint ("darwin-restore-witness-rollback-bound",
+      rc = directory->checkpoint ("darwin-restore-witness-rollback-bound",
               directory->checkpoint_data);
       if (rc != WYRELOG_E_OK)
         return rc;
@@ -3130,8 +3179,8 @@ darwin_post_publish_namespace (WylFactGraphResolver *resolver,
     rc = WYRELOG_E_INVALID;
   if (rc == WYRELOG_E_OK)
     rc = darwin_post_publish_authority (resolver, directory, lease);
-  /* The witness refuses a present old legacy name and accepts an absent
-   * `facts.duckdb`; the inventory requires the new main. */
+  /* The witness refuses provisioning names and checks the rollback
+   * object. The closed inventory also requires the new main. */
   g_autoptr (WylFactGraphProvisionedRestoreWitness) witness = NULL;
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_graph_provisioned_restore_witness_open_with_evidence

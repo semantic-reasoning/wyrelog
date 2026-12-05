@@ -468,12 +468,13 @@ void wyl_fact_graph_provisioned_restore_witness_free
 /* The Darwin restore witness.  A provisioned macOS main has one link, so
  * the proof is the ADR 0006 evidence recorded at provisioning, compared on a
  * held descriptor together with the journal-pinned dev/ino, mode 0600, the
- * caller's uid and the absence of the legacy stage name.  READY_MAIN
- * witnesses `facts.duckdb`.  RETAINED_ROLLBACK witnesses the old main at
- * this restore's operation-derived rollback name, never at a name found by
- * its ID, and requires `facts.duckdb` to be absent or a different one-link
- * 0600 file the caller owns (ADR 0006, "Restore witness").  DUAL_COMPANION
- * is INVALID.  The same caller obligations as the name-only opener apply. */
+ * caller's uid and the absence of provisioning names (`provision-*.sqlite`).
+ * READY_MAIN witnesses `facts.duckdb`.  RETAINED_ROLLBACK witnesses the old
+ * main at this restore's operation-derived rollback name, never at a name
+ * found by its ID, and requires `facts.duckdb` to be absent or a different
+ * one-link 0600 file the caller owns (ADR 0006, "Restore witness").
+ * DUAL_COMPANION is INVALID. The name-only opener's caller obligations
+ * also apply. */
 wyrelog_error_t wyl_fact_graph_provisioned_restore_witness_open_with_evidence
   (WylFactGraphDirectory *directory, const gchar *provisioning_uuid,
     const WylFactGraphDarwinOperationEvidence *expected_evidence,
@@ -533,10 +534,10 @@ wyrelog_error_t wyl_fact_graph_restore_darwin_post_publish_shape_open
  * evidence").  `facts.duckdb` is expected_new_main by device and inode with
  * logical_bytes as its size; the rollback name is expected_old_main, proved
  * by the old ACTIVE record's evidence through the RETAINED_ROLLBACK witness;
- * at most `facts.duckdb.lock` besides them, and nothing else.  With no
- * replacement there is no legacy name to admit: the witness refuses the old
- * operation's, the closed inventory every other `provision-*.sqlite` name
- * and the restore stage.  Read-only; no witness or descriptor escapes.
+ * at most `facts.duckdb.lock` besides them, and nothing else. The witness
+ * refuses every `provision-*.sqlite` entry. The closed inventory also
+ * excludes those entries and the restore stage. No witness or descriptor
+ * escapes this read-only proof.
  * POLICY, NOT_FOUND, BUSY and INVALID are refusals for the caller to map;
  * IO and NOMEM pass through. */
 wyrelog_error_t

@@ -93,6 +93,7 @@
 /fact-offline-backup-source/import/wrong-manifest
 /fact-offline-backup-source/macos/commit-admit-cancelled
 /fact-offline-backup-source/macos/commit-admit-decided
+/fact-offline-backup-source/macos/commit-admit-foreign-provision
 /fact-offline-backup-source/macos/commit-admit-lost-response
 /fact-offline-backup-source/macos/commit-admit-main-substituted
 /fact-offline-backup-source/macos/commit-admit-reserved-abort
@@ -318,8 +319,10 @@
 /fact-offline-backup-source/macos/tenant/bind-restart
 /fact-offline-backup-source/macos/tenant/bind-sibling-bad-mode
 /fact-offline-backup-source/macos/tenant/bind-sibling-missing-evidence
+/fact-offline-backup-source/macos/tenant/bind-sibling-stray-foreign-provision
 /fact-offline-backup-source/macos/tenant/bind-sibling-substituted-main
 /fact-offline-backup-source/macos/tenant/bind-sibling-wrong-evidence
+/fact-offline-backup-source/macos/tenant/bind-stray-foreign-provision
 /fact-offline-backup-source/macos/tenant/bind-stray-legacy
 /fact-offline-backup-source/macos/tenant/bind-stray-sidecar
 /fact-offline-backup-source/macos/tenant/bind-substituted-main
