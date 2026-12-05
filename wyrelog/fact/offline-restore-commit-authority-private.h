@@ -192,8 +192,9 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_select_replacements_run
  * each graph's old evidence is rebuilt from its restore_selected record
  * before any graph is opened; a DUAL graph's old main is proved by it and
  * a TERMINAL graph by its journaled identities. The target's replacement
- * evidence is compared on a fresh descriptor before BEGIN, and the shape
- * is DUAL or TERMINAL (ADR 0006). */
+ * evidence is compared on a fresh descriptor before BEGIN on a fresh
+ * attempt and before COMPLETE on a pending one, and the shape is DUAL or
+ * TERMINAL (ADR 0006). */
 wyrelog_error_t wyl_fact_offline_restore_tenant_finalize_graph_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
