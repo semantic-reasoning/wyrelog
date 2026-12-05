@@ -403,6 +403,8 @@ jobs:
             fact-offline-restore-macos-tenant-promote \
             fact-offline-restore-macos-tenant-promote-evidence \
             fact-offline-restore-macos-tenant-promote-namespace \
+            fact-offline-restore-macos-tenant-v8 \
+            fact-offline-restore-macos-tenant-v8-recovery \
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \

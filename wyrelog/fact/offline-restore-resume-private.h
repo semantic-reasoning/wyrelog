@@ -30,17 +30,21 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_replacements_run
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed);
 
-/* On Linux, resume a durable v7 selected vector through exact v8
- * publication and then the normal per-graph unseal/replay lifecycle. Each
- * successful scoped finalize or promote result is followed by an exact
- * journal reload. A handoff failure leaves the published stores in place
- * and the graph runtime closed so a retry can finish without republishing
- * files. On macOS it finalizes every graph by ADR 0006 evidence, the
- * UNKNOWN one first, and then promotes the vector, which publishes the
- * journal and makes each graph's record ACTIVE; the v8 terminal proof is
- * not ported there, so it then returns that proof's POLICY with the
- * journal published. A FINALIZE or promotion refusal is returned as is;
- * the graphs finalized before it stay FINALIZED. */
+/* Resume a durable v7 selected vector through exact v8 publication and
+ * then the normal per-graph unseal/replay lifecycle, on Linux and on macOS.
+ * Each round reloads the exact journal and policy claim and runs one step:
+ * FINALIZE of one graph, an UNKNOWN one first, until every graph is
+ * FINALIZED, then promotion, which publishes the journal at v8, then the
+ * v8 terminal proof, which proves every live graph again, unseals it and
+ * terminalizes, after which no journal is stored and a later call answers
+ * NOT_FOUND. On macOS each step proves the graphs by ADR 0006 evidence, and
+ * the v8 proof by each graph's ACTIVE record. A FINALIZE or promotion
+ * refusal is returned as is; the graphs finalized before it stay FINALIZED.
+ * Once a step has succeeded the journal has advanced, so the next round's
+ * own reload can answer BUSY or IO with it advanced, and a step's IO can
+ * follow its durable commit: reload the journal to tell. A handoff failure
+ * leaves the published stores in place, so a retry can finish without
+ * republishing files. */
 wyrelog_error_t wyl_fact_offline_restore_tenant_selected_cleanup_run
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,

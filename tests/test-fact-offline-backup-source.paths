@@ -525,6 +525,17 @@
 /fact-offline-backup-source/macos/tenant/v7/selected-diverged
 /fact-offline-backup-source/macos/tenant/v7/shape-busy
 /fact-offline-backup-source/macos/tenant/v7/sibling-artifact
+/fact-offline-backup-source/macos/tenant/v8/recovery/divergence
+/fact-offline-backup-source/macos/tenant/v8/recovery/lost-terminalize
+/fact-offline-backup-source/macos/tenant/v8/recovery/no-runtime-entry
+/fact-offline-backup-source/macos/tenant/v8/recovery/sealed-at-unseal
+/fact-offline-backup-source/macos/tenant/v8/recovery/terminalize-io
+/fact-offline-backup-source/macos/tenant/v8/step/applied
+/fact-offline-backup-source/macos/tenant/v8/step/evidence
+/fact-offline-backup-source/macos/tenant/v8/step/grown-main
+/fact-offline-backup-source/macos/tenant/v8/step/namespace
+/fact-offline-backup-source/macos/tenant/v8/step/wal
+/fact-offline-backup-source/macos/tenant/v8/step/wal-left
 /fact-offline-backup-source/multi-graph-copy
 /fact-offline-backup-source/publication-authority/corrupt
 /fact-offline-backup-source/publication-authority/policy

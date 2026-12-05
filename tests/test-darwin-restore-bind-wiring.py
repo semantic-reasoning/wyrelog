@@ -426,9 +426,8 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
     after ``revision = result.revision;``, so a step counts towards the
     N + 1 limit once and only after its result is checked
     (E_TENANT_SELECTED_CLEANUP_RUN_LIMIT).
-  - On macOS, after promotion, its v8 step answers POLICY, so it stops
-    there with the journal published.  That refusal is E_TENANT_V8_FENCE's
-    (check_tenant_finalize_rules).
+  - On macOS, after promotion, its v8 step proves the restore terminal as
+    on Linux; that step's rules are check_tenant_v8_rules.
 
 - NO_RETRY of both dispatchers (check_rc_pins).  It reads the #else as
   the compiler does, every backslash-newline removed, and each clause has
@@ -520,23 +519,30 @@ the macOS per-graph tenant bind (#1303 U6-1):
   since #1303 U6-9
   wyl_fact_offline_restore_tenant_select_replacements_run, and since
   #1303 U6-10 wyl_fact_offline_restore_tenant_commit_v7_prove_selected and
-  wyl_fact_offline_restore_tenant_finalize_graph_run; each later unit that
-  opens a tenant run adds it), the gate's ``#else``
+  wyl_fact_offline_restore_tenant_finalize_graph_run, and since #1303 U6-11
+  wyl_fact_offline_restore_tenant_promote_run and
+  wyl_fact_offline_restore_tenant_commit_v8_prove_terminal; each later
+  unit that opens a tenant run adds it), the gate's ``#else``
   holds one call of the run's load and one tenant_darwin_graph_clear
   call, both in ``#ifdef __APPLE__`` arms, and the run calls neither the
-  other load nor either per-graph load.  The load is
+  other loads nor any per-graph load.  The load is
   tenant_darwin_provenance_load_all, which reads the ACTIVE records, for
-  every run before selection, and tenant_darwin_selected_provenance_load_all,
+  every run before selection, tenant_darwin_selected_provenance_load_all,
   which reads the restore_selected ones, for the v7 proof, where it must
   also follow the first wyl_policy_store_tenant_restore_reacquire_v7_prove
-  call, and for FINALIZE.  The load precedes every
-  wyl_fact_graph_runtime_manager_quiesce, tenant_commit_v5_quiesce,
-  tenant_commit_v6_quiesce or tenant_commit_v7_quiesce call (at least one
+  call, for FINALIZE and for promotion, and
+  tenant_darwin_active_provenance_load_all, which reads the ACTIVE records
+  of the replacement, for the v8 proof, where it must also follow the
+  first wyl_policy_store_tenant_restore_reacquire_v8_prove call.  The
+  load precedes every wyl_fact_graph_runtime_manager_quiesce,
+  tenant_commit_v5_quiesce, tenant_commit_v6_quiesce,
+  tenant_commit_v7_quiesce or tenant_commit_v8_quiesce call (at least one
   of them present) and the
   first call of each of the run's anchors, all present:
   wyl_fact_artifact_transition_posix_open for the bind and the step,
   wyl_policy_store_open_fact_graph_directory for the completion proof, the
-  reservation, the companion step, selection, the v7 proof and FINALIZE,
+  reservation, the companion step, selection, the v7 proof, FINALIZE,
+  promotion and the v8 proof,
   and for FINALIZE also
   wyl_policy_store_tenant_restore_selected_finalize_step, its own
   transaction anchor; in a
@@ -548,7 +554,9 @@ the macOS per-graph tenant bind (#1303 U6-1):
   which must be present.  So every graph's evidence is read before any
   graph is quiesced or opened and before any transaction.  The clear is a
   statement of its own directly in an unconditional ``for (guint i = 0; i
-  < graph_count; i++)`` loop at the top level of the gate's ``#else``, so
+  < graph_count; i++)`` loop at the top level of the gate's ``#else``, or
+  the v8 proof's ``held != NULL && i < graph_count`` form of it, which
+  skips no held graph since graph_count is 0 while held is NULL, so
   every refusal after the read releases the held evidence
   (E_TENANT_RUN_PROVENANCE_ORDER).
 
@@ -948,10 +956,6 @@ U6-10):
   once, after the first and before the second
   wyl_policy_store_tenant_restore_selected_finalize_step call, each only
   inside ``#ifdef __APPLE__`` arms (E_TENANT_FINALIZE_POINTS);
-- wyl_fact_offline_restore_tenant_commit_v8_prove_terminal keeps an
-  ``#ifndef __linux__`` gate that refuses, so every v8 step stays closed
-  on macOS (E_TENANT_V8_FENCE checks the gate only; its helpers are
-  Linux-only today, so opening the gate alone does not build there);
 - the gate's ``#else``, tenant_finalize_shapes and tenant_finalize_effect,
   without the ``#else`` arms of their ``#ifdef __APPLE__`` blocks, name no
   TENANT_UNPORTED_CALLS member, and no function the run reaches names one
@@ -984,6 +988,47 @@ in place (#1303 U6-11):
   arms of their ``#ifdef __APPLE__`` blocks, name no TENANT_UNPORTED_CALLS
   member, and no function the run reaches names one outside such an arm
   (E_TENANT_PROMOTE_PORTED).
+
+Tenant v8 terminal proof rules (check_tenant_v8_rules), on the authority
+source, for wyl_fact_offline_restore_tenant_commit_v8_prove_terminal,
+opened to macOS in place (#1303 U6-11):
+- its first conditional is the refusing REPLAY_GATE and it reads nothing
+  before it (E_TENANT_V8_GATE);
+- for every graph, after its runtime check, it absorbs the WAL by
+  tenant_v8_absorb_wal and then holds one ``#ifdef __APPLE__`` arm that
+  is exactly ``if (rc == WYRELOG_E_OK) rc = darwin_post_publish_refusal
+  (wyl_fact_graph_restore_darwin_published_terminal_prove (&resolver,
+  &held[i].directory, lease, graph->replacement_provisioning_uuid,
+  &held[i].darwin_replacement_evidence, &graph->expected_main_identity));``,
+  its ``#else`` exactly the Linux selected-cleanup shape and its TERMINAL
+  test, contiguous in the run's flat text; it calls the proof and the
+  absorb once each and the size-pinned replacement compare never, and it
+  calls wyl_policy_store_tenant_restore_reacquire_v8_prove exactly twice,
+  the second after the proof loop (E_TENANT_V8_ARM); the first must
+  precede the evidence load, which E_TENANT_RUN_PROVENANCE_ORDER checks.
+  The proof refuses a WAL beside the main, so the absorb must come first;
+  it pins neither size nor device, so a main the absorb grew passes;
+- tenant_darwin_active_provenance_load is defined directly inside the true
+  arm of an ``#ifdef __APPLE__``, lists the graph's provisioning once and,
+  with no graph I/O, refuses unless it is one record, in two exact
+  statements: the count refusal, then one ``||`` chain of the ACTIVE
+  phase, the replacement operation, the store and evidence of the
+  envelope size, returning WYRELOG_E_POLICY; then it decodes the evidence
+  by one wyl_fact_graph_darwin_evidence_decode against
+  ``graph->replacement_provisioning_uuid`` into
+  ``&held->darwin_replacement_evidence``, clearing the held graph and
+  returning WYRELOG_E_POLICY when that fails.
+  tenant_darwin_active_provenance_load_all is defined the same way and
+  calls it exactly once (E_TENANT_V8_ACTIVE_PROVENANCE).  The run is a
+  TENANT_APPLE_RUNS member with that load, after its first reacquire;
+- tenant-v8-darwin-loaded directly follows the rc-assigning
+  tenant_darwin_active_provenance_load_all call, once, in an ``#ifdef
+  __APPLE__`` arm, and the run passes no other point by
+  tenant_finalize_darwin_checkpoint (E_TENANT_V8_POINTS);
+- the gate's ``#else``, without the ``#else`` arms of its ``#ifdef
+  __APPLE__`` blocks, names no TENANT_UNPORTED_CALLS member, and no
+  function the run reaches names one outside such an arm
+  (E_TENANT_V8_PORTED).
 
 Tenant held-allocation rule (check_tenant_held_alloc), on the authority
 source: every function defined there that calls ``g_try_new0
@@ -2475,6 +2520,7 @@ def check_source(source: str) -> None:
     check_tenant_v7_rules(source)
     check_tenant_finalize_rules(source)
     check_tenant_promote_rules(source)
+    check_tenant_v8_rules(source)
     check_tenant_held_alloc(source)
 
 
@@ -3579,7 +3625,8 @@ TENANT_RETAIN_ARM_OBSERVED = ("&before", "&synced", "&retained")
 TENANT_QUIESCE_CALLS = ("wyl_fact_graph_runtime_manager_quiesce",
                         "tenant_commit_v5_quiesce",
                         "tenant_commit_v6_quiesce",
-                        "tenant_commit_v7_quiesce")
+                        "tenant_commit_v7_quiesce",
+                        "tenant_commit_v8_quiesce")
 TENANT_OPEN_CALL = "wyl_fact_artifact_transition_posix_open"
 TENANT_V5_PROVE = "wyl_fact_offline_restore_tenant_commit_v5_prove_complete"
 TENANT_V5_REACQUIRE = "tenant_commit_v5_prove_reacquire"
@@ -3722,6 +3769,9 @@ TENANT_SELECT_EQUAL = (
 TENANT_SELECTED_PROVENANCE = "tenant_darwin_selected_provenance_load"
 TENANT_SELECTED_PROVENANCE_ALL = "tenant_darwin_selected_provenance_load_all"
 TENANT_V7_REACQUIRE = "wyl_policy_store_tenant_restore_reacquire_v7_prove"
+TENANT_ACTIVE_PROVENANCE = "tenant_darwin_active_provenance_load"
+TENANT_ACTIVE_PROVENANCE_ALL = "tenant_darwin_active_provenance_load_all"
+TENANT_V8_REACQUIRE = "wyl_policy_store_tenant_restore_reacquire_v8_prove"
 # The tenant runs open on macOS that read every graph's evidence before
 # they quiesce or open one, each as (run, anchors, transactional, loader,
 # after): the run calls the one load named, never the other or either
@@ -3729,8 +3779,9 @@ TENANT_V7_REACQUIRE = "wyl_policy_store_tenant_restore_reacquire_v7_prove"
 # ``after``, precede every quiesce, the first call of each anchor and, in
 # a transactional run, the first tenant store _with_effect call, and each
 # of them must be present.  Before selection the load reads the ACTIVE
-# records; from v7 on, when none is left, the restore_selected ones.  Each
-# later unit that opens a run adds it here.
+# records; from v7 on, when none is left, the restore_selected ones; after
+# promotion, at v8, the ACTIVE records of the replacement.  Each later unit
+# that opens a run adds it here.
 TENANT_APPLE_RUNS = (
     (TENANT_BIND_RUN, (TENANT_OPEN_CALL,), True, TENANT_PROVENANCE_ALL, ()),
     (TENANT_STEP_RUN, (TENANT_OPEN_CALL,), True, TENANT_PROVENANCE_ALL, ()),
@@ -3752,6 +3803,9 @@ TENANT_APPLE_RUNS = (
      (OPEN_GRAPH_DIRECTORY,
       "wyl_policy_store_tenant_restore_selected_promote_with_effect"), False,
      TENANT_SELECTED_PROVENANCE_ALL, ()),
+    ("wyl_fact_offline_restore_tenant_commit_v8_prove_terminal",
+     (OPEN_GRAPH_DIRECTORY,), False, TENANT_ACTIVE_PROVENANCE_ALL,
+     (TENANT_V8_REACQUIRE,)),
 )
 TENANT_HELD_ALLOC = re.compile(
     r"(?<![\w])held\s*=\s*g_try_new0\s*\(\s*TenantBindGraph\b")
@@ -3963,7 +4017,9 @@ def check_tenant_run_provenance(source: str, run: str,
     darwin = "\n".join(arm for arm, _ in apple_arms(shared))
     others = [name for name in (TENANT_PROVENANCE_ALL,
                                 TENANT_SELECTED_PROVENANCE_ALL,
-                                TENANT_PROVENANCE, TENANT_SELECTED_PROVENANCE)
+                                TENANT_ACTIVE_PROVENANCE_ALL,
+                                TENANT_PROVENANCE, TENANT_SELECTED_PROVENANCE,
+                                TENANT_ACTIVE_PROVENANCE)
               if name != loader]
     if (count_calls(shared, loader) != 1
             or count_calls(darwin, loader) != 1
@@ -4002,9 +4058,11 @@ def check_tenant_run_provenance(source: str, run: str,
 
 
 TENANT_CLEANUP_FOR = "for (guint i = 0; i < graph_count; i++)"
+# The v8 tail's loop reads ``held != NULL && i < graph_count``: graph_count
+# is 0 whenever held is NULL, so the extra test skips no held graph.
 TENANT_CLEANUP_HEAD = re.compile(
-    r"for\s*\(\s*guint\s+i\s*=\s*0\s*;\s*i\s*<\s*graph_count\s*;"
-    r"\s*i\s*\+\+\s*\)\s*$")
+    r"for\s*\(\s*guint\s+i\s*=\s*0\s*;\s*(?:held\s*!=\s*NULL\s*&&\s*)?"
+    r"i\s*<\s*graph_count\s*;\s*i\s*\+\+\s*\)\s*$")
 
 
 def starts_statement(text: str, at: int) -> bool:
@@ -5681,17 +5739,6 @@ def check_tenant_finalize_rules(source: str) -> None:
             " #ifdef __APPLE__ arms"
         )
 
-    code = "E_TENANT_V8_FENCE"
-    split = gate_arms(function_body(source, TENANT_V8_TAIL), TENANT_V8_TAIL,
-                      code)
-    if (split is None or split[0] != "#ifndef __linux__"
-            or not refuses(split[1])):
-        raise ContractError(
-            f"{code}: {TENANT_V8_TAIL} must keep its refusing #ifndef"
-            " __linux__ gate, so the v8 terminal proof stays closed on"
-            " macOS"
-        )
-
     texts = (shared, shapes, effect)
     if any(count_calls(outside_apple_else(text), call) != 0
            for text in texts for call in TENANT_UNPORTED_CALLS):
@@ -5831,6 +5878,146 @@ def check_tenant_promote_rules(source: str) -> None:
             f"E_TENANT_PROMOTE_PORTED: {TENANT_PROMOTE_RUN} is open on"
             f" macOS, but {', '.join(unported)} still names a call that"
             " does not prove a one-link Darwin main"
+        )
+
+
+TENANT_V8_LOAD_STMT = (
+    "if(rc==WYRELOG_E_OK)rc=" + TENANT_ACTIVE_PROVENANCE_ALL
+    + "(policy,&journal,held,graph_count);")
+TENANT_V8_LOADED = (
+    "if(rc==WYRELOG_E_OK)rc=" + TENANT_FINALIZE_CHECKPOINT
+    + '("tenant-v8-darwin-loaded");')
+# The proof loop's statements from the runtime check on, flat: the WAL
+# absorbed, then the macOS arm, the published terminal proof wrapped in
+# darwin_post_publish_refusal, then its #else, the Linux shape and its
+# TERMINAL test.
+TENANT_V8_RUNTIME = "rc=check_runtime(runtime,&held[i].key);"
+TENANT_V8_ABSORB_STMT = (
+    "if(rc==WYRELOG_E_OK)rc=" + TENANT_V8_ABSORB + "(policy,fact_root,"
+    "journal.tenant_id,graph->graph_id,&held[i].directory);")
+TENANT_V8_PROOF_ARM = (
+    "if(rc==WYRELOG_E_OK)rc=darwin_post_publish_refusal(" + PUBLISHED_TERMINAL
+    + "(&resolver,&held[i].directory,lease,"
+    "graph->replacement_provisioning_uuid,"
+    "&held[i].darwin_replacement_evidence,&graph->expected_main_identity));")
+TENANT_V8_SHAPE_ELSE = (
+    "if(rc==WYRELOG_E_OK)rc=" + LINUX_CLEANUP_SHAPE_CALL
+    + "(&resolver,&held[i].directory,lease,graph->old_provisioning_uuid,"
+    "operation_uuid,graph->replacement_provisioning_uuid,"
+    "&graph->expected_main_identity,&graph->staged_main_identity,&shape);"
+    "if(rc==WYRELOG_E_OK&&shape!="
+    "WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL)rc=WYRELOG_E_POLICY;")
+# The ACTIVE load's one refusal of the record, flat, and its decode.
+TENANT_ACTIVE_PINS = (
+    "if(row->phase!=WYL_POLICY_GRAPH_PROVISIONING_ACTIVE"
+    "||g_strcmp0(row->op_uuid,graph->replacement_provisioning_uuid)!=0"
+    "||g_strcmp0(row->store_uuid,graph->store_uuid)!=0"
+    "||evidence_bytes==NULL"
+    "||evidence_length!=WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)"
+    "returnWYRELOG_E_POLICY;")
+TENANT_ACTIVE_DECODE = (
+    "if(" + DECODE_CALL + "(evidence_bytes,evidence_length,"
+    "graph->replacement_provisioning_uuid,"
+    "&held->darwin_replacement_evidence)!=WYRELOG_E_OK){"
+    + TENANT_CLEAR + "(held);returnWYRELOG_E_POLICY;}")
+
+
+def check_tenant_v8_rules(source: str) -> None:
+    """The tenant v8 terminal proof, opened to macOS in place (#1303
+    U6-11)."""
+    body = function_body(source, TENANT_V8_TAIL)
+    shared = check_refusing_gate(body, TENANT_V8_TAIL, "E_TENANT_V8_GATE")
+    head = body[:re.search(r"^\s*#\s*if", body, re.M).start()]
+    store = STORE_ENTRY.search(head)
+    if store is not None:
+        raise ContractError(
+            f"E_TENANT_V8_GATE: {TENANT_V8_TAIL} calls"
+            f" {store.group(0).rstrip('( ')} before its gate, but off Linux"
+            " and macOS it must refuse before it reads anything"
+        )
+
+    code = "E_TENANT_V8_ARM"
+    text = flat_code(shared)
+    pairs = [(flat_code(arm), flat_code(alt))
+             for arm, alt in apple_arms(shared) if alt.strip()]
+    loop = (TENANT_V8_RUNTIME + TENANT_V8_ABSORB_STMT + TENANT_V8_PROOF_ARM
+            + TENANT_V8_SHAPE_ELSE)
+    reacquired = [match.start() for match in re.finditer(
+        r"(?<![\w])" + TENANT_V8_REACQUIRE + r"\(", text)]
+    if (pairs != [(TENANT_V8_PROOF_ARM, TENANT_V8_SHAPE_ELSE)]
+            or text.count(loop) != 1
+            or count_calls(body, PUBLISHED_TERMINAL) != 1
+            or count_calls(body, TENANT_V8_ABSORB) != 1
+            or count_calls(body, COMPARE_CALL) != 0
+            or len(reacquired) != 2
+            or not text.find(loop) < reacquired[1]):
+        raise ContractError(
+            f"{code}: {TENANT_V8_TAIL} must, for every graph after its"
+            f" runtime check, absorb the WAL by {TENANT_V8_ABSORB} and then"
+            f" hold one #ifdef __APPLE__ arm that is exactly"
+            f" {PUBLISHED_TERMINAL} with the held directory, the lease, the"
+            " replacement, the held replacement evidence and the old main,"
+            " wrapped in darwin_post_publish_refusal, its #else the Linux"
+            f" shape and its TERMINAL test; compare nothing else; and call"
+            f" {TENANT_V8_REACQUIRE} twice, the second after the proof"
+            " loop"
+        )
+
+    code = "E_TENANT_V8_ACTIVE_PROVENANCE"
+    helper = check_apple_only(source, TENANT_ACTIVE_PROVENANCE, code)
+    flat_helper = flat(helper)
+    if (count_calls(helper, PROVISIONING_LIST_CALL) != 1
+            or count_calls(helper, DECODE_CALL) != 1
+            or not 0 <= flat_helper.find(TENANT_SELECTED_COUNT)
+            < flat_helper.find(TENANT_ACTIVE_PINS)
+            < flat_helper.find(TENANT_ACTIVE_DECODE)
+            or any(count_calls(helper, name) != 0 for name in (
+                REBIND_CALL, CAPTURE_CALL, COMPARE_CALL, CLEANUP_SHAPE_CALL,
+                LINUX_CLEANUP_SHAPE_CALL, OPEN_GRAPH_DIRECTORY,
+                PUBLISHED_TERMINAL))):
+        raise ContractError(
+            f"{code}: {TENANT_ACTIVE_PROVENANCE} must list the graph's"
+            " provisioning once and, with no graph I/O, refuse unless it is"
+            " one ACTIVE record of the graph's replacement and store with"
+            " evidence of the envelope size, then decode that evidence"
+            f" against the replacement by one {DECODE_CALL} into the held"
+            " replacement evidence, clearing the held graph and refusing"
+            " when that fails"
+        )
+    load_all = check_apple_only(source, TENANT_ACTIVE_PROVENANCE_ALL, code)
+    if count_calls(load_all, TENANT_ACTIVE_PROVENANCE) != 1:
+        raise ContractError(
+            f"{code}: {TENANT_ACTIVE_PROVENANCE_ALL} must call"
+            f" {TENANT_ACTIVE_PROVENANCE} exactly once"
+        )
+
+    code = "E_TENANT_V8_POINTS"
+    darwin = flat_code("\n".join(arm for arm, _ in apple_arms(shared)))
+    if (text.count(TENANT_V8_LOAD_STMT + TENANT_V8_LOADED) != 1
+            or darwin.count(TENANT_V8_LOADED) != 1
+            or count_calls(body, TENANT_FINALIZE_CHECKPOINT) != 1):
+        raise ContractError(
+            f"{code}: {TENANT_V8_TAIL} must pass tenant-v8-darwin-loaded"
+            f" once, directly after its rc-assigning"
+            f" {TENANT_ACTIVE_PROVENANCE_ALL} call, in an #ifdef __APPLE__"
+            " arm"
+        )
+
+    if any(count_calls(outside_apple_else(shared), call) != 0
+           for call in TENANT_UNPORTED_CALLS):
+        raise ContractError(
+            f"E_TENANT_V8_PORTED: {TENANT_V8_TAIL} names a call that does"
+            " not prove a one-link Darwin main outside the #else of an"
+            " #ifdef __APPLE__"
+        )
+    unported = sorted(name for name in tenant_closure(source, TENANT_V8_TAIL)
+                      - {TENANT_V8_TAIL}
+                      if not tenant_ported(source, name))
+    if unported:
+        raise ContractError(
+            f"E_TENANT_V8_PORTED: {TENANT_V8_TAIL} is open on macOS, but"
+            f" {', '.join(unported)} still names a call that does not prove"
+            " a one-link Darwin main"
         )
 
 
@@ -7228,9 +7415,9 @@ restore_unseal_policy_active (RestoreUnsealContext *context,
 }
 """
 
-# The published tenant tail's unseal loop (#1569), reduced to its gate,
-# that loop and its terminalize, and the real body of its operator-state
-# helper.
+# The published tenant tail, opened to macOS in place (#1303 U6-11), as it
+# stands in the authority source, and the real body of its operator-state
+# helper (#1569).
 TENANT_V8_TAIL_FIXTURE = """\
 wyrelog_error_t
 wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
@@ -7239,11 +7426,185 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed)
 {
-#ifndef __linux__
+  if (out_committed != NULL)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  if (policy == NULL || fact_root == NULL || *fact_root == '\\0'
+      || runtime == NULL || operation_uuid == NULL || *operation_uuid == '\\0'
+      || expected_revision == 0 || expected_revision >= G_MAXINT64
+      || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
-  wyrelog_error_t rc = WYRELOG_E_OK;
+  WylFactRootWriterLease *lease = NULL;
+  WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  WylPolicyOfflineRestoreRecord *expected = NULL;
+  g_autoptr (GBytes) canonical = NULL;
+  TenantBindGraph *held = NULL;
+  guint graph_count = 0;
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root, lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_store_load (policy,
+            operation_uuid, &journal);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
+  if (rc == WYRELOG_E_OK && (journal.revision != expected_revision
+      || expected->revision != expected_revision
+      || !g_bytes_equal (canonical, expected->journal_blob)))
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK
+      && (journal.version != WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION
+      || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+      || !journal.replacement_selected_pending_cleanup
+      || !journal.policy_generation_published
+      || !journal.lifecycle_handoff_complete || journal.graphs == NULL
+      || journal.graphs->len == 0))
+    rc = WYRELOG_E_POLICY;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    if (graph->expected_main_absent || !graph->replay_preflighted
+        || graph->old_provisioning_uuid == NULL
+        || graph->replacement_provisioning_uuid == NULL
+        || graph->transition_state !=
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_FINALIZED
+        || graph->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED
+        || !graph->transition_terminal)
+      rc = WYRELOG_E_POLICY;
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_resolver_open (fact_root, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_tenant_restore_reacquire_v8_prove (policy,
+            expected);
+  if (rc == WYRELOG_E_OK) {
+    held = g_try_new0 (TenantBindGraph, journal.graphs->len);
+    if (held == NULL)
+      rc = WYRELOG_E_NOMEM;
+    else
+      graph_count = journal.graphs->len;
+  }
+#ifdef __APPLE__
+  /* Every graph's ACTIVE record and replacement evidence, read before any
+   * graph is quiesced or opened. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_darwin_active_provenance_load_all (policy, &journal, held,
+            graph_count);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_finalize_darwin_checkpoint ("tenant-v8-darwin-loaded");
+#endif
+#endif
+  gint64 deadline = 0;
+  if (drain_timeout_us > 0) {
+    gint64 now = g_get_monotonic_time ();
+    deadline = drain_timeout_us > G_MAXINT64 - now ? G_MAXINT64 :
+        now + drain_timeout_us;
+  }
+  for (guint i = 0; held != NULL && i < graph_count; i++)
+    held[i].directory = (WylFactGraphDirectory) WYL_FACT_GRAPH_DIRECTORY_INIT;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    TenantBindGraph *item = &held[i];
+    rc = wyl_fact_graph_key_init (&item->key, journal.tenant_id,
+            graph->graph_id);
+    gint64 remaining = drain_timeout_us;
+    if (rc == WYRELOG_E_OK && deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0)
+        rc = WYRELOG_E_BUSY;
+    }
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_commit_v8_quiesce (policy, lease, &resolver, runtime,
+              expected, &item->key, remaining, &item->quiescence);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
+              journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+#ifdef WYL_TEST_HANDLE_SEAMS
+    if (rc == WYRELOG_E_OK) {
+      item->directory.checkpoint = finalize_checkpoint;
+      item->directory.checkpoint_data = finalize_checkpoint_data;
+    }
+#endif
+#endif
+  }
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+#ifndef __APPLE__
+    WylFactGraphRestoreSelectedCleanupShape shape =
+        WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
+#endif
+    rc = check_runtime (runtime, &held[i].key);
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_v8_absorb_wal (policy, fact_root, journal.tenant_id,
+              graph->graph_id, &held[i].directory);
+#ifdef __APPLE__
+    /* The graph is live: its main by the ACTIVE evidence through the held
+     * directory, any size and any device number, and nothing else beside
+     * it but the lock.  The WAL was absorbed above, since the proof
+     * refuses it. */
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_post_publish_refusal
+            (wyl_fact_graph_restore_darwin_published_terminal_prove
+                (&resolver, &held[i].directory, lease,
+              graph->replacement_provisioning_uuid,
+              &held[i].darwin_replacement_evidence,
+              &graph->expected_main_identity));
+#else
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_graph_restore_selected_cleanup_shape_open
+            (&resolver, &held[i].directory, lease,
+              graph->old_provisioning_uuid, operation_uuid,
+              graph->replacement_provisioning_uuid,
+              &graph->expected_main_identity, &graph->staged_main_identity,
+              &shape);
+    if (rc == WYRELOG_E_OK
+        && shape != WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL)
+      rc = WYRELOG_E_POLICY;
+#endif
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_tenant_restore_reacquire_v8_prove (policy,
+            expected);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_decode (canonical, out_committed);
+  for (guint i = 0; held != NULL && i < graph_count; i++) {
+    wyl_fact_graph_directory_clear (&held[i].directory);
+    g_clear_pointer (&held[i].quiescence,
+        wyl_fact_graph_quiescence_token_release);
+    wyl_fact_graph_key_clear (&held[i].key);
+#ifdef __APPLE__
+    tenant_darwin_graph_clear (&held[i]);
+#endif
+  }
+  g_free (held);
+  wyl_fact_graph_resolver_clear (&resolver);
+  g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  /* After the proof and before any graph is reopened: a test seals a graph
+   * here, the window a direct caller that ignores the policy-write
+   * serialization can reach (#1569). */
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-unseal",
+            finalize_checkpoint_data);
+#endif
   for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);
@@ -7253,9 +7614,20 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
       rc = tenant_v8_operator_state (policy, journal.tenant_id,
               graph->graph_id);
   }
+#ifdef WYL_TEST_HANDLE_SEAMS
+  /* After the loop and before terminalize: a test fails the terminalize
+   * once, or moves a graph here, to prove the retry and the recorded state
+   * (#1569). */
+  if (rc == WYRELOG_E_OK && finalize_checkpoint != NULL)
+    rc = finalize_checkpoint ("tenant-v8-before-terminalize",
+            finalize_checkpoint_data);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_offline_restore_commit_terminalize (policy,
             expected);
+  wyl_policy_offline_restore_record_free (expected);
+  if (rc != WYRELOG_E_OK)
+    wyl_fact_offline_restore_journal_clear (out_committed);
   return rc;
 #endif
 }
@@ -11373,6 +11745,68 @@ tenant_darwin_selected_provenance_load_all (wyl_policy_store_t *policy,
 #endif
 """
 
+# The tenant ACTIVE load after promotion (#1303 U6-11), as it stands in
+# the authority source, inside the #ifdef __APPLE__ that encloses it there.
+TENANT_ACTIVE_PROVENANCE_FIXTURE = """\
+#ifdef __APPLE__
+/* After promotion a graph's one provisioning record is ACTIVE under the
+ * journal's replacement operation and carries the evidence it was selected
+ * with: promotion changes only its phase, and the immutable trigger keeps
+ * the evidence it was written with.  That evidence, decoded against the
+ * replacement, names the live main by its volume UUID and file ID, which a
+ * remount or a reboot does not change.  Any other record, missing or short
+ * evidence, or bytes that do not decode against the replacement, are
+ * refused with no graph I/O. */
+static wyrelog_error_t
+tenant_darwin_active_provenance_load (wyl_policy_store_t *policy,
+    const gchar *tenant_id, const WylFactOfflineRestoreJournalGraph *graph,
+    TenantBindGraph *held)
+{
+  g_autoptr (GPtrArray) provisioning = NULL;
+  wyrelog_error_t rc = wyl_policy_store_graph_provisioning_list_for_graph
+        (policy, tenant_id, graph->graph_id, &provisioning);
+  if (rc == WYRELOG_E_OK && provisioning->len != 1)
+    rc = WYRELOG_E_POLICY;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  const WylPolicyGraphProvisioningRecord *row =
+      g_ptr_array_index (provisioning, 0);
+  gsize evidence_length = 0;
+  gconstpointer evidence_bytes = row->darwin_operation_evidence == NULL
+    ? NULL : g_bytes_get_data (row->darwin_operation_evidence,
+          &evidence_length);
+  if (row->phase != WYL_POLICY_GRAPH_PROVISIONING_ACTIVE
+      || g_strcmp0 (row->op_uuid, graph->replacement_provisioning_uuid) != 0
+      || g_strcmp0 (row->store_uuid, graph->store_uuid) != 0
+      || evidence_bytes == NULL
+      || evidence_length != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)
+    return WYRELOG_E_POLICY;
+  if (wyl_fact_graph_darwin_evidence_decode (evidence_bytes, evidence_length,
+      graph->replacement_provisioning_uuid,
+      &held->darwin_replacement_evidence) != WYRELOG_E_OK) {
+    tenant_darwin_graph_clear (held);
+    return WYRELOG_E_POLICY;
+  }
+  return WYRELOG_E_OK;
+}
+
+/* Every graph's ACTIVE record and replacement evidence after promotion,
+ * into the held graph of the same index, read before any graph is
+ * quiesced or opened. */
+static wyrelog_error_t
+tenant_darwin_active_provenance_load_all (wyl_policy_store_t *policy,
+    const WylFactOfflineRestoreJournal *journal, TenantBindGraph *held,
+    guint graph_count)
+{
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++)
+    rc = tenant_darwin_active_provenance_load (policy, journal->tenant_id,
+            g_ptr_array_index (journal->graphs, i), &held[i]);
+  return rc;
+}
+#endif
+"""
+
 POSITIVE = {
     "graph_bind_prove_effect": BIND_FIXTURE,
     "graph_capture_provisioned": CAPTURE_FIXTURE,
@@ -11434,6 +11868,7 @@ POSITIVE = {
     TENANT_FINALIZE_RUN: TENANT_FINALIZE_FIXTURE,
     TENANT_PROMOTE_RUN: TENANT_PROMOTE_FIXTURE,
     TENANT_SELECTED_PROVENANCE: TENANT_SELECTED_PROVENANCE_FIXTURE,
+    TENANT_ACTIVE_PROVENANCE: TENANT_ACTIVE_PROVENANCE_FIXTURE,
 }
 
 
@@ -12938,6 +13373,41 @@ V7_MUTANTS = (
 
 
 TFN = TENANT_FINALIZE_RUN
+TV8 = TENANT_V8_TAIL
+TAP = TENANT_ACTIVE_PROVENANCE
+TAP_LOAD_ALL = (
+    "/* Every graph's ACTIVE record and replacement evidence after"
+    " promotion,\n")
+TAP_HELPER_END = "  return WYRELOG_E_OK;\n}\n\n" + TAP_LOAD_ALL
+TV8_DECODE = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = wyl_fact_offline_restore_journal_decode")
+TV8_REACQUIRE = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = wyl_policy_store_tenant_restore_reacquire_v8_prove (policy,\n"
+    "            expected);\n")
+TV8_ABSORB = (
+    "    if (rc == WYRELOG_E_OK)\n"
+    "      rc = tenant_v8_absorb_wal (policy, fact_root, journal.tenant_id,\n"
+    "              graph->graph_id, &held[i].directory);\n")
+TV8_ENDIF = (
+    "      rc = WYRELOG_E_POLICY;\n#endif\n  }\n")
+TV8_POINT_BLOCK = (
+    "#ifdef WYL_TEST_HANDLE_SEAMS\n  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_finalize_darwin_checkpoint (\"tenant-v8-darwin-loaded\");\n"
+    "#endif\n")
+TV8_LOAD = (
+    "#ifdef __APPLE__\n"
+    "  /* Every graph's ACTIVE record and replacement evidence, read before"
+    " any\n"
+    "   * graph is quiesced or opened. */\n"
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = tenant_darwin_active_provenance_load_all (policy, &journal,"
+    " held,\n"
+    "            graph_count);\n" + TV8_POINT_BLOCK + "#endif\n")
+TV8_QUIESCED = (
+    "      item->directory.checkpoint_data = finalize_checkpoint_data;\n"
+    "    }\n#endif\n#endif\n  }\n")
 TPR = TENANT_PROMOTE_RUN
 TFN_SHAPE_ARM = (
     "#ifdef __APPLE__\n"
@@ -13224,10 +13694,238 @@ FINALIZE_MUTANTS = (
                  "#ifdef __APPLE__\nstatic wyrelog_error_t\n"
                  "tenant_finalize_darwin_checkpoint", 1)(text)),
      "E_TENANT_FINALIZE_POINTS"),
-    ("tenant v8: gate opened", TENANT_V8_TAIL, replace(
-        "#ifndef __linux__\n  (void) drain_timeout_us;",
+    ("tenant v8: gate closed", TV8, replace(
         "#if !defined(__linux__) && !defined(__APPLE__)\n"
-        "  (void) drain_timeout_us;", 1), "E_TENANT_V8_FENCE"),
+        "  (void) drain_timeout_us;",
+        "#ifndef __linux__\n  (void) drain_timeout_us;", 1),
+     "E_TENANT_V8_GATE"),
+    ("tenant v8: journal read before the gate", TV8, replace(
+        "    return WYRELOG_E_INVALID;\n#if",
+        "    return WYRELOG_E_INVALID;\n"
+        "  (void) wyl_fact_offline_restore_journal_store_load (policy,\n"
+        "      operation_uuid, out_committed);\n#if", 1), "E_TENANT_V8_GATE"),
+    ("tenant v8: gate arm does more than refuse", TV8, replace(
+        "  (void) drain_timeout_us;\n  return WYRELOG_E_POLICY;\n#else",
+        "  (void) drain_timeout_us;\n  (void) fact_root;\n"
+        "  return WYRELOG_E_POLICY;\n#else", 1), "E_TENANT_V8_GATE"),
+    ("tenant v8: WAL absorbed after the proof", TV8, lambda text: replace(
+        TV8_ENDIF, TV8_ABSORB + TV8_ENDIF, 1)(replace(TV8_ABSORB, "", 1)(
+            text)), "E_TENANT_V8_ARM"),
+    ("tenant v8: WAL not absorbed", TV8, replace(TV8_ABSORB, "", 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: proof unwrapped", TV8, replace(
+        "      rc = darwin_post_publish_refusal\n"
+        "            (wyl_fact_graph_restore_darwin_published_terminal_prove\n"
+        "                (&resolver, &held[i].directory, lease,\n"
+        "              graph->replacement_provisioning_uuid,\n"
+        "              &held[i].darwin_replacement_evidence,\n"
+        "              &graph->expected_main_identity));\n",
+        "      rc = wyl_fact_graph_restore_darwin_published_terminal_prove\n"
+        "                (&resolver, &held[i].directory, lease,\n"
+        "              graph->replacement_provisioning_uuid,\n"
+        "              &held[i].darwin_replacement_evidence,\n"
+        "              &graph->expected_main_identity);\n", 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: proof by the old operation", TV8, replace(
+        "                (&resolver, &held[i].directory, lease,\n"
+        "              graph->replacement_provisioning_uuid,",
+        "                (&resolver, &held[i].directory, lease,\n"
+        "              graph->old_provisioning_uuid,", 1), "E_TENANT_V8_ARM"),
+    ("tenant v8: proof by the old evidence", TV8, replace(
+        "              &held[i].darwin_replacement_evidence,\n"
+        "              &graph->expected_main_identity));",
+        "              &held[i].darwin_evidence,\n"
+        "              &graph->expected_main_identity));", 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: size compare re-added", TV8, replace(
+        "              &graph->expected_main_identity));\n#else",
+        "              &graph->expected_main_identity));\n"
+        "    if (rc == WYRELOG_E_OK)\n"
+        "      rc = darwin_post_publish_refusal\n"
+        "            (wyl_fact_graph_directory_compare_darwin_replacement_"
+        "evidence\n"
+        "                (&held[i].directory,"
+        " graph->replacement_provisioning_uuid,\n"
+        "              &graph->staged_main_identity, graph->logical_bytes,\n"
+        "              graph->checksum,"
+        " &held[i].darwin_replacement_evidence));\n#else", 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: Linux shape on macOS", TV8, lambda text: replace(
+        "#ifdef __APPLE__\n    /* The graph is live", "    /* The graph is"
+        " live", 1)(replace(
+            "              &graph->expected_main_identity));\n#else\n",
+            "              &graph->expected_main_identity));\n", 1)(text))
+     .replace(TV8_ENDIF, "  }\n", 1), "E_TENANT_V8_ARM"),
+    ("tenant v8: second reacquire dropped", TV8, replace(
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_policy_store_tenant_restore_reacquire_v8_prove (policy,\n"
+        "            expected);\n"
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_offline_restore_journal_decode",
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_offline_restore_journal_decode", 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: evidence loaded after the first quiesce", TV8,
+     lambda text: replace(
+         TV8_QUIESCED, TV8_QUIESCED + TV8_LOAD, 1)(replace(
+             TV8_LOAD, "", 1)(text)), "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant v8: selected records loaded", TV8, replace(
+        "    rc = tenant_darwin_active_provenance_load_all (policy, &journal,",
+        "    rc = tenant_darwin_selected_provenance_load_all (policy,"
+        " &journal,", 1), "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant v8: held evidence not cleared", TV8, replace(
+        "#ifdef __APPLE__\n    tenant_darwin_graph_clear (&held[i]);\n"
+        "#endif\n", "", 1), "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant v8: held evidence cleared on success only", TV8, replace(
+        "    tenant_darwin_graph_clear (&held[i]);\n",
+        "    if (rc == WYRELOG_E_OK)\n"
+        "      tenant_darwin_graph_clear (&held[i]);\n", 1),
+     "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant v8: loaded point dropped", TV8, replace(
+        "#ifdef WYL_TEST_HANDLE_SEAMS\n  if (rc == WYRELOG_E_OK)\n"
+        "    rc = tenant_finalize_darwin_checkpoint (\"tenant-v8-darwin-loaded"
+        "\");\n#endif\n", "", 1), "E_TENANT_V8_POINTS"),
+    ("tenant v8: loaded point before the load", TV8, lambda text: replace(
+        "#ifdef __APPLE__\n  /* Every graph's ACTIVE record",
+        "#ifdef __APPLE__\n" + TV8_POINT_BLOCK
+        + "  /* Every graph's ACTIVE record", 1)(replace(
+            TV8_POINT_BLOCK, "", 1)(text)),
+     "E_TENANT_V8_POINTS"),
+    ("tenant v8: unported shape outside the Apple arms", TV8, replace(
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_offline_restore_journal_decode",
+        "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
+        "    rc = wyl_fact_graph_restore_tenant_post_publish_shape_open"
+        " (NULL);\n"
+        "  if (rc == WYRELOG_E_OK)\n"
+        "    rc = wyl_fact_offline_restore_journal_decode", 1),
+     "E_TENANT_V8_PORTED"),
+    ("tenant v8 load: decoded against the old operation", TAP, replace(
+        "      graph->replacement_provisioning_uuid,\n"
+        "      &held->darwin_replacement_evidence)",
+        "      graph->old_provisioning_uuid,\n"
+        "      &held->darwin_replacement_evidence)", 1),
+     "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: phase unpinned", TAP, replace(
+        "  if (row->phase != WYL_POLICY_GRAPH_PROVISIONING_ACTIVE\n"
+        "      || g_strcmp0 (row->op_uuid,",
+        "  if (g_strcmp0 (row->op_uuid,", 1),
+     "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: selected phase", TAP, replace(
+        "row->phase != WYL_POLICY_GRAPH_PROVISIONING_ACTIVE",
+        "row->phase != WYL_POLICY_GRAPH_PROVISIONING_RESTORE_SELECTED", 1),
+     "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: operation unpinned", TAP, replace(
+        "      || g_strcmp0 (row->op_uuid, graph->replacement_provisioning_uuid)"
+        " != 0\n", "", 1), "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: store unpinned", TAP, replace(
+        "      || g_strcmp0 (row->store_uuid, graph->store_uuid) != 0\n", "",
+        1), "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: size unpinned", TAP, replace(
+        "      || evidence_bytes == NULL\n"
+        "      || evidence_length !="
+        " WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)",
+        "      || evidence_bytes == NULL)", 1),
+     "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: count unpinned", TAP, replace(
+        "  if (rc == WYRELOG_E_OK && provisioning->len != 1)\n"
+        "    rc = WYRELOG_E_POLICY;\n", "  if (rc == WYRELOG_E_OK &&"
+        " provisioning->len == 0)\n    rc = WYRELOG_E_POLICY;\n", 1),
+     "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: decode failure kept", TAP, replace(
+        "      &held->darwin_replacement_evidence) != WYRELOG_E_OK) {\n"
+        "    tenant_darwin_graph_clear (held);\n"
+        "    return WYRELOG_E_POLICY;\n  }",
+        "      &held->darwin_replacement_evidence) != WYRELOG_E_OK) {\n"
+        "    tenant_darwin_graph_clear (held);\n  }", 1),
+     "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: evidence compared", TAP, replace(
+        "  return WYRELOG_E_OK;\n}\n\n/* Every graph's ACTIVE",
+        "  return wyl_fact_graph_directory_compare_darwin_replacement_evidence"
+        " (NULL);\n}\n\n/* Every graph's ACTIVE", 1),
+     "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: every graph skipped", TAP, replace(
+        "    rc = tenant_darwin_active_provenance_load (policy,"
+        " journal->tenant_id,\n"
+        "            g_ptr_array_index (journal->graphs, i), &held[i]);\n",
+        "    rc = WYRELOG_E_OK;\n", 1), "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: helper off the Apple arm", TAP, lambda text: replace(
+        TAP_LOAD_ALL, "#ifdef __APPLE__\n" + TAP_LOAD_ALL, 1)(replace(
+            "#ifdef __APPLE__\n/* After promotion", "/* After promotion",
+            1)(text)), "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: load_all off the Apple arm", TAP, lambda text: replace(
+        TAP_LOAD_ALL, "#endif\n" + TAP_LOAD_ALL, 1)(text)
+     .removesuffix("#endif\n"), "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: provisioning listed twice", TAP, replace(
+        TAP_HELPER_END, "  (void) wyl_policy_store_graph_provisioning_list_for_graph"
+        " (policy,\n      tenant_id, graph->graph_id, &provisioning);\n"
+        + TAP_HELPER_END, 1), "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: second decode against the old operation", TAP,
+     replace(TAP_HELPER_END, "  (void) wyl_fact_graph_darwin_evidence_decode"
+             " (evidence_bytes,\n      evidence_length,"
+             " graph->old_provisioning_uuid,\n"
+             "      &held->darwin_replacement_evidence);\n"
+             + TAP_HELPER_END, 1), "E_TENANT_V8_ACTIVE_PROVENANCE"),
+    ("tenant v8 load: unported shape in the load", TAP, replace(
+        "            g_ptr_array_index (journal->graphs, i), &held[i]);\n"
+        "  return rc;\n}\n#endif\n",
+        "            g_ptr_array_index (journal->graphs, i), &held[i]);\n"
+        "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
+        "    rc = wyl_fact_graph_restore_tenant_post_publish_shape_open"
+        " (NULL);\n  return rc;\n}\n#endif\n", 1), "E_TENANT_V8_PORTED"),
+    ("tenant promote: ACTIVE load as well", TPR, replace(
+        "    rc = tenant_darwin_selected_provenance_load_all (policy, &journal,"
+        " held,\n            graph_count);\n",
+        "    rc = tenant_darwin_selected_provenance_load_all (policy, &journal,"
+        " held,\n            graph_count);\n  if (rc == WYRELOG_E_OK)\n"
+        "    rc = tenant_darwin_active_provenance_load_all (policy, &journal,"
+        " held,\n            graph_count);\n", 1),
+     "E_TENANT_RUN_PROVENANCE_ORDER"),
+    ("tenant v8: second Apple arm with an #else", TV8, replace(
+        TV8_DECODE, "#ifdef __APPLE__\n  (void) graph_count;\n#else\n"
+        "  (void) graph_count;\n#endif\n" + TV8_DECODE, 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: WAL absorbed before the runtime check", TV8, replace(
+        "    rc = check_runtime (runtime, &held[i].key);\n" + TV8_ABSORB,
+        "    rc = tenant_v8_absorb_wal (policy, fact_root, journal.tenant_id,\n"
+        "        graph->graph_id, &held[i].directory);\n"
+        "    if (rc == WYRELOG_E_OK)\n"
+        "      rc = check_runtime (runtime, &held[i].key);\n", 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: second proof after the loop", TV8, replace(
+        TV8_DECODE, "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
+        "    rc = wyl_fact_graph_restore_darwin_published_terminal_prove"
+        " (NULL,\n        NULL, NULL, NULL, NULL, NULL);\n" + TV8_DECODE, 1),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: second absorb after the loop", TV8, replace(
+        TV8_DECODE, "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
+        "    rc = tenant_v8_absorb_wal (policy, fact_root, NULL, NULL, NULL);\n"
+        + TV8_DECODE, 1), "E_TENANT_V8_ARM"),
+    ("tenant v8: size compare after the loop", TV8, replace(
+        TV8_DECODE, "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
+        "    rc = wyl_fact_graph_directory_compare_darwin_replacement_evidence"
+        " (NULL);\n" + TV8_DECODE, 1), "E_TENANT_V8_ARM"),
+    ("tenant v8: second reacquire before the proof loop", TV8, lambda text:
+     replace("  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {\n"
+             "    const WylFactOfflineRestoreJournalGraph *graph =\n"
+             "        g_ptr_array_index (journal.graphs, i);\n#ifndef __APPLE__",
+             TV8_REACQUIRE
+             + "  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count;"
+             " i++) {\n"
+             "    const WylFactOfflineRestoreJournalGraph *graph =\n"
+             "        g_ptr_array_index (journal.graphs, i);\n#ifndef __APPLE__",
+             1)(replace(TV8_REACQUIRE + TV8_DECODE, TV8_DECODE, 1)(text)),
+     "E_TENANT_V8_ARM"),
+    ("tenant v8: loaded point off the Apple arm", TV8, replace(
+        "            graph_count);\n" + TV8_POINT_BLOCK + "#endif\n",
+        "            graph_count);\n#endif\n" + TV8_POINT_BLOCK, 1),
+     "E_TENANT_V8_POINTS"),
+    ("tenant v8: second point by the FINALIZE seam", TV8, replace(
+        TV8_POINT_BLOCK, TV8_POINT_BLOCK.replace(
+            "#endif\n", "  if (rc == WYRELOG_E_OK)\n"
+            "    rc = tenant_finalize_darwin_checkpoint"
+            " (\"tenant-v8-darwin-again\");\n#endif\n"), 1),
+     "E_TENANT_V8_POINTS"),
     ("tenant finalize: unported shape outside the Apple arms", TFN, replace(
         TFN_SHAPES_CALL, TFN_SHAPES_CALL
         + "  if (rc == WYRELOG_E_OK && graph_count == 0)\n"
