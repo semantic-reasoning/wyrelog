@@ -281,6 +281,8 @@ test('darwin-restore-bind-wiring', python3,
 # The self test reruns the whole check once per mutant.  At #1303 U6-10:
 # 75.8 seconds alone on one Apple M2 Max, and 78.3 seconds each with three
 # copies in parallel there; 120 left too little room for a loaded runner.
+# At #1303 U6-11, with the v8 terminal proof's rules: 117.5 seconds alone
+# and 137.7 inside the full run on one Apple M2 Max.
 test('darwin-restore-bind-wiring-self', python3,
   args : [
     darwin_restore_bind_wiring_checker,
@@ -533,8 +535,8 @@ if get_option('enable_fact_store').allowed() and \
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
   # macos/tenant/reserve, macos/tenant/companion, macos/tenant/select,
   # macos/tenant/replacements, macos/tenant/v7, macos/tenant/finalize,
-  # macos/tenant/selected-cleanup and macos/tenant/promote cases show as
-  # SKIP here.
+  # macos/tenant/selected-cleanup, macos/tenant/promote and
+  # macos/tenant/v8 cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -547,7 +549,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/macos/tenant/v7',
             '-x', '/fact-offline-backup-source/macos/tenant/finalize',
             '-x', '/fact-offline-backup-source/macos/tenant/selected-cleanup',
-            '-x', '/fact-offline-backup-source/macos/tenant/promote'],
+            '-x', '/fact-offline-backup-source/macos/tenant/promote',
+            '-x', '/fact-offline-backup-source/macos/tenant/v8'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -786,6 +789,29 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/promote/namespace'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant v8 terminal proof (#1303 U6-11), one child component
+  # of the first suite above, which excludes it, split by path into two
+  # suites: each case brings both graphs to v7, finalizes and promotes
+  # both before it proves the restore terminal.  v8/step, 6 cases:
+  # 21.7 seconds alone and 82.8 inside the full run on one Apple
+  # M2 Max; the macos-latest CI runner has not measured it yet.
+  test('fact-offline-restore-macos-tenant-v8',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/v8/step'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # v8/recovery, 5 cases: 17.2 seconds alone and 66.3 inside the
+  # full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-v8-recovery',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/v8/recovery'],
     protocol : 'tap',
     timeout : 300,
   )
