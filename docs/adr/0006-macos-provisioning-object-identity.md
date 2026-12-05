@@ -527,14 +527,16 @@ completion proof and resume"), since #1303 U6-7 the replacement
 reservation (see "macOS tenant replacement reservation") and since #1303
 U6-8 the companion step (see "macOS tenant companion step"), and since
 #1303 U6-9 selection and the replacements dispatcher (see "macOS tenant
-select step"), and since #1303 U6-10 the v7 proof, `FINALIZE` and the
+select step"), since #1303 U6-10 the v7 proof, `FINALIZE` and the
 selected-cleanup dispatcher (see "macOS tenant v7 proof", "macOS tenant
-FINALIZE step" and "macOS tenant selected-cleanup dispatcher"). So a direct
-caller of the steps or of the dispatchers can bring the journal to v7 with
-every graph's replacement selected, its `restore_selected` record carrying
-the replacement evidence, and then every graph `FINALIZED`, the journal
-still at v7. Promotion and the v8 proof still refuse on macOS (#1303
-U6-11), and bind-all, tenant admission and
+FINALIZE step" and "macOS tenant selected-cleanup dispatcher"), and since
+#1303 U6-11 promotion and the v8 terminal proof (see "macOS tenant
+promotion" and "macOS tenant terminal proof"). So a direct caller of the
+steps or of the dispatchers can bring the journal to v7 with every graph's
+replacement selected, its `restore_selected` record carrying the
+replacement evidence, then every graph `FINALIZED`, then the journal
+published at v8 with every record `ACTIVE`, and then the restore
+terminalized with its receipt committed. Bind-all, tenant admission and
 `wyl_fact_offline_restore_tenant_commit_resume_one` still refuse until
 #1303 U6-12.
 
@@ -747,17 +749,19 @@ reaches this; it follows from `step_eligible`.
 The replacements dispatcher in `offline-restore-resume-private.c`, which
 reaches the reservation, the companion sync and selection, is open on
 macOS since #1303 U6-9 (see "macOS tenant select step"), and so is the
-selected-cleanup dispatcher there, which reaches `FINALIZE` and promotion,
-since #1303 U6-10 (see "macOS tenant selected-cleanup dispatcher"). The
-one tenant dispatcher there that still refuses off Linux behind `#ifndef
-__linux__` is `wyl_fact_offline_restore_tenant_commit_resume_one`, which
-the daemon's tenant resume calls. The reservation runs on macOS since
-#1303 U6-7, the companion sync since U6-8, selection since U6-9, and the
-v7 proof and `FINALIZE` since U6-10, each also by direct call (see "macOS
-tenant replacement reservation", "macOS tenant companion step", "macOS
-tenant select step", "macOS tenant v7 proof" and "macOS tenant FINALIZE
-step"), and bind-all and tenant admission refuse until U6-12 (see "Commit
-admission (macOS)").
+selected-cleanup dispatcher there since #1303 U6-10, reaching `FINALIZE`,
+and since U6-11 promotion and the v8 terminal proof (see "macOS tenant
+selected-cleanup dispatcher"). The one tenant dispatcher there that still
+refuses off Linux behind `#ifndef __linux__` is
+`wyl_fact_offline_restore_tenant_commit_resume_one`, which the daemon's
+tenant resume calls. The reservation runs on macOS since #1303 U6-7, the
+companion sync since U6-8, selection since U6-9, the v7 proof and
+`FINALIZE` since U6-10, and promotion and the v8 terminal proof since
+U6-11, each also by direct call (see "macOS tenant replacement
+reservation", "macOS tenant companion step", "macOS tenant select step",
+"macOS tenant v7 proof", "macOS tenant FINALIZE step", "macOS tenant
+promotion" and "macOS tenant terminal proof"), and bind-all and tenant
+admission refuse until U6-12 (see "Commit admission (macOS)").
 
 The guard pins the proof's gate (E_TENANT_V5_PROVE_GATE); its three
 Darwin arms, the shape's arguments and refusal mapping, its order
@@ -1307,19 +1311,20 @@ The proof writes nothing, so a later run at the v7 revision repeats it and
 answers the same, until the first `FINALIZE` of a graph begins. After that
 a run at the v7 revision answers `WYRELOG_E_BUSY` from the reload (#1589),
 and a run at the current revision reaches the proof, which refuses with
-`WYRELOG_E_POLICY`. That repeat also resolves a lost selection response:
-the caller reloads the journal and runs the dispatcher at the v7 revision.
-Every `WYRELOG_E_POLICY` from the dispatcher is now a refusal, of a step or
-of the dispatcher's own checks: a journal that is not a decided tenant
+`WYRELOG_E_POLICY`. A run at the v7 revision also resolves a lost selection
+response, until that first `FINALIZE` begins: the caller reloads the
+journal and runs the dispatcher at the v7 revision. Every
+`WYRELOG_E_POLICY` from the dispatcher is now a refusal, of a step or of
+the dispatcher's own checks: a journal that is not a decided tenant
 `COMMIT` with at least one graph, one whose policy generation is published
 or whose lifecycle handoff is complete, a version other than v5, v6 or v7,
 a graph count that changed between rounds, a spent step limit, or a step
-that did not advance. The comment on the
-dispatcher's declaration does not list these refusals. The dispatcher
-never calls `FINALIZE`. No code outside the tests calls the replacements
-dispatcher, and it is the only caller of the v7 proof outside the tests,
-so on macOS only a direct library caller reaches either while bind-all,
-tenant admission and `resume_one` refuse there (#1303 U6-12).
+that did not advance. The comment on the dispatcher's declaration does not
+list these refusals. The dispatcher never calls `FINALIZE`. No code
+outside the tests calls the replacements dispatcher, and it is the only
+caller of the v7 proof outside the tests, so on macOS only a direct
+library caller reaches either while bind-all, tenant admission and
+`resume_one` refuse there (#1303 U6-12).
 
 The guard pins the selection's gate, and that no store call precedes it
 (E_TENANT_SELECT_GATE). It pins the effect: compiled for macOS, its one
@@ -1499,11 +1504,13 @@ Residual risks and known gaps:
   graph's compare and the transaction is excluded only by the root writer
   lease and every graph's quiescence, as in the companion step.
 - Selection reads every main in full once, under quiescence and before
-  the transaction; across the restore each main is read three times: the
-  companion step's capture and compare, and selection's compare.
+  the transaction; up to selection each main is read three times: the
+  companion step's capture and compare, and selection's compare. Each run
+  of the v7 proof, the graph's own `FINALIZE` and, since #1303 U6-11,
+  promotion each read it once more (see "macOS tenant promotion").
 - A stale revision answers `WYRELOG_E_POLICY` at selection and
-  `WYRELOG_E_BUSY` at the dispatcher (#1589; widened at U6-10, see the
-  residuals under "macOS tenant selected-cleanup dispatcher").
+  `WYRELOG_E_BUSY` at the dispatcher (#1589; widened at U6-10 and U6-11,
+  see the residuals under "macOS tenant selected-cleanup dispatcher").
 - No test covers a lost commit response of the reservation or of
   selection inside a dispatcher run; the next run's reload answers
   `WYRELOG_E_BUSY` on the stale revision, as on Linux.
@@ -1535,22 +1542,20 @@ exactly one record, `RESTORE_SELECTED`, under the journal's replacement
 operation and the graph's store, the journal must name an old operation,
 and the record's evidence must be of the envelope size, 56 bytes. The
 loader copies those bytes as the held replacement evidence and rebuilds the
-old main's evidence from them with
-`wyl_fact_graph_darwin_evidence_rebind`, the replacement, the journal's old
-operation and old main file ID; bytes that do not decode against the
-replacement refuse there. Any of these refusals answers
-`WYRELOG_E_POLICY`, and an error from the store's provisioning list is
-returned as is; neither does graph I/O. The rebuild is what selection
-proved equal to the deleted `ACTIVE` record's evidence (see "macOS tenant
-select step"). The loader
-relies on that evidence being written once: the provisioning immutable
-trigger refuses any change to a record's evidence once set, selection
-inserts the only `restore_selected` record and no path before promotion
-deletes one, and the tenant row admits only its first evidence write
-(`tenant_restore_replacement_update_guard_sql` in `wyrelog/policy/store.c`;
-the three phase updates that drop that guard write no evidence). The
-store's `IS` check in the reacquire and inside each `FINALIZE` transaction
-then holds the bytes the loader read.
+old main's evidence from them with `wyl_fact_graph_darwin_evidence_rebind`,
+the replacement, the journal's old operation and old main file ID; bytes
+that do not decode against the replacement refuse there. Any of these
+refusals answers `WYRELOG_E_POLICY`, and an error from the store's
+provisioning list is returned as is; neither does graph I/O. The rebuild is
+what selection proved equal to the deleted `ACTIVE` record's evidence (see
+"macOS tenant select step"). The loader relies on that evidence being
+written once: the provisioning immutable trigger refuses any change to a
+record's evidence once set, selection inserts the only `restore_selected`
+record and no path before promotion deletes one, and the tenant row admits
+only its first evidence write (`tenant_restore_replacement_update_guard_sql`
+in `wyrelog/policy/store.c`; the three phase updates that drop that guard
+write no evidence). The store's `IS` check in the reacquire and inside each
+`FINALIZE` transaction then holds the bytes the loader read.
 
 Under every graph's quiescence, for every graph in journal order:
 `check_runtime`, the Darwin selected-cleanup shape by the rebuilt old
@@ -1563,13 +1568,15 @@ shape and the compare are wrapped in `darwin_post_publish_refusal`, so a
 locator `WYRELOG_E_NOT_FOUND`, `WYRELOG_E_BUSY` or `WYRELOG_E_INVALID`
 answers `WYRELOG_E_POLICY`. The proof then reacquires the store's v7 claim
 a second time and returns the stored journal. Every held evidence is
-cleared on every path. The v7/v8 quiesce block is split so that the v7
-quiesce compiles on macOS and the v8 one stays Linux-only.
+cleared on every path. The v7/v8 quiesce block was split at #1303 U6-10 so
+that the v7 quiesce compiled on macOS while the v8 one stayed Linux-only;
+since #1303 U6-11 both compile there (see "macOS tenant terminal proof").
 
-The proof answers a stale revision `WYRELOG_E_BUSY`, where selection and
-`FINALIZE` answer `WYRELOG_E_POLICY` (#1589). The only caller of the proof
-outside the tests is the replacements dispatcher, which no code outside the
-tests calls (see "macOS tenant select step").
+The proof answers a stale revision `WYRELOG_E_BUSY`, as the v8 proof does,
+where selection, `FINALIZE` and promotion answer `WYRELOG_E_POLICY`
+(#1589). The only caller of the proof outside the tests is the
+replacements dispatcher, which no code outside the tests calls (see "macOS
+tenant select step").
 
 The guard pins the gate, and that no store call precedes it
 (E_TENANT_V7_PROVE_GATE). It pins the proof loop's one Apple arm: the
@@ -1658,6 +1665,8 @@ What the guard and the tests do not cover:
   entry for a graph, is not reached in these fixtures: a probe that made
   it refuse survived every case. The store's `IS` check is exercised
   through the proof's first explicit reacquire (`selected-diverged`).
+  Since #1303 U6-11 one `FINALIZE` case, `evidence/no-runtime-entry`,
+  reaches that reacquire (see "macOS tenant FINALIZE step").
 
 ### macOS tenant FINALIZE step
 
@@ -1733,13 +1742,14 @@ The starting states, two graphs, v7 at revision S:
 - bytes that decode but carry another volume or graph directory, any
   namespace damage on any graph, or a fresh graph's rollback name missing:
   `WYRELOG_E_POLICY` at the shapes, before the compare;
-- the target's bytes naming another file, or its main rewritten in
-  place: `WYRELOG_E_POLICY` at the compare;
+- the target's bytes naming another file, with record and row equal, or
+  its main rewritten in place: `WYRELOG_E_POLICY` at the compare;
 - the target's record diverged from its row: `WYRELOG_E_POLICY` at the
   compare when the runtime already holds every graph's entry, as in the
   cases; when an entry is missing, the v7 quiesce's
   `wyl_policy_store_tenant_restore_reacquire_v7_prove` refuses first,
-  before the shapes;
+  before the shapes, which `evidence/no-runtime-entry` shows since #1303
+  U6-11;
 - bytes naming another file, with record and row equal, or a main
   rewritten in place, on a sibling: the target is not stopped, and the
   sibling's own `FINALIZE` refuses them;
@@ -1794,23 +1804,24 @@ it, and no compare, no `WYRELOG_E_BUSY` and no store call
 statement in an Apple arm, after the first shapes call and before the first
 store `FINALIZE` step, the only compare of the run, and the loader call
 (E_TENANT_FINALIZE_COMPARE); the three points and their order
-(E_TENANT_FINALIZE_POINTS); that `tenant_promotion_effect` stays under
-`#ifdef __linux__` and promotion's gate refuses off Linux
-(E_TENANT_FINALIZE_FENCE); and that nothing the run reaches names an
+(E_TENANT_FINALIZE_POINTS); and that nothing the run reaches names an
 unported call outside an `#else`, directly or through a helper
-(E_TENANT_FINALIZE_PORTED). The run is the eighth entry of the evidence
-read's order rule (E_TENANT_RUN_PROVENANCE_ORDER), with the selected loader
-and, beside the graph directory open, its own anchor, the store's
-`FINALIZE` step. The self-test holds 39
-mutants for it: 35 under its seven codes and 4 under
+(E_TENANT_FINALIZE_PORTED). At #1303 U6-10 a seventh code,
+E_TENANT_FINALIZE_FENCE, pinned that `tenant_promotion_effect` stayed under
+`#ifdef __linux__` and that promotion's gate refused off Linux; #1303 U6-11
+opened promotion and removed it with its two mutants (see "macOS tenant
+promotion"). The run is the eighth entry of the evidence read's order rule
+(E_TENANT_RUN_PROVENANCE_ORDER), with the selected loader and, beside the
+graph directory open, its own anchor, the store's `FINALIZE` step. The
+self-test holds 37 mutants for it: 33 under its six codes and 4 under
 E_TENANT_RUN_PROVENANCE_ORDER.
 
 `macos/tenant/finalize/*` in `tests/test-fact-offline-backup-source.c`
 cover the step from a v7 journal with both graphs selected. Each call
 asserts the provisioning records unchanged and, on a refusal, the output
 cleared, and most refusals end with a `FINALIZE` that commits. They run in
-four meson suites, which
-`fact-offline-restore-macos-tenant` excludes, on one Apple M2 Max:
+four meson suites, which `fact-offline-restore-macos-tenant` excludes, on
+one Apple M2 Max, the times measured at #1303 U6-10:
 `fact-offline-restore-macos-tenant-finalize` (`finalize/step`, 4 cases,
 13.0 seconds alone and 57.8 inside the full run),
 `fact-offline-restore-macos-tenant-finalize-recovery`
@@ -1818,12 +1829,16 @@ four meson suites, which
 `fact-offline-restore-macos-tenant-finalize-evidence`
 (`finalize/evidence`, 6 cases, 19.9 and 70.1) and
 `fact-offline-restore-macos-tenant-finalize-namespace`
-(`finalize/namespace`, 6 cases, 19.7 and 70.8).
+(`finalize/namespace`, 6 cases, 19.7 and 70.8). #1303 U6-11 adds one case
+to each of `finalize/recovery` and `finalize/evidence`; the comments in
+`tests/meson.build` record them at 19.4 seconds alone and 68.2 inside the
+full run, and 26.0 and 88.8.
 
 - `step/applied`: a stale revision, an unknown graph, a held lease and a
   spent drain refuse; alpha and then zeta finalize; then `FINALIZE`, the
-  v7 proof, promotion, the selected-cleanup dispatcher and `resume_one`
-  answer `WYRELOG_E_POLICY` with the journal unchanged.
+  v7 proof and `resume_one` answer `WYRELOG_E_POLICY` with the journal
+  unchanged. Promotion and the selected-cleanup dispatcher, which since
+  #1303 U6-11 promote that journal, have their own cases.
 - `step/crash-before-compare`, `step/crash-before-complete`,
   `step/crash-before-unlink` and `recovery/crash-after-unlink`: the crash
   windows above; `recovery/lost-begin` and `recovery/lost-complete`: the
@@ -1838,6 +1853,14 @@ four meson suites, which
 - `evidence/selected-diverged`: refused by the compare;
   `evidence/row-diverged`: refused by the store's `IS` check, fresh at
   `BEGIN` and pending before the effect.
+- `evidence/no-runtime-entry` (#1303 U6-11): with a fresh runtime manager,
+  alpha's record alone changed; the v7 quiesce's store reacquire refuses
+  with `WYRELOG_E_POLICY` after the loaded point and before any shape or
+  compare, and with the record restored the same call finalizes.
+- `recovery/replacements-after-begin` (#1303 U6-11): after alpha's `BEGIN`
+  the replacements dispatcher answers `WYRELOG_E_BUSY` at the v7 revision
+  and `WYRELOG_E_POLICY` from the v7 proof at the begun one, each with the
+  journal unchanged.
 - `namespace/substituted-main` and `namespace/rollback-missing`: refused by
   the shapes; `namespace/main-bytes`: the target's compare, for alpha and
   for zeta; `namespace/stray-in-effect`: the shapes inside the
@@ -1868,10 +1891,10 @@ What the guard and the tests do not cover:
   execute ends in its own `TERMINAL` proof; and the held evidence's clear,
   a leak. Each survives every `FINALIZE` case as a production mutant and
   is killed by a guard mutant.
-- A sibling's bytes are not re-proved by `FINALIZE`; after the last
-  graph's `FINALIZE` nothing on macOS re-proves an earlier graph's bytes.
-  Promotion is not ported (#1303 U6-11), and whether it compares every
-  graph is open.
+- A sibling's bytes are not re-proved by `FINALIZE`. Since #1303 U6-11
+  promotion compares every graph's replacement evidence inside its
+  transaction (see "macOS tenant promotion"), so an earlier graph's bytes
+  changed after its `FINALIZE` refuse there.
 
 ### macOS tenant selected-cleanup dispatcher
 
@@ -1891,29 +1914,33 @@ sibling is `UNKNOWN`. With no graph left it runs promotion. It is limited to
 the graph count plus one step. Every refusal of a step is returned as is,
 with no retry in process.
 
-On macOS promotion is not ported (#1303 U6-11) and answers
-`WYRELOG_E_POLICY` before it takes the lease or reads anything. So a run on
-macOS that finalizes every graph answers `WYRELOG_E_POLICY` with every
-graph `FINALIZED`, the journal still at v7 and two revisions later per fresh
-graph (S+4 for two), its output cleared, and so does every later run, with
-the journal unchanged. This `WYRELOG_E_POLICY` is its own condition,
-"promotion not yet ported", not an operator wedge: nothing is damaged and
-nothing needs repair. A caller tells it apart by reloading the journal and
-finding every graph `FINALIZED`; it reloads rather than retries. A
-`FINALIZE` refusal is returned as is, leaving the graphs finalized before
-it `FINALIZED`. The replacements dispatcher's "v7 proof not yet ported"
-condition of #1303 U6-9 is gone, so this is now the only one.
+At #1303 U6-10 promotion was not ported, so a macOS run that finalized
+every graph answered `WYRELOG_E_POLICY` from promotion with the journal at
+v7. Since #1303 U6-11 promotion and the v8 terminal proof run on macOS
+(see "macOS tenant promotion" and "macOS tenant terminal proof"), so that
+condition is gone: from a v7 journal with both graphs fresh at S, one run
+finalizes both (F = S+4), promotes (P = S+5), takes the v8 step, which
+returns the v8 proof's answer, and answers `WYRELOG_E_OK` with the
+published journal at P in its output and no journal stored any more. A
+`FINALIZE`, promotion or v8 refusal is returned as is, leaving the graphs
+finalized before it `FINALIZED`, and so is a reload's `WYRELOG_E_BUSY`
+after a step has advanced the journal; a step's `WYRELOG_E_IO` can follow
+its durable commit. The comment on the dispatcher's declaration in
+`wyrelog/fact/offline-restore-resume-private.h` states both since #1303
+U6-11: the caller reloads the journal to tell. After the end the journal
+load answers `WYRELOG_E_NOT_FOUND`, which the dispatcher returns as is at
+any revision (see "macOS tenant terminal proof" for when that means
+finished).
 
 The only production caller of the dispatcher is the daemon's tenant resume
 in `wyrelog/daemon/http.c`, which calls it only after
-`wyl_fact_offline_restore_tenant_commit_resume_one` returns a v8 journal.
-`resume_one` still refuses on macOS, and macOS produces no v8 journal while
-promotion refuses, so on macOS only a direct library caller reaches the
-dispatcher. The v8 proof still refuses on macOS behind its own `#ifndef
-__linux__`, which no guard rule pins: a mutant that opens that gate to
-macOS passes the guard, run on the source. E_TENANT_FINALIZE_FENCE pins
-promotion's gate, which keeps a macOS journal from reaching v8. A fence for
-the v8 gate is open for #1303 U6-11.
+`wyl_fact_offline_restore_tenant_commit_resume_one` returns a v8 journal
+(`http.c:17703-17710`). `resume_one` still refuses on macOS behind
+`#ifndef __linux__` (`offline-restore-resume-private.c:810`) until #1303
+U6-12, so on macOS only a direct library caller reaches the dispatcher. At
+#1303 U6-10, E_TENANT_FINALIZE_FENCE pinned promotion's gate and no rule
+pinned the v8 gate; #1303 U6-11 opened both, removed that fence and pins
+both runs by their own rules (E_TENANT_PROMOTE_* and E_TENANT_V8_*).
 
 The guard moves the dispatcher to the tenant dispatchers open on macOS
 (E_TENANT_RESUME_FENCE) and pins its shared body: no preprocessor directive
@@ -1925,8 +1952,11 @@ reacquire, in that order, and of the `wyl_fact_offline_restore_*` family
 only its three steps and the journal helpers, each only called
 (E_TENANT_SELECTED_CLEANUP_RUN_DIRECT); exactly one `if (selected == NULL
 || (unknown && !selected_unknown))`
-(E_TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST); and the refusal flow
-(E_TENANT_SELECTED_CLEANUP_RUN_NO_RETRY).
+(E_TENANT_SELECTED_CLEANUP_RUN_UNKNOWN_FIRST), whose body since #1303
+U6-11 is exactly `{ selected = graph; selected_unknown = unknown; }`; the
+refusal flow (E_TENANT_SELECTED_CLEANUP_RUN_NO_RETRY); and, since #1303
+U6-11, exactly one `steps++`, the round's last statement, right after
+`revision = result.revision;` (E_TENANT_SELECTED_CLEANUP_RUN_LIMIT).
 
 The refusal flow of both tenant dispatchers is one runner,
 `check_rc_pins`, on the `#else` with comments stripped and literals
@@ -1942,8 +1972,10 @@ assigned only a call of a store entry, step or journal helper,
 `WYRELOG_E_BUSY` or `WYRELOG_E_POLICY`, never `0`, a cast, a ternary or a
 compound write; one `rc` declarator; every `rc` assignment in order; and
 every return in order. A mismatch prints the observed sequence ready to
-paste after review. The self-test holds 19 mutants for this dispatcher
-under these six codes.
+paste after review. Since #1303 U6-11 a separate clause also requires
+`rc = WYRELOG_E_POLICY; break;` exactly twice, so each `break` leaves
+with `rc` set. The self-test holds 19 mutants for this dispatcher under
+the first six codes at #1303 U6-10, and 26 under seven since U6-11.
 
 The runner's limits, stated in the guard's docstring or found in review,
 each checked as a mutant on the source:
@@ -1951,21 +1983,28 @@ each checked as a mutant on the source:
 - It is a regex guard, not a C parser. A macro defined elsewhere in the
   file and expanded in the body is invisible to it, and so is a helper
   outside the body that is handed `rc`'s value.
-- Only `rc`'s own flow is pinned. A guard on another variable passes it:
-  `steps++` dropped, `selected_unknown` always `TRUE` and the `revision =
-  result.revision` update dropped each pass the guard. The C suite kills the
-  second by `unknown-first`, which then runs `FINALIZE` of alpha while zeta is
-  `UNKNOWN`, so that alpha's `BEGIN` refuses with `WYRELOG_E_POLICY`, and the
-  third by `from-selected`, whose next reload answers `WYRELOG_E_BUSY`; no
-  case reaches the step limit, so `steps++` dropped passes both. The bound is
-  defence in depth behind the pinned check that each step advances the
-  revision. A pin of `selected_unknown` is open for #1303 U6-11.
+- Only `rc`'s own flow is pinned by NO_RETRY. At #1303 U6-10 a guard on
+  another variable passed it: `steps++` dropped, `selected_unknown` always
+  `TRUE` and the `revision = result.revision` update dropped each passed
+  the guard. The C suite kills the second by `unknown-first`, which then
+  runs `FINALIZE` of alpha while zeta is `UNKNOWN`, so that alpha's
+  `BEGIN` refuses with `WYRELOG_E_POLICY`, and the third by
+  `from-selected`, whose next reload answers `WYRELOG_E_BUSY`; no case
+  reaches the step limit. Since #1303 U6-11 UNKNOWN_FIRST pins the
+  `selected_unknown` write and LIMIT pins `steps++`, its place and its
+  count. The bound is defence in depth behind the pinned check that each
+  step advances the revision.
 - The `rc` assignments, the returns and the jumps are three sequences, so
-  their order within one block is not pinned: swapping `rc =
-  WYRELOG_E_POLICY;` and `break;` in either graph-loop refusal passes the
-  guard, and the run would act on a partial scan with `rc` still
-  `WYRELOG_E_OK`. No case reaches either refusal. A pin of that order is
-  open for #1303 U6-11.
+  their order within one block is not pinned by the sequences. At #1303
+  U6-10 swapping `rc = WYRELOG_E_POLICY;` and `break;` in either graph-loop
+  refusal passed the guard, and the run would act on a partial scan with
+  `rc` still `WYRELOG_E_OK`; since #1303 U6-11 the clause requiring that
+  pair exactly twice kills both swaps. No case reaches either refusal.
+- What the guard and the tests still miss here, from the message of
+  commit `1d8961b6` (#1303 U6-11): removing only one of the two quiesce
+  reacquires goes unseen, because the other refuses the same way, and so
+  does removing the dispatcher's revision compare, because the v7 proof's
+  own stale-revision check answers `WYRELOG_E_BUSY` as well.
 - A retry by `setjmp` and `longjmp` around `FINALIZE` passes the guard.
 
 `macos/tenant/selected-cleanup/*` in
@@ -1973,16 +2012,21 @@ each checked as a mutant on the source:
 journal with both graphs selected, and run in their own meson suite,
 `fact-offline-restore-macos-tenant-selected-cleanup`, which
 `fact-offline-restore-macos-tenant` excludes: 6 cases, 19.7 seconds alone
-and 61.5 inside the full run on one Apple M2 Max. Each case ends with both
-graphs `FINALIZED` at S+4, both rollback names gone and the
-`restore_selected` records as selected. Each dispatcher call through the
-case helper asserts its output cleared, the journal at the expected
-revision and the provisioning records unchanged.
+and 61.5 inside the full run on one Apple M2 Max at #1303 U6-10. Since
+#1303 U6-11 each case ends terminal at S+5: the journal gone, the receipt
+committed, the tenant and both graphs `ACTIVE`, unsealed and open, both
+rollback names gone and each graph's record `ACTIVE` with the evidence it
+was selected with. Each dispatcher call through the case helper asserts,
+on `WYRELOG_E_OK`, its output the published journal at S+5 and no journal
+stored; on a refusal, its output cleared, the journal at the expected
+revision and, unless the journal reached v8, the provisioning records
+unchanged.
 
 - `from-selected`: both fresh; one call finalizes alpha and then zeta in
-  journal order and answers `WYRELOG_E_POLICY` at S+4; a call at S+4
-  answers the same with the journal unchanged and no point firing, and
-  `resume_one` answers `WYRELOG_E_POLICY`.
+  journal order, promotes, comparing both mains, and runs the v8 proof,
+  which proves both live graphs, and answers `WYRELOG_E_OK`. Then the
+  dispatcher at S+4 and at S+5 and the v8 proof at S+5 answer
+  `WYRELOG_E_NOT_FOUND`, and `resume_one` answers `WYRELOG_E_POLICY`.
 - `unknown-first`: zeta begun and `UNKNOWN` at S+1; the dispatcher
   finishes zeta before it begins alpha.
 - `from-finalized-one`: alpha finalized by a direct call; the dispatcher
@@ -1990,13 +2034,19 @@ revision and the provisioning records unchanged.
 - `lost-complete`: alpha `UNKNOWN`; the dispatcher's own `COMPLETE` of it
   is durable but answered `WYRELOG_E_IO`, which it returns as is; after a
   store restart alpha is `FINALIZED` at S+2, and the next call finalizes
-  zeta only.
+  zeta only and finishes the restore.
 - `wedged-sibling`: zeta's main rewritten in place; alpha finalizes, zeta's
   own compare refuses before its `BEGIN`, and the dispatcher answers
   `WYRELOG_E_POLICY` at S+2 with alpha's rollback name gone and zeta's
-  present; once the bytes are back it finishes zeta.
+  present; once the bytes are back it finishes zeta and the restore.
 - `stale-revision`: the revision before selection answers `WYRELOG_E_BUSY`
-  from the dispatcher's reload, before any `FINALIZE`.
+  from the dispatcher's reload, before any `FINALIZE`; the current one
+  then finishes the restore.
+
+Since the dispatcher promotes and proves the restore terminal, the
+comment in `tests/meson.build` records this suite at 20.4 seconds alone and
+52.7 inside the full run on one Apple M2 Max; a later full run took 95.41
+seconds (see "macOS tenant terminal proof").
 
 Residual risks and known gaps of the v7 proof, `FINALIZE` and this
 dispatcher:
@@ -2011,14 +2061,444 @@ dispatcher:
 - After an interfered call a retry from `TERMINAL` can finalize with the
   old main surviving outside the graph directory, as for the graph step
   (see "Restore replacement evidence").
-- A stale revision answers `WYRELOG_E_BUSY` at the v7 proof and at both
-  dispatchers, and `WYRELOG_E_POLICY` at selection and at `FINALIZE`
-  (#1589). Changing any of them would change the Linux body.
+- A stale revision answers `WYRELOG_E_BUSY` at the v7 proof, at both
+  dispatchers and, since #1303 U6-11, at the v8 proof, and
+  `WYRELOG_E_POLICY` at selection, at `FINALIZE` and at promotion (#1589).
+  Changing any of them would change the Linux body.
 - No case holds a graph open in the runtime or reaches an `WYRELOG_E_IO`
   or `WYRELOG_E_NOMEM` pass-through from the loader, a shape, the compare
   or the execute.
 - The six suites' times on the macos-latest CI runner are not measured
   yet.
+
+### macOS tenant promotion
+
+Tenant promotion, `wyl_fact_offline_restore_tenant_promote_run`, runs on
+macOS by evidence since #1303 U6-11, opened in place: its gate now refuses
+only off Linux and macOS (`#if !defined(__linux__) &&
+!defined(__APPLE__)`). It takes a v7 tenant journal at F, every graph
+`FINALIZED` (F = S+4 for two graphs), to the v8 (`TENANT_PUBLISHED`)
+journal at F+1 in one policy transaction, and changes no file. The
+prologue is the Linux one: it takes the root writer lease, which answers
+`WYRELOG_E_BUSY` while another holder has it, loads the journal and the
+stored record, and refuses with `WYRELOG_E_POLICY` a stale revision, a
+record that does not hold the journal's bytes, a journal that is not a
+decided tenant `COMMIT` at v7 with its replacements selected, its policy
+generation unpublished and at least one graph, and any graph that is not
+`FINALIZED` with its attempt completed.
+
+It then reuses the selected loader of "macOS tenant FINALIZE step",
+`tenant_darwin_selected_provenance_load_all`: with no graph I/O it reads
+each graph's one `restore_selected` record, holds its evidence as the
+replacement evidence and rebuilds the old main's evidence from it, and
+refuses a missing, short or foreign record with `WYRELOG_E_POLICY`. The
+tenant-promote-darwin-loaded point follows. Graph by graph the run then
+takes the v7 quiescence, `tenant_commit_v7_quiesce`, whose own store
+reacquire runs when the runtime holds no entry for the graph, and opens the
+graph directory.
+
+Before the transaction the Apple arm runs the shapes alone,
+`tenant_finalize_shapes (&effect, FALSE)`: the lease, then for each graph
+its runtime check and its Darwin selected-cleanup shape by the rebuilt old
+evidence, which must be `TERMINAL` since every graph is `FINALIZED`. No main
+is read there. The tenant-promote-darwin-before-transaction point follows.
+On Linux the same place runs the whole effect, which there is the shapes
+alone.
+
+The store call, `wyl_policy_store_tenant_restore_selected_promote_with_effect`
+(`wyrelog/policy/store.c:48369`), has no platform arm. Under the
+coordinator fence and `BEGIN IMMEDIATE` it reloads the record and requires
+it exact, proves the claim and the journal again, validates the
+replacement rows and each graph's schema digest
+(`tenant_restore_selected_validate_locked`, `:48449`), requires the tenant
+sealed, and only then calls the effect (`:48474`); after the effect the
+claim and the validation run again (`:48478`). It then marks the journal
+published at F+1, makes
+each graph `ACTIVE` and unsealed, moves each provisioning record from
+`restore_selected` to `active` (`:48522`) without touching its evidence,
+verifies each replacement row, moves the tenant from sealed through
+`unsealing` to `active`, and deletes the tenant claim (`:48557`). The run
+answers a store result other than applied with `WYRELOG_E_BUSY`.
+
+The effect, `tenant_promotion_effect`, holds the Apple arm: the shapes
+again; then, for every graph, the tenant-promote-darwin-before-compare
+point and the compare of that graph's replacement evidence on a fresh
+descriptor, `wyl_fact_graph_directory_compare_darwin_replacement_evidence`
+against the journal's staged identity, logical size and checksum, wrapped
+in `darwin_post_publish_refusal`; then the lease and every graph's runtime
+again. Every graph is compared, not only the last one finalized, so a
+sibling's bytes changed after its own `FINALIZE` refuse here. The compares
+sit inside the transaction (critique F9 of the #1303 U6-11 plan): promotion
+makes each record's evidence `ACTIVE` and cannot be undone, so no other
+store statement may run between a compare and the commit. The price is
+that the compares hold the store's mutexes for a full read of every main;
+see the residuals below.
+
+The store premise (critique F8): the loader and the store's validation
+read the `restore_selected` record, the compares use the evidence the
+loader read from it, and promotion is correct
+only because that record is written once and no path deletes and reinserts
+it. The provisioning immutable trigger,
+`fact_graph_provisioning_immutable_trigger_sql`
+(`wyrelog/policy/store.c:11484-11516`, its Darwin evidence clauses at
+`:11510-11515`), refuses any change to evidence once set. The only
+provisioning `DELETE`s in `store.c` are
+`restore_selection_delete_old_locked` (`:46550`) and
+`tenant_restore_select_row_locked` (`:46641`), and both delete
+`phase='active'` only. No table references `fact_graph_provisioning`, and
+its own foreign key to `fact_graphs` has no `ON DELETE CASCADE`.
+
+Errors: a stale revision, a predicate, a loader refusal and the store's
+predicates and validation are `WYRELOG_E_POLICY`; a store result other
+than applied, such as a record that changed under it, is
+`WYRELOG_E_BUSY`; a held lease and a spent drain are `WYRELOG_E_BUSY`
+before the store call; the code of a lease or runtime recheck inside the
+effect passes out of it unwrapped and rolls the transaction back. The
+shapes and the compares are wrapped in `darwin_post_publish_refusal`,
+which answers `WYRELOG_E_INVALID`, `WYRELOG_E_NOT_FOUND` and
+`WYRELOG_E_BUSY` with `WYRELOG_E_POLICY` and passes `WYRELOG_E_IO`
+through, so a compare's `WYRELOG_E_BUSY`, as a writer
+while the main is hashed would cause, is `WYRELOG_E_POLICY` (critique F7).
+A stale revision is `WYRELOG_E_POLICY` here and `WYRELOG_E_BUSY` at the
+dispatcher's reload and at the v8 proof (#1589).
+
+States and crash windows:
+
+- A crash before the store call writes nothing; F stands and the same call
+  promotes.
+- A crash inside the effect rolls the transaction back; F stands.
+- Committed: the journal is v8 at F+1, each record `ACTIVE` with the
+  evidence it was selected with, each replacement row verified, the tenant
+  and the graphs `ACTIVE` and unsealed in policy, the tenant claim gone, and
+  the runtimes closed; the restore itself does not reopen them before the
+  v8 unseal, though an operator unseal or a boot can. Promotion at
+  F+1 answers `WYRELOG_E_POLICY`, its predicate requiring v7.
+- A lost commit response: the call answers `WYRELOG_E_IO` with the
+  promotion durable. After a reload the journal is v8 at F+1; promotion at
+  F answers `WYRELOG_E_POLICY`, the dispatcher's reload at F
+  `WYRELOG_E_BUSY`, and the dispatcher at F+1 hands the journal to the v8
+  proof, which finishes. Since #1303 U6-11 the comment on the dispatcher's
+  declaration says that a `WYRELOG_E_BUSY` or `WYRELOG_E_IO` can come after
+  an advanced step and a step's `WYRELOG_E_IO` after its durable commit
+  (review R3-1 and R3-2 of C2); the caller reloads the journal to tell.
+
+The guard (`tests/test-darwin-restore-bind-wiring.py`,
+`check_tenant_promote_rules`) pins the refusing gate with nothing read
+before it (E_TENANT_PROMOTE_GATE); `tenant_promotion_effect` compiled for
+Linux and macOS with its Apple arm exactly the shapes, one loop passing the
+before-compare point and one wrapped compare with no other exit, the lease
+check and one runtime loop, and its `#else` exactly the shapes
+(E_TENANT_PROMOTE_EFFECT); the run's one Apple arm before the store call
+exactly the shapes and the before-transaction point, its `#else` the Linux
+effect call, and no compare in the run itself (E_TENANT_PROMOTE_PRETXN);
+the loaded point directly after the loader (E_TENANT_PROMOTE_POINTS); and
+no unported call outside an `#else` (E_TENANT_PROMOTE_PORTED). The run is a
+member of the evidence read's order rule with the selected loader and, as
+anchors, the directory open and the store call
+(E_TENANT_RUN_PROVENANCE_ORDER). The self-test holds 28 mutants for it: 25
+under its five codes and 3 under E_TENANT_RUN_PROVENANCE_ORDER.
+
+`macos/tenant/promote/*` in `tests/test-fact-offline-backup-source.c`
+bring both graphs to v7 and finalize both before they promote; each
+refusal leaves F unchanged and ends with the same promotion succeeding.
+They run in three meson suites, which `fact-offline-restore-macos-tenant`
+excludes. The comments in `tests/meson.build` record them on one Apple M2
+Max: `fact-offline-restore-macos-tenant-promote` (`promote/step`, 4
+cases, 13.3 seconds alone and 35.0 inside the full run),
+`fact-offline-restore-macos-tenant-promote-evidence`
+(`promote/evidence`, 6 cases, 20.2 and 46.0) and
+`fact-offline-restore-macos-tenant-promote-namespace`
+(`promote/namespace`, 5 cases, 16.6 and 36.9).
+
+- `step/applied`: a stale revision answers `WYRELOG_E_POLICY`, a held lease
+  and a spent drain `WYRELOG_E_BUSY`; then promotion reads each main once,
+  every graph directory keeps its names and bytes and each main its
+  identity, and the records are `ACTIVE` with the rows verified; promotion
+  and `resume_one` at F+1 answer `WYRELOG_E_POLICY` with the journal
+  unchanged, and the v8 proof then finishes.
+- `step/crash-before-transaction` and `step/crash-in-effect`: the crash
+  windows above; `step/lost-response`: the lost commit response.
+- `evidence/no-evidence` and `evidence/foreign-evidence`: refused by the
+  loader before any graph is quiesced; `evidence/id-offsets`: bytes that
+  decode but name another graph directory or volume pass the `TERMINAL`
+  shape and refuse at their own graph's compare;
+  `evidence/sibling-artifact`: bytes naming another artifact refuse at
+  their graph's compare, zeta's after alpha's passed;
+  `evidence/selected-diverged` and `evidence/row-diverged`: a record and
+  its row no longer equal, refused by the store inside the transaction
+  before the effect, so before any compare.
+- `namespace/rewrite-before-transaction`: alpha's main rewritten in place
+  between the shapes and the store call, seen only by its compare;
+  `namespace/wedged-sibling`: zeta's main rewritten in place, alpha's
+  compare passes and zeta's refuses; `namespace/runtime-recheck`: the
+  runtime manager shut down during the effect, `WYRELOG_E_BUSY` from the
+  runtime check after the compares; `namespace/namespace`: a stray put
+  beside zeta's main at the before-transaction point refused by the shapes
+  inside the effect, then a file at alpha's rollback name, a stray WAL, a
+  substituted main and a main grown by one byte each refused by the shapes
+  before the transaction; `namespace/compare-busy`: the locator's
+  `WYRELOG_E_BUSY` while it hashes a main answered `WYRELOG_E_POLICY`.
+
+### macOS tenant terminal proof
+
+The tenant v8 terminal proof,
+`wyl_fact_offline_restore_tenant_commit_v8_prove_terminal`, runs on macOS
+since #1303 U6-11, opened in place: its gate refuses only off Linux and
+macOS. It keeps the Linux order and changes only the per-graph proof:
+
+1. It takes the root writer lease, loads the journal and the record,
+   answers a stale revision or a record that does not hold the journal's
+   bytes with `WYRELOG_E_BUSY`, refuses with `WYRELOG_E_POLICY`, among its
+   predicates, a journal that is not a published tenant `COMMIT` at v8 and
+   a graph that is not `FINALIZED`, and proves the store's v8 claim,
+   `wyl_policy_store_tenant_restore_reacquire_v8_prove`.
+2. On macOS it loads every graph's `ACTIVE` record,
+   `tenant_darwin_active_provenance_load_all`, and passes the
+   tenant-v8-darwin-loaded point.
+3. Graph by graph it takes the v8 quiescence, `tenant_commit_v8_quiesce`,
+   whose own store v8 reacquire runs when the runtime holds no entry for
+   the graph, and opens the graph directory.
+4. Graph by graph it checks the runtime, absorbs any WAL and proves the
+   graph `TERMINAL`: on Linux by the selected-cleanup shape, on macOS by
+   the published terminal proof below.
+5. It checks the lease, proves the store's v8 claim again and decodes the
+   journal into its output.
+6. It releases every directory and quiescence (and on macOS each held
+   evidence) and the lease.
+7. It passes tenant-v8-before-unseal, unseals and replays every graph,
+   keeping a graph an operator sealed or degraded
+   (`tenant_v8_operator_state`), passes tenant-v8-before-terminalize and
+   terminalizes: the journal is deleted and the receipt committed.
+
+The `ACTIVE` loader (`offline-restore-commit-authority-private.c:795-829`)
+lists the graph's provisioning with no graph I/O and requires exactly one
+record, `ACTIVE`, under the journal's replacement operation and the
+graph's store, with evidence of exactly 56 bytes; it decodes that evidence
+against the replacement into the held replacement evidence. A list error
+passes through as is; any other record, phase, operation, store or
+evidence length is `WYRELOG_E_POLICY`, and a decode refusal is
+`WYRELOG_E_POLICY` after clearing the held graph. Promotion
+changed only the record's phase, and the immutable trigger keeps the
+evidence it was selected with, so these are the bytes promotion compared.
+
+The WAL absorb comes before the proof, as on Linux, because the proof
+refuses any name beside the main but the lock. `tenant_v8_absorb_wal`
+opens the graph without recovery and closes it with
+`wyl_fact_store_close_final`, so DuckDB's shutdown checkpoint folds the WAL
+in, and refuses with `WYRELOG_E_POLICY` a WAL-family name that survives
+(see the tenant tail under "Restore replacement evidence"). The secure
+DuckDB bridge is present in `build-1303` and in CI, so a WAL is absorbed;
+the no-bridge arm, which answers `WYRELOG_E_POLICY`, cannot be tested,
+because the test binary is built only with the bridge
+(`tests/meson.build:432-433`). On macOS the opener proves the main by its
+`ACTIVE` evidence before the absorb writes:
+`wyrelog/fact/store-open-private.c` decodes the record's evidence against
+its operation (`:52-65`) and opens the provisioned pair with that evidence
+(`:85-89`).
+
+The proof, `wyl_fact_graph_restore_darwin_published_terminal_prove`
+(`wyrelog/fact/graph-locator-private.c:3472`, declared at
+`graph-locator-private.h:680`), is called wrapped in
+`darwin_post_publish_refusal`. It decodes the evidence first, which is
+pure, then checks the lease's authority, opens `facts.duckdb` through the
+held directory with `wyl_fact_graph_directory_open_file` (a missing main
+is `WYRELOG_E_POLICY`), and compares the evidence: the volume UUID and
+`ATTR_CMN_FILEID` of the held directory and of the opened main, under the
+capability gate (`volume_contract_for_fd`). The darwin-published-terminal
+point follows (`:3507`), then the inventory, then the authority again. The
+proof pins neither size nor device number (critique F1): a remount changes
+`st_dev`, and a live main grows. The inventory,
+`darwin_published_inventory` (`:3390`), is separate from the pre-promotion
+one: it requires the held directory unchanged, `facts.duckdb` to be the
+descriptor the evidence proved, at most the lock beside it, each a regular
+file with one link, mode 0600 and the effective UID as owner, the lock not
+the old main by file ID, and nothing else.
+
+Crash windows: nothing in policy is written before terminalize, so a
+refusal or a crash before it leaves the journal at P, though the absorb may
+already have folded a WAL into a main and the unseal may have reopened
+graphs. An `WYRELOG_E_IO` during or after the unseal and before terminalize
+leaves P with none, some or all graphs open, and a retry proves them again
+and finishes. A graph an operator seals before the unseal stays sealed and
+is terminalized as such. A lost terminalize response: the call answers
+`WYRELOG_E_IO` with the terminalize durable; after a reload the journal is
+gone and the receipt committed, and the v8 proof and the dispatcher answer
+`WYRELOG_E_NOT_FOUND`. `resume_one` stays `WYRELOG_E_POLICY` on macOS until
+#1303 U6-12.
+
+A `WYRELOG_E_NOT_FOUND` from the v8 proof means finished only if a reload
+of the journal also answers `WYRELOG_E_NOT_FOUND` and the receipt is
+committed. The proof's own `WYRELOG_E_NOT_FOUND` is wrapped, but the graph
+directory open, the absorb's opener (a WAL with no main) and the runtime
+check are not, as on Linux, and each can answer it with the journal still
+at P (C4-N2).
+
+After promotion the restore cannot be undone: the tenant and the graphs are
+`ACTIVE` in policy, the restore itself does not reopen the runtimes before
+the v8 unseal, and a refusal leaves the journal at P. A retry finishes once
+the cause is removed for a stray name (`.DS_Store` or a DuckDB
+`facts.duckdb.tmp` directory among them), a file at a rollback name, a
+second link, a changed effective UID and `WYRELOG_E_BUSY`. A WAL-family
+name (`facts.duckdb.wal`, `facts.duckdb.wal.checkpoint`,
+`facts.duckdb.wal.recovery`) is not a stray by appearance: the absorb sends
+all three to its opener, which also leaves one in place and answers
+`WYRELOG_E_POLICY` for a `DEGRADED` graph or a full concurrent-open quota
+(`offline-restore-commit-authority-private.c:5182-5216`), and a
+`.wal.checkpoint` left by an interrupted checkpoint carries committed rows
+(`docs/duckdb-fixed-wal-lifecycle-evidence.md`). Deleting one can lose
+those rows with no error; retry once the graph or the quota allows the
+absorb, and set aside rather than delete a WAL-family name that survives a
+clean absorb (`step/wal-left`). No retry finishes after a substituted or
+cloned main, a volume migration or snapshot rollback, a row diverged from
+its record, or a graph-scoped operation that interloped after promotion. No
+operator path to clear a stuck macOS v8 journal is documented yet.
+
+Daemon reachability: these macOS gates keep every daemon path refused, so
+only an in-process library caller reaches promotion, the v8 proof and
+their states. Bind-all refuses behind `#ifndef __linux__`
+(`offline-restore-commit-authority-private.c:2798`), tenant commit
+admission behind `#if defined(__APPLE__) || defined(G_OS_WIN32)`
+(`offline-restore-prepare-private.c:441`) and `resume_one` behind `#ifndef
+__linux__` (`offline-restore-resume-private.c:810`), and the daemon's
+tenant resume calls the selected-cleanup dispatcher only after `resume_one`
+returns a v8 journal (`wyrelog/daemon/http.c:17703-17710`). All four stay
+refused until #1303 U6-12.
+
+The guard (`check_tenant_v8_rules`) pins the refusing gate with nothing
+read before it (E_TENANT_V8_GATE); for every graph, after its runtime
+check, the absorb and then one Apple arm that is exactly the wrapped proof,
+its `#else` the Linux shape and its `TERMINAL` test, the proof and the
+absorb called once each, the size-pinned replacement compare never, and
+the store's v8 reacquire exactly twice, the second after the proof loop
+(E_TENANT_V8_ARM); the `ACTIVE` loader's two exact refusals and its decode
+(E_TENANT_V8_ACTIVE_PROVENANCE); the loaded point, once, and no other
+point passed by the Darwin checkpoint (E_TENANT_V8_POINTS); and no unported
+call outside an `#else` (E_TENANT_V8_PORTED). The run is a member of the
+evidence read's order rule with the `ACTIVE` loader after its first
+reacquire (E_TENANT_RUN_PROVENANCE_ORDER). The self-test holds 41 mutants
+for it: 37 under its five codes and 4 under E_TENANT_RUN_PROVENANCE_ORDER,
+beside the 10 of E_TENANT_V8_OPERATOR_STATE and the 3 of
+E_TENANT_V8_ABSORB_CLOSE that predate #1303 U6-11. `check_published_terminal`
+pins the proof itself with 24 mutants (E_DARWIN_PUBLISHED_TERMINAL): its
+Apple placement, no call of the pre-promotion inventory, the namespace
+core, the witness opener, the shapes or the byte compare, the authority
+check, then the evidence compare, then the inventory, then the authority
+again, the last argument refusal before any authority check, neither
+`st_size` nor `domain` named, and the inventory's names and stat pins.
+
+`/fact/macos-object-identity/restore-darwin-published-terminal/*` in
+`tests/test-fact-graph-locator-macos.c` cover the proof alone: `ok`,
+`grown`, `device`, `rollback`, `stray`, `extra`, `old-lock`, `links`,
+`substituted`, `evidence`, `invalid`, `authority` and `lock-type`.
+`macos/tenant/v8/*` in `tests/test-fact-offline-backup-source.c` bring
+both graphs to v7, finalize and promote both, and prove the restore
+terminal; each refusal leaves P unchanged and ends with the same proof
+finishing. They run in two meson suites, which
+`fact-offline-restore-macos-tenant` excludes. The comments in
+`tests/meson.build` record them on one Apple M2 Max:
+`fact-offline-restore-macos-tenant-v8` (`v8/step`, 6 cases, 21.7 seconds
+alone and 82.8 inside the full run) and
+`fact-offline-restore-macos-tenant-v8-recovery` (`v8/recovery`, 5 cases,
+17.2 and 66.3).
+
+- `step/applied`: the v7 journal refused by the predicate before
+  promotion; a stale revision, a held lease and a spent drain answer
+  `WYRELOG_E_BUSY`; then the proof finishes, and the proof and the
+  dispatcher answer `WYRELOG_E_NOT_FOUND` and `resume_one`
+  `WYRELOG_E_POLICY`.
+- `step/grown-main`: alpha's main grown in place keeps its file ID and
+  finishes; `step/wal`: a WAL left by a write after promotion is absorbed
+  and its row survives; `step/wal-left`: a `.wal.checkpoint` the absorb
+  cannot clear refuses there, before the proof.
+- `step/namespace`: a file at alpha's rollback name and a stray beside
+  zeta's main refuse at their inventory, after the evidence compare; zeta's
+  main substituted refuses at zeta's compare; a second link to alpha's main
+  refuses before alpha's terminal point; a `WYRELOG_E_BUSY` injected at
+  the terminal point is `WYRELOG_E_POLICY`. None unseals a graph.
+- `step/evidence`: missing evidence and another graph's bytes refused by
+  the loader before any graph is quiesced; bytes naming another artifact
+  refused at zeta's compare.
+- `recovery/terminalize-io`, `recovery/sealed-at-unseal` and
+  `recovery/lost-terminalize`: the windows above;
+  `recovery/no-runtime-entry`: with a fresh runtime manager the v8
+  quiescence's store reacquire runs and the proof finishes;
+  `recovery/divergence`: with a fresh runtime manager, zeta's row moved off
+  verified at the loaded point is refused by that reacquire before any
+  graph is proved.
+
+What the guard and the tests do not cover, for promotion and the v8 proof:
+
+- The in-transaction stall (critique F9): promotion holds
+  `graph_authority_mutex` and the store connection mutex (the coordinator
+  fence, `wyrelog/policy/store.c:9025`, and `BEGIN IMMEDIATE` from `:9276`)
+  for about the sum of the graphs' main sizes times 3.11 s per GiB with a
+  warm cache, the rate measured under "Restore replacement evidence", plus
+  the device read with a cold cache. Every store call in the process waits.
+- Times: on the #1303 U6-11 C4 tree a full local run under load took 67.25
+  seconds for `promote` (4 cases), 92.41 for `promote-evidence` (6), 78.81
+  for `promote-namespace` (5), 95.41 for `selected-cleanup` (6), 90.96 for
+  `v8` (6), 73.27 for `v8-recovery` (5), 59.83 for `finalize` (4), 75.71
+  for `finalize-recovery` (5), 93.03 for `finalize-namespace` (6), 110.27
+  for `finalize-evidence` (7) and 141.29 for the guard self-test, each
+  against a 300-second timeout; 397 tests passed, none failed and 6 were
+  skipped. The `tests/meson.build` comments still carry the earlier
+  figures quoted above and were not refreshed. The macos-latest CI runner
+  has not measured these suites.
+- A compare's `WYRELOG_E_BUSY` is `WYRELOG_E_POLICY` (critique F7, F10,
+  #1589). On macOS the widenings a caller sees are the dispatcher's
+  `WYRELOG_E_BUSY` at F after promotion and the v8 proof's
+  `WYRELOG_E_BUSY` on a stale revision; promotion answers a stale revision
+  `WYRELOG_E_POLICY`.
+- `tenant_finalize_shapes` requires a `FINALIZED` graph `TERMINAL` on both
+  platforms, and no case witnesses that refusal: only the locator's `DUAL`
+  evidence refusal is exercised, which needs a hard link from outside, and
+  the v8 proof refuses after it (C2 R2-1).
+- `darwin_tenant_terminal` checks, since C4, the journal `NOT_FOUND`, the
+  receipt committed with a graph count of 2, the tenant `ACTIVE` and
+  unsealed, the records `ACTIVE` with their evidence, each graph authority
+  `ACTIVE`, unsealed and with its runtime open, or, for a graph an
+  operator sealed, `SEALED` with its runtime closed, and the rollback
+  names gone.
+  The graph and tenant lifecycle right after promotion, before the v8
+  proof, is not asserted: `darwin_tenant_promoted` checks only the records
+  `ACTIVE` and the rows verified, so neither the lifecycle nor the
+  tenant-claim delete (`store.c:48557`) is asserted before v8 (C2 R2-2).
+- `namespace/runtime-recheck` shuts the runtime manager down, so it
+  exercises only the runtime check's lookup error, not an admission other
+  than `CLOSED` (critique F5).
+- If the seam wiring escaped `#ifdef __APPLE__`, only the scratch views
+  script would catch it; the in-effect lease recheck is caught only by the
+  guard (C2 C-1, C-2).
+- The inventory's directory `stat_matches` (`graph-locator-private.c:3405`)
+  and its before-and-after `same_stat` (`:3462`) are untested; the gate-off
+  path is untested, since it needs a non-APFS mount; the scan cap `++count
+  > 4` (`:3425`) is a safety bound that never decides; the guard does not
+  pin that the main is opened through `wyl_fact_graph_directory_open_file`,
+  though `substituted` kills a raw open behaviourally (C3 R4, N2, N4).
+- The lock is refused as the old main by file ID alone. APFS does not
+  reuse file IDs, so a false match refuses rather than admits (C3).
+- The guard does not see an `#ifndef __APPLE__` wrapped around a v8
+  statement: the absorb, the second reacquire, the runtime check, or the
+  seam wiring (C4 F4, C4-N1, M12). `step/wal` and `step/wal-left` catch the
+  absorb case.
+- The `ACTIVE` loader's phase and store pins have no dedicated case: the
+  phase pin dies behaviourally with the production mutant
+  `loader-selected`, which calls the selected loader instead and fails
+  every case, and only the guard kills the store pin (C4 A2). No case
+  unseals one graph and stops; `recovery/terminalize-io` covers the
+  superset (C4-N3).
+- Between promotion and the v8 receipt the tenant claim is gone (promotion
+  deletes it, `wyrelog/policy/store.c:48557`), and the graph-claim insert
+  guard (`:1091-1097`) checks only tenant claims, so it does not exclude a
+  graph-scoped restore in that window; no other fence was found:
+  `fact_graph_create_tenant_restore_fence` (`:21920`) fences only graph
+  creation. The window fails closed by reading, untested: the `ACTIVE`
+  loader (not one record, or another operation), the v8 reacquire's
+  live-graph check or the identity proof refuses. Linux is the same. It is
+  a permanent refusal.
+- The no-bridge `WYRELOG_E_POLICY` arm of the absorb cannot be tested (C4 F5).
+  A main on a shifted device cannot be reached without forging the
+  journal; the locator's `device` case covers it.
 
 ## Restore replacement evidence
 
@@ -2531,7 +3011,9 @@ creation in the tenant already answer `BUSY` until `resume` completes.
 `tests/test-fact-offline-restore-journal-store.c` pins the predicate on
 every platform (`tenant-published/*`), and
 `tests/test-fact-offline-backup-source.c` pins the Linux tail
-(`restore-unseal-recovery/tenant-published-*`).
+(`restore-unseal-recovery/tenant-published-*`) and, since #1303 U6-11, the
+macOS v8 tail, whose re-proof is the published terminal proof by evidence
+(`macos/tenant/v8/*`; see "macOS tenant terminal proof").
 
 The seal no longer produces that state (#1569). The daemon could: a graph
 is created with no runtime entry, and its first schema register or mutation
@@ -2576,7 +3058,10 @@ graph seal bit, so it cannot produce this state.
 | Tenant v7, a graph's `FINALIZE` pending, `DUAL` or `TERMINAL` (macOS) | `FINALIZE` at the begun revision skips `BEGIN`, accepts `DUAL` or, once the unlink stayed after a rolled-back transaction, `TERMINAL`, compares the target's bytes and completes; the selected-cleanup dispatcher runs it before any fresh graph. A call at the earlier revision is `POLICY`. |
 | Tenant v7, `FINALIZE` begin response lost (macOS) | The call answered `IO` with `BEGIN` durable: after a reload the target is `UNKNOWN` at the next revision, and the pending row above applies. |
 | Tenant v7, `FINALIZE` completion response lost (macOS) | The call answered `IO` with `COMPLETE` durable: after a reload the target is `FINALIZED` and its rollback name gone; `FINALIZE` of it is `POLICY`, with no replay and no tenant per-graph terminal proof. The selected-cleanup dispatcher skips it. |
-| Tenant v7, every graph `FINALIZED`, through the selected-cleanup dispatcher (macOS) | The dispatcher answers `POLICY` from promotion, which is not ported to macOS (#1303 U6-11), with its output cleared and the journal at the revision its last `FINALIZE` committed; a rerun answers the same with the journal unchanged. A reload that shows every graph `FINALIZED` tells this from a wedge; nothing needs repair. The v7 proof, `FINALIZE`, promotion and `resume_one` answer `POLICY`. |
+| Tenant v7, every graph `FINALIZED` at F (macOS) | Promotion, directly or as the selected-cleanup dispatcher's step, loads every `restore_selected` record with no graph I/O, requires every graph's shape `TERMINAL` before the transaction and again inside it, compares every replacement's bytes on a fresh descriptor inside the transaction, rechecks the lease and every runtime, and publishes the journal at v8 (F+1) with every record `ACTIVE`; a damaged record, row, namespace or main, a compare `BUSY` and a stale revision are `POLICY`, a held lease, a spent drain and a runtime recheck `BUSY`, with F unchanged and no file changed. A crash before or inside the transaction leaves F, which the same call promotes. The v7 proof, `FINALIZE` and `resume_one` answer `POLICY`. |
+| Tenant promotion response lost (macOS) | The call answered `IO` with the promotion durable: after a reload the journal is v8 at F+1 with every record `ACTIVE`. Promotion at F answers `POLICY` and the dispatcher's reload at F `BUSY`, each with the journal unchanged; the dispatcher or the v8 proof at F+1 finishes. Reload the journal to tell a lost response from a refusal; an `IO` or `BUSY` can also come after an advanced step (`offline-restore-resume-private.h`). |
+| Tenant journal at v8 (`TENANT_PUBLISHED`) at P (macOS) | The v8 proof, directly or as the selected-cleanup dispatcher's step, reacquires the store's v8 claim, loads every `ACTIVE` record with no graph I/O, absorbs any WAL and proves every live main by its `ACTIVE` evidence through the held directory, any size and device number, with only the lock beside it, then reacquires again, unseals and replays every graph and terminalizes. A stray, a file at a rollback name, a second link, a substituted main, damaged evidence and a proof `BUSY` are `POLICY` with P unchanged and no graph unsealed; a stale revision, a held lease and a spent drain `BUSY`. An `IO` during or after the unseal and before terminalize leaves P with none, some or all graphs reopened, which a retry finishes. A WAL-family name the absorb leaves is `POLICY` before the proof; it is not a stray to delete (see "macOS tenant terminal proof"). Promotion and `resume_one` answer `POLICY`. |
+| Tenant terminalize response lost (macOS) | The call answered `IO` with the terminalize durable: after a reload the journal is gone and the receipt committed. The v8 proof and the dispatcher answer `NOT_FOUND`. A `NOT_FOUND` from the v8 proof means finished only if a journal reload also answers `NOT_FOUND` and the receipt is committed, since a missing graph directory, a WAL without a main and the runtime check can answer it with the journal still at P (see "macOS tenant terminal proof"). |
 | `selected_pending_cleanup`, `FINALIZE` not begun, replayed by the select resume dispatcher (macOS) | Read-only: `DUAL` and the replacement compare, then the stored journal returned byte for byte; `TERMINAL`, a mismatch or a row without evidence is `POLICY`, and a journal or row changed during the proof is `BUSY`. |
 | `selected_pending_cleanup`, `FINALIZE` not begun (macOS) | `FINALIZE` requires `DUAL`, the old main proved at the rollback name by the old evidence rebuilt from the `restore_selected` evidence and the journal; a mismatch, an absent rollback name or a changed device is an operator wedge. |
 | `selected_pending_cleanup`, `FINALIZE` pending (macOS) | `FINALIZE` accepts `DUAL` or `TERMINAL`, compares the replacement evidence on both and finishes; any other shape is an operator wedge. |
@@ -2700,19 +3185,23 @@ copy, three tampers of it (other bytes, NULL against bytes, bytes against
 NULL), and the macOS refusals. `select-carries` also checks that the
 provisioning immutable trigger keeps the evidence across a raw
 `restore_selected -> active` UPDATE and refuses any change to it; that
-probes the trigger only, not promotion. Only the non-Apple branch of
+probes the trigger only, not promotion, which `macos/tenant/promote/*`
+exercise on macOS since #1303 U6-11. Only the non-Apple branch of
 `select-unevidenced` and the Linux tenant flows in
 `tests/test-fact-offline-backup-source.c` select a row with NULL evidence,
 so only they would catch `=` written for `IS`; macOS never selects one. The
 fact-level tenant companion step also runs on macOS since #1303 U6-8, under
 `macos/tenant/companion/*`, and the fact-level tenant selection and the
 replacements dispatcher since #1303 U6-9, under `macos/tenant/select/*` and
-`macos/tenant/replacements/*`, and the tenant v7 proof, `FINALIZE` and the
+`macos/tenant/replacements/*`, the tenant v7 proof, `FINALIZE` and the
 selected-cleanup dispatcher since #1303 U6-10, under `macos/tenant/v7/*`,
-`macos/tenant/finalize/*` and `macos/tenant/selected-cleanup/*`
+`macos/tenant/finalize/*` and `macos/tenant/selected-cleanup/*`, and
+promotion and the v8 terminal proof since #1303 U6-11, under
+`macos/tenant/promote/*` and `macos/tenant/v8/*`
 (`tests/test-fact-offline-backup-source.c`; see "macOS tenant companion
 step", "macOS tenant select step", "macOS tenant v7 proof", "macOS tenant
-FINALIZE step" and "macOS tenant selected-cleanup dispatcher").
+FINALIZE step", "macOS tenant selected-cleanup dispatcher", "macOS tenant
+promotion" and "macOS tenant terminal proof").
 `tests/test-policy-store.c` pins the four shipped shapes, the unowned pairs
 and the insert-guard steps from `pre_darwin_replacement` and
 `pre_darwin_tenant_replacement`, including a file-backed reopen;
