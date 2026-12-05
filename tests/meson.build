@@ -278,13 +278,16 @@ test('darwin-restore-bind-wiring', python3,
   env : python_strict_encoding_env,
   timeout : 120,
 )
+# The self test reruns the whole check once per mutant.  At #1303 U6-10:
+# 75.8 seconds alone on one Apple M2 Max, and 78.3 seconds each with three
+# copies in parallel there; 120 left too little room for a loaded runner.
 test('darwin-restore-bind-wiring-self', python3,
   args : [
     darwin_restore_bind_wiring_checker,
     '--self-test',
   ],
   env : python_strict_encoding_env,
-  timeout : 120,
+  timeout : 300,
 )
 
 posix_errno_capability_pair_checker = files(

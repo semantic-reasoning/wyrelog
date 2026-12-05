@@ -368,25 +368,65 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
   right after the switch is ``if (rc != WYRELOG_E_OK) return rc;``, so a
   step's or the proof's POLICY or BUSY reaches the caller as is rather
   than being retried in process (E_TENANT_V5_RUN_NO_RETRY);
-- the #else of the gate of wyl_fact_offline_restore_tenant_replacements_run
-  (#1303 U6-9) holds no conditional (E_TENANT_REPLACEMENTS_RUN_ARMS); it
-  calls the v5 completion proof, the reservation, the companion step, the
-  selection and the v7 proof exactly once each, the last as the operand of
-  a ``return`` (E_TENANT_REPLACEMENTS_RUN_STEPS); of the store entries it
-  calls only wyl_fact_offline_restore_journal_store_load,
-  wyl_policy_store_offline_restore_load and, twice,
-  wyl_policy_store_tenant_restore_replacement_phases_load, in that order,
-  and none of the calls E_TENANT_V5_RUN_DIRECT bans
-  and calls no wyl_fact_offline_restore_tenant_* run but its five steps
-  (E_TENANT_REPLACEMENTS_RUN_DIRECT); and it never compares rc with a
-  refusal, never resets rc to WYRELOG_E_OK, has no continue or goto and no
-  loop but the reload loop and its two phase counts, and both the reload's
-  and the
-  step's refusal are returned as they are, so a step's POLICY or BUSY
-  reaches the caller rather than being retried in process
-  (E_TENANT_REPLACEMENTS_RUN_NO_RETRY).  It names no Darwin entry itself:
-  every macOS difference lives behind the runs it calls, each with its own
-  rules, the v7 proof it ends with among them (check_tenant_v7_rules).
+- wyl_fact_offline_restore_tenant_replacements_run (#1303 U6-9; tightened
+  in U6-10).  The rules read the #else of its gate, comments stripped and
+  literals blanked.
+
+  - ARMS: the #else holds no preprocessor directive at all.  No
+    conditional, no #define and no #undef
+    (E_TENANT_REPLACEMENTS_RUN_ARMS).
+  - STEPS: it calls the v5 completion proof, the reservation, the
+    companion step, the selection and the v7 proof once each.  The v7
+    proof is the operand of a ``return``.  Each other step is called as
+    ``rc = <step> (``, so no step's result is dropped (unrouted_steps;
+    E_TENANT_REPLACEMENTS_RUN_STEPS).
+  - DIRECT: its store entries are wyl_fact_offline_restore_journal_store_load,
+    wyl_policy_store_offline_restore_load and twice
+    wyl_policy_store_tenant_restore_replacement_phases_load, in that
+    order.  It makes none of the calls E_TENANT_V5_RUN_DIRECT bans.  Of
+    the wyl_fact_offline_restore_* family it names exactly its five steps
+    and the journal helpers _journal_store_load, _encode and _clear, and
+    each only to call it (restore_run_calls, uncalled_run_tokens;
+    E_TENANT_REPLACEMENTS_RUN_DIRECT).
+  - NO_RETRY (E_TENANT_REPLACEMENTS_RUN_NO_RETRY), each clause with its
+    own message:
+    - rc is never compared with a refusal;
+    - there is no continue, goto or break;
+    - rc is assigned only one call of a store entry, step or journal
+      helper, or WYRELOG_E_BUSY or WYRELOG_E_POLICY.  So never 0, a cast,
+      a ternary, WYRELOG_E_OK, another variable or another call.  It is
+      written no other way: no compound assignment, ++, -- or ``&rc``.
+      No parenthesised ``rc`` appears at all, read or write; that is a
+      deliberate over-approximation (rc_assignment_outliers);
+    - rc has exactly one declarator, so no inner rc shadows it
+      (rc_declarations);
+    - its rc assignments equal TENANT_REPLACEMENTS_RUN_RC_SEQUENCE in
+      order.  Each entry pairs the heads that control the assignment
+      with what it assigns (rc_guarded_sequence).  So a dropped, weakened
+      or inverted ``if (rc == WYRELOG_E_OK)``, an added assignment or a
+      moved one fails;
+    - its returns equal TENANT_REPLACEMENTS_RUN_RETURN_SEQUENCE in
+      order, each paired with its controlling heads (return_sequence).
+      So the reload's and the step's refusal are returned before the
+      next pass, and an added ``return WYRELOG_E_OK;``, or a refusal
+      return wrapped in a new condition, fails.
+
+    The error names the pin that moved, the first entry that differs and
+    the whole observed sequence, ready to paste.  A meant change updates
+    the pin after review.
+  - It has no while, so no do-while, and no switch, so no case or
+    default label (TENANT_CONTROL_KEYWORD).  controlling_heads reads no
+    braceless ``do`` and no ``case`` label as a head, so without this
+    rule either could rerun a step or hide a refusal return from both
+    pinned sequences; the ban keeps them out of every body the sequences
+    are read on.  A ``for`` is a head, so a new for loop around a step or
+    a return moves a pinned entry.
+  - It names no Darwin entry itself.  Every macOS difference lives behind
+    the runs it calls, each with its own rules, the v7 proof among them
+    (check_tenant_v7_rules).
+  - Limits: this is a regex guard, not a C parser.  A macro defined
+    elsewhere in the file and expanded in the body is invisible to it,
+    and so is a helper outside the body that is handed rc's value.
 
 Tenant bind-all rule (check_tenant_bind_all_rules), on the authority
 source: the first conditional of
@@ -979,6 +1019,7 @@ arm's cast pass in every gated dispatcher.
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from dataclasses import dataclass
@@ -2461,6 +2502,8 @@ TENANT_V5_RUN_SWITCH = re.compile(r"(?<![\w])switch\s*\(\s*selected->next_op"
                                   r"\s*\)")
 TENANT_V5_RUN_REFUSAL_RETURN = re.compile(
     r"\s*if\s*\(\s*rc\s*!=\s*WYRELOG_E_OK\s*\)\s*return\s+rc\s*;")
+TENANT_CONTROL_KEYWORD = re.compile(
+    r"(?<![\w])(?:while|switch)(?![\w])")
 TENANT_V5_RUN_RETRY_COMPARE = re.compile(
     r"(?<![\w])rc\s*[!=]=\s*WYRELOG_E_(?!OK\b)\w+")
 TENANT_V7_PROVE = "wyl_fact_offline_restore_tenant_commit_v7_prove_selected"
@@ -2473,20 +2516,404 @@ TENANT_REPLACEMENTS_RUN_STORE_CALLS = [
     "wyl_policy_store_tenant_restore_replacement_phases_load",
     "wyl_policy_store_tenant_restore_replacement_phases_load",
 ]
+# Every call of the offline-restore family: a dispatcher may name only its
+# own steps and the journal helpers of it (#1303 U6-10 C3).
 TENANT_RUN_CALL = re.compile(
-    r"(?<![\w])(wyl_fact_offline_restore_tenant_\w+)\s*\(")
+    r"(?<![\w])(wyl_fact_offline_restore_\w+)\s*\(")
+TENANT_JOURNAL_HELPERS = tuple(
+    f"wyl_fact_offline_restore_journal_{helper}"
+    for helper in ("store_load", "encode", "clear"))
 # Its loops: the reload loop and the two phase counts.
-TENANT_REPLACEMENTS_RUN_LOOPS = ["for", "for", "for"]
-TENANT_LOOP_KEYWORD = re.compile(r"(?<![\w])(?:for|while|do)(?![\w])")
-TENANT_RC_RESET = re.compile(
-    r"(?<![\w!=<>])rc\s*=(?!=)\s*WYRELOG_E_OK(?![\w])")
-# The reload's refusal and the step's, each returned as it is.
-TENANT_REPLACEMENTS_RUN_RETURNS = (
-    "if(rc!=WYRELOG_E_OK){wyl_policy_offline_restore_record_free(record);"
-    "returnrc;}",
-    "wyl_policy_offline_restore_record_free(record);if(rc!=WYRELOG_E_OK)"
-    "returnrc;revision=result.revision;steps++;}",
+# A plain assignment to rc, a declaration's initialiser included.
+TENANT_RC_ASSIGNMENT = re.compile(r"(?<![\w.>])rc\s*=(?!=)")
+# Every other write to rc: a compound assignment, an increment or a
+# decrement, any parenthesised rc, which no dispatcher needs, and any
+# address of rc.
+TENANT_RC_OTHER_WRITE = re.compile(
+    r"(?<![\w.>])rc\s*(?:[-+*/%&|^]|<<|>>)=(?!=)"
+    r"|(?:\+\+|--)\s*rc(?![\w])|(?<![\w.>])rc\s*(?:\+\+|--)"
+    r"|\(\s*rc\s*\)"
+    r"|(?<!&)&(?!&)\s*\(?\s*rc(?![\w])")
+# The only constants a dispatcher may assign to rc: refusals.
+TENANT_RC_REFUSAL = re.compile(r"WYRELOG_E_(?:BUSY|POLICY)")
+# A declarator of rc: a type-like token (a capitalised or ``_t`` name or a
+# C or GLib scalar) then ``rc`` or ``*rc``, or a later declarator of a comma
+# list, ``T a, rc = ...``.  ``n * rc`` is a product, not a declarator.
+TENANT_RC_DECLARATION = re.compile(
+    r"(?<![\w])(?!(?:return|else|sizeof|case|goto|do)(?![\w]))"
+    r"(?:[A-Z]\w*|\w+_t|g?u?int\d*|g?u?long|g?u?short|g?char|gboolean"
+    r"|gsize|gssize|gpointer|gconstpointer|unsigned|signed|double|float"
+    r"|gdouble|gfloat)\s*\**\s+\**\s*rc\s*[=;,\[)]"
+    r"|,\s*\**\s*rc\s*(?:=(?!=)|[;\[])")
+# Each wyl_fact_offline_restore_* name, called or not.
+TENANT_RUN_TOKEN = re.compile(
+    r"(?<![\w])(wyl_fact_offline_restore_\w+)(?![\w])(\s*\()?")
+# The replacements dispatcher's rc assignments and its returns, each in
+# source order as the heads that control it and its operand
+# (rc_guarded_sequence, return_sequence).  An order, so an allowlisted call
+# moved after a step shows; the heads, so a dropped, weakened or inverted
+# ``if (rc == WYRELOG_E_OK)``, or a refusal return wrapped in a new
+# condition, shows.  Update both with the dispatcher, after review: the
+# error prints the whole observed sequence ready to paste.
+TENANT_REPLACEMENTS_RUN_RC_SEQUENCE = [
+    ("for(;;)",
+     "wyl_fact_offline_restore_journal_store_load(...)"),
+    ("for(;;) > if(rc==WYRELOG_E_OK)",
+     "wyl_policy_store_offline_restore_load(...)"),
+    ("for(;;) > if(rc==WYRELOG_E_OK)",
+     "wyl_fact_offline_restore_journal_encode(...)"),
+    ("for(;;) > if(rc==WYRELOG_E_OK&&(journal.revision!=revision||"
+     "record->revision!=revision||!g_bytes_equal(canonical,record->"
+     "journal_blob)))",
+     "WYRELOG_E_BUSY"),
+    ("for(;;) > if(rc==WYRELOG_E_OK&&("
+     "journal.scope!=WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT||"
+     "journal.decision!=WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT||"
+     "journal.graphs==NULL||journal.graphs->len==0||"
+     "journal.policy_generation_published||"
+     "journal.lifecycle_handoff_complete))",
+     "WYRELOG_E_POLICY"),
+    ("for(;;) > if(rc==WYRELOG_E_OK&&(journal.graphs->len+2!=limit||("
+     "steps>=limit&&"
+     "journal.version!=WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_SELECTED_V"
+     "ERSION)))",
+     "WYRELOG_E_POLICY"),
+    ("for(;;) > if(rc==WYRELOG_E_OK&&deadline>0) > if(remaining<=0)",
+     "WYRELOG_E_BUSY"),
+    ("for(;;) > if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERS"
+     "ION)",
+     "wyl_fact_offline_restore_tenant_commit_v5_prove_complete(...)"),
+    ("for(;;) > if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERS"
+     "ION) > if(rc==WYRELOG_E_OK) > if(deadline>0) > if(remaining<=0)",
+     "WYRELOG_E_BUSY"),
+    ("for(;;) > if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERS"
+     "ION) > if(rc==WYRELOG_E_OK)",
+     "wyl_fact_offline_restore_tenant_reserve_replacements_run(...)"),
+    ("for(;;) > if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERS"
+     "ION) > if(rc==WYRELOG_E_OK&&result.revision<=revision)",
+     "WYRELOG_E_POLICY"),
+    ("for(;;) > else if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMEN"
+     "TS_VERSION)",
+     "wyl_policy_store_tenant_restore_replacement_phases_load(...)"),
+    ("for(;;) > else if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMEN"
+     "TS_VERSION) > if(rc==WYRELOG_E_OK&&selected_graph!=NULL)",
+     "wyl_fact_offline_restore_tenant_companion_sync_run(...)"),
+    ("for(;;) > else if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMEN"
+     "TS_VERSION) > if(rc==WYRELOG_E_OK&&selected_graph!=NULL) > if("
+     "rc==WYRELOG_E_OK)",
+     "wyl_policy_store_tenant_restore_replacement_phases_load(...)"),
+    ("for(;;) > else if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMEN"
+     "TS_VERSION) > if(rc==WYRELOG_E_OK&&selected_graph!=NULL) > if("
+     "rc==WYRELOG_E_OK) > if(rc==WYRELOG_E_OK&&(after_synced!=synced+1||"
+     "result.revision!=revision))",
+     "WYRELOG_E_POLICY"),
+    ("for(;;) > else if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMEN"
+     "TS_VERSION) > else if(rc==WYRELOG_E_OK)",
+     "wyl_fact_offline_restore_tenant_select_replacements_run(...)"),
+    ("for(;;) > else if("
+     "journal.version==WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_REPLACEMEN"
+     "TS_VERSION) > else if(rc==WYRELOG_E_OK) > if(rc==WYRELOG_E_OK&&("
+     "synced!=journal.graphs->len||result.revision<=revision))",
+     "WYRELOG_E_POLICY"),
+    ("for(;;) > else",
+     "WYRELOG_E_POLICY"),
+]
+TENANT_REPLACEMENTS_RUN_RETURN_SEQUENCE = [
+    ("for(;;) > if(rc!=WYRELOG_E_OK)", "rc"),
+    ("for(;;) > if(journal.version=="
+     "WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_SELECTED_VERSION)",
+     "wyl_fact_offline_restore_tenant_commit_v7_prove_selected(...)"),
+    ("for(;;) > if(rc!=WYRELOG_E_OK)", "rc"),
+]
+
+
+def restore_run_calls(text: str) -> set[str]:
+    """Every wyl_fact_offline_restore_* function ``text`` calls."""
+    return set(TENANT_RUN_CALL.findall(text))
+
+
+def blank_literals(text: str) -> str:
+    """``text`` with the inside of every string and character literal
+    blanked, comments kept, so no literal is read as code."""
+    return COMMENT_OR_LITERAL.sub(
+        lambda m: (m.group(0) if m.group(0).startswith(("/*", "//"))
+                   else m.group(0)[0] + " " * (len(m.group(0)) - 2)
+                   + m.group(0)[-1]), text)
+
+
+def balanced_end(text: str, start: int) -> int | None:
+    """The index of the bracket closing the one at ``start``, if any."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] in pairs:
+            depth += 1
+        elif text[index] in pairs.values():
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def rc_assignment_outliers(text: str, callees) -> list[str]:
+    """Every write to rc in ``text`` that is not ``rc = <rhs>;`` with
+    ``rhs`` exactly one call of a name in ``callees`` or exactly a BUSY or
+    POLICY refusal, flattened.  0, a cast, a ternary, WYRELOG_E_OK, another
+    variable, a call of anything else such as MIN (rc, ...), a compound
+    assignment, ++ or --, (rc) as an lvalue and any &rc could each
+    swallow a refusal.  Literals are blanked first (#1303 U6-10 C3)."""
+    text = blank_literals(text)
+    outliers = [flat(match.group(0))
+                for match in TENANT_RC_OTHER_WRITE.finditer(text)]
+    for match in TENANT_RC_ASSIGNMENT.finditer(text):
+        # A ``;`` inside brackets cuts the call short, which then reads as
+        # unbalanced and so as an outlier: the cut fails safe.
+        end = text.find(";", match.end())
+        rhs = flat(text[match.end():end if end >= 0 else len(text)])
+        call = re.match(r"([A-Za-z_]\w*)\(", rhs)
+        if not (TENANT_RC_REFUSAL.fullmatch(rhs)
+                or (call is not None and call.group(1) in callees
+                    and balanced_end(rhs, call.end() - 1) == len(rhs) - 1)):
+            outliers.append(rhs)
+    return outliers
+
+
+def normalised_operand(operand: str) -> str:
+    """``operand`` flattened, and a single whole call as ``name(...)``."""
+    operand = flat(operand)
+    call = re.match(r"([A-Za-z_]\w*)\(", operand)
+    if (call is not None
+            and balanced_end(operand, call.end() - 1) == len(operand) - 1):
+        return call.group(1) + "(...)"
+    return operand
+
+
+def matching_open(text: str, close: int) -> int | None:
+    """The index of the bracket opening the one at ``close``, if any."""
+    pairs = {")": "(", "]": "[", "}": "{"}
+    depth = 0
+    for index in range(close, -1, -1):
+        if text[index] in pairs:
+            depth += 1
+        elif text[index] in pairs.values():
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def controller_before(text: str, at: int) -> tuple[str, int] | None:
+    """The ``if (...)``, ``else if (...)``, ``else``, ``for (...)``,
+    ``while (...)`` or ``switch (...)`` head that ends right before
+    ``at``, flattened, and where it starts; None if there is none."""
+    end = at
+    while end > 0 and text[end - 1].isspace():
+        end -= 1
+    if end > 0 and text[end - 1] == ")":
+        start = matching_open(text, end - 1)
+        if start is None:
+            return None
+        word = re.search(r"(?<![\w])(if|for|while|switch)\s*$",
+                         text[:start])
+        if word is None:
+            return None
+        label = word.group(1) + flat(text[start:end])
+        head = word.start()
+        before = re.search(r"(?<![\w])else\s*$", text[:head])
+        if word.group(1) == "if" and before is not None:
+            return "else " + label, before.start()
+        return label, head
+    before = re.search(r"(?<![\w])else\s*$", text[:end])
+    if before is not None:
+        return "else", before.start()
+    return None
+
+
+def controlling_heads(text: str, at: int) -> str:
+    """Every head that controls the statement at ``at``, outermost first
+    and joined by `` > ``: each enclosing block's, and each of a braceless
+    statement's.  A bare block reads ``{``."""
+    heads = []
+    while True:
+        head = controller_before(text, at)
+        if head is not None:
+            heads.append(head[0])
+            at = head[1]
+            continue
+        depth = 0
+        brace = None
+        for index in range(at - 1, -1, -1):
+            if text[index] == "}":
+                depth += 1
+            elif text[index] == "{":
+                if depth == 0:
+                    brace = index
+                    break
+                depth -= 1
+        if brace is None:
+            break
+        head = controller_before(text, brace)
+        heads.append("{" if head is None else head[0])
+        at = brace if head is None else head[1]
+    return " > ".join(reversed(heads))
+
+
+def guarded_operands(text: str, start: re.Pattern) -> list[tuple[str, str]]:
+    """Each match of ``start`` in ``text``, in source order, as the heads
+    that control it and its normalised operand up to its ``;``.  Literals
+    are blanked first."""
+    text = blank_literals(text)
+    operands = []
+    for match in start.finditer(text):
+        end = text.find(";", match.end())
+        operands.append((controlling_heads(text, match.start()),
+                         normalised_operand(
+                             text[match.end():end if end >= 0
+                                  else len(text)])))
+    return operands
+
+
+def rc_guarded_sequence(text: str) -> list[tuple[str, str]]:
+    """Each ``rc =`` in ``text``, as the heads that control it and what it
+    assigns, so a dropped, weakened or inverted guard shows as plainly as
+    a changed right-hand side."""
+    return guarded_operands(text, TENANT_RC_ASSIGNMENT)
+
+
+def return_sequence(text: str) -> list[tuple[str, str]]:
+    """Each ``return`` in ``text``, as the heads that control it and what
+    it returns, so a return wrapped in a new condition shows."""
+    return guarded_operands(text, re.compile(r"(?<![\w])return(?![\w])"))
+
+
+def pasteable_entry(entry: tuple[str, ...]) -> str:
+    """``entry`` as Python source for a pin list, in lines within 80
+    columns: each long string split into adjacent literals, after a
+    space or one of ``>(,|&=.`` where it can be, so no identifier is
+    split unless it is longer than a line."""
+    lines = []
+    for string in entry:
+        pieces = []
+        while len(string) > 66:
+            cut = max(string.rfind(c, 0, 66) for c in " >(,|&=.") + 1
+            cut = cut if cut > 0 else 66
+            pieces.append(string[:cut])
+            string = string[cut:]
+        pieces.append(string)
+        lines.extend(repr(piece) for piece in pieces)
+        lines[-1] += ","
+    lines[-1] = lines[-1][:-1] + "),"
+    return "    (" + "\n     ".join(lines) + "\n"
+
+
+def pin_mismatch(code: str, what: str, name: str, observed, pinned) -> str:
+    """The message for ``observed`` differing from the pin ``name``: the
+    first differing index, and the whole observed sequence ready to paste
+    into the pin after review."""
+    index = next((i for i, (got, want) in enumerate(zip(observed, pinned))
+                  if got != want), min(len(observed), len(pinned)))
+    got = observed[index] if index < len(observed) else None
+    want = pinned[index] if index < len(pinned) else None
+    entries = "".join(pasteable_entry(entry) for entry in observed)
+    return (f"{code} {what} {len(observed)} times against {len(pinned)}"
+            f" pinned; entry {index} is {got!r} where {name} has {want!r}."
+            " A guard dropped, weakened, inverted or added, or an entry"
+            " added, moved or changed.  If the change is meant, update the"
+            f" pin after review:\n{name} = [\n{entries}]")
+
+
+def rc_declarations(text: str) -> int:
+    """How many declarators of rc, of any type, ``text`` holds."""
+    return len(TENANT_RC_DECLARATION.findall(blank_literals(text)))
+
+
+def uncalled_run_tokens(text: str) -> list[str]:
+    """Each wyl_fact_offline_restore_* name in ``text`` that is not
+    immediately called: its address taken, stored or passed."""
+    return [match.group(1)
+            for match in TENANT_RUN_TOKEN.finditer(blank_literals(text))
+            if match.group(2) is None]
+
+
+def unrouted_steps(text: str, steps) -> list[str]:
+    """Each of ``steps`` whose one call in ``text`` is neither ``rc =
+    <step> (`` nor the operand of a ``return``, so its result could be
+    dropped: a (void) cast, another variable, or a bare call."""
+    text = blank_literals(text)
+    return [step for step in steps
+            if not re.search(r"(?:(?<![\w.>])rc\s*=|(?<![\w])return)\s*"
+                             + step + r"\s*\(", text)]
+
+
+# What the rc helpers must say of each form on its own, so each of their
+# clauses is backed apart from any dispatcher's pins (#1303 U6-10 C3).
+RC_HELPER_OUTLIERS = (
+    "rc = 0;", "rc = (wyrelog_error_t) 0;", "rc = x ? WYRELOG_E_OK : rc;",
+    "rc = WYRELOG_E_OK;", "rc = other;", "rc = MIN (rc, WYRELOG_E_OK);",
+    "rc = step (a) * 0;", "rc = WYRELOG_E_POLICY - WYRELOG_E_POLICY;",
+    "rc = WYRELOG_E_NOMEM;", "rc &= 0;", "rc -= rc;", "rc <<= 1;", "rc++;",
+    "--rc;", "(rc) = 0;", "((rc)) = 0;", "(rc)--;", "*(&rc) = 0;",
+    "memset (&rc, 0, sizeof rc);",
 )
+RC_HELPER_ALLOWED = (
+    "rc = step (a, (b));", "rc = WYRELOG_E_BUSY;", "rc = WYRELOG_E_POLICY;",
+    "if (rc == WYRELOG_E_OK && x && rc != y)\n  rc = step (y);",
+    'g_debug ("rc = 0; rc++; &rc; (rc)");', "out_rc = 0; s.rc = 0;",
+)
+
+
+def check_rc_helpers() -> None:
+    """The rc helpers, each clause on a form of its own."""
+    for text in RC_HELPER_OUTLIERS:
+        if not rc_assignment_outliers(text, {"step"}):
+            raise ContractError(f"self-test rc outlier missed: {text}")
+    for text in RC_HELPER_ALLOWED:
+        if rc_assignment_outliers(text, {"step"}):
+            raise ContractError(f"self-test rc form refused: {text}")
+    routed = ("rc = step (a);", "return step (a);")
+    dropped = ("(void) step (a);", "x = step (a);", "step (a);",
+               'g_debug ("rc = step (a)"); step (a);')
+    if (any(unrouted_steps(text, ("step",)) for text in routed)
+            or not all(unrouted_steps(text, ("step",)) for text in dropped)):
+        raise ContractError("self-test unrouted_steps is wrong")
+    one = "wyrelog_error_t rc = s (); x = sizeof rc; return rc;"
+    if (rc_declarations(one) != 1
+            or rc_declarations(one + " gint rc = 0;") != 2
+            or rc_declarations(one + " gint *rc = 0;") != 2
+            or rc_declarations(one + " T a, rc = 0;") != 2
+            or rc_declarations(one + ' g_debug ("gint rc;");') != 1
+            or rc_declarations(one + " x = n * rc;") != 1):
+        raise ContractError("self-test rc_declarations is wrong")
+    if (uncalled_run_tokens("wyl_fact_offline_restore_x (a);")
+            or uncalled_run_tokens('g_debug ("wyl_fact_offline_restore_x");')
+            or uncalled_run_tokens("f = wyl_fact_offline_restore_x;")
+            != ["wyl_fact_offline_restore_x"]):
+        raise ContractError("self-test uncalled_run_tokens is wrong")
+    if (normalised_operand("step (a, (b))") != "step(...)"
+            or normalised_operand("step (a) * 0") != "step(a)*0"
+            or rc_guarded_sequence(
+                "rc = a (); if (rc == x) {\n  y = 1;\n  rc = WYRELOG_E_BUSY;"
+                "\n} else\n  rc = b ();")
+            != [("", "a(...)"), ("if(rc==x)", "WYRELOG_E_BUSY"),
+                ("else", "b(...)")]
+            or return_sequence("return rc; if (x) {\n  return f (x);\n}")
+            != [("", "rc"), ("if(x)", "f(...)")]):
+        raise ContractError("self-test operand normalising is wrong")
+    pasted = "[\n" + "".join(
+        pasteable_entry(entry)
+        for entry in TENANT_REPLACEMENTS_RUN_RC_SEQUENCE) + "]"
+    if (ast.literal_eval(pasted) != TENANT_REPLACEMENTS_RUN_RC_SEQUENCE
+            or max(len(line) for line in pasted.splitlines()) > 80):
+        raise ContractError("self-test pasteable_entry is wrong")
 
 
 def check_tenant_resume_rules(source: str) -> None:
@@ -2559,10 +2986,11 @@ def check_tenant_resume_rules(source: str) -> None:
     body = function_body(source, TENANT_REPLACEMENTS_RUN)
     shared = check_refusing_gate(body, TENANT_REPLACEMENTS_RUN,
                                  "E_TENANT_RESUME_FENCE")
-    if re.search(r"^\s*#\s*(?:if|elif|else|endif)", shared, re.M):
+    if re.search(r"^\s*#", shared, re.M):
         raise ContractError(
             "E_TENANT_REPLACEMENTS_RUN_ARMS: the #else of the gate of"
-            f" {TENANT_REPLACEMENTS_RUN} must hold no conditional: every"
+            f" {TENANT_REPLACEMENTS_RUN} must hold no conditional and no"
+            " other directive, #define and #undef among them: every"
             " platform difference lives behind the runs it calls"
         )
     # The five runs it calls, and nothing else of the tenant family.
@@ -2570,7 +2998,8 @@ def check_tenant_resume_rules(source: str) -> None:
              TENANT_SELECT_RUN, TENANT_V7_PROVE)
     if (any(count_calls(shared, step) != 1 for step in steps)
             or not re.search(r"(?<![\w])return\s+" + TENANT_V7_PROVE
-                             + r"\s*\(", shared)):
+                             + r"\s*\(", shared)
+            or unrouted_steps(shared, steps)):
         raise ContractError(
             f"E_TENANT_REPLACEMENTS_RUN_STEPS: {TENANT_REPLACEMENTS_RUN} must"
             f" call {TENANT_V5_PROVE}, {TENANT_RESERVE_RUN},"
@@ -2581,31 +3010,52 @@ def check_tenant_resume_rules(source: str) -> None:
              for match in STORE_ENTRY.finditer(body)]
     if (store != TENANT_REPLACEMENTS_RUN_STORE_CALLS
             or TENANT_V5_RUN_BANNED.search(body) is not None
-            or set(TENANT_RUN_CALL.findall(shared))
-            != set(steps)):
+            or restore_run_calls(shared)
+            != set(steps) | set(TENANT_JOURNAL_HELPERS)
+            or uncalled_run_tokens(shared)):
         raise ContractError(
             f"E_TENANT_REPLACEMENTS_RUN_DIRECT: {TENANT_REPLACEMENTS_RUN} may"
             " reach the store only through"
             f" {', '.join(TENANT_REPLACEMENTS_RUN_STORE_CALLS)}, in that"
             " order, may call no shape, locator, provider or effect, and"
-            " of the tenant runs only its five steps: only the runs it"
+            " of the offline-restore family only its five steps and the"
+            " journal helpers, each name only ever called: only the runs it"
             " calls read the graph or mutate"
         )
-    flat_shared = flat(shared)
-    if (TENANT_V5_RUN_RETRY_COMPARE.search(shared)
-            or re.search(r"(?<![\w])(?:continue|goto)(?![\w])", shared)
-            or TENANT_RC_RESET.search(shared)
-            or TENANT_LOOP_KEYWORD.findall(shared)
-            != TENANT_REPLACEMENTS_RUN_LOOPS
-            or any(flat_shared.count(pin) != 1
-                   for pin in TENANT_REPLACEMENTS_RUN_RETURNS)):
+    callees = (set(store) | set(steps) | set(TENANT_JOURNAL_HELPERS))
+    code = f"E_TENANT_REPLACEMENTS_RUN_NO_RETRY: {TENANT_REPLACEMENTS_RUN}"
+    if TENANT_V5_RUN_RETRY_COMPARE.search(shared):
+        raise ContractError(f"{code} compares rc with a refusal")
+    jump = re.search(r"(?<![\w])(?:continue|goto|break)(?![\w])", shared)
+    if jump is not None:
+        raise ContractError(f"{code} has a {jump.group(0)}")
+    outliers = rc_assignment_outliers(shared, callees)
+    if outliers:
         raise ContractError(
-            f"E_TENANT_REPLACEMENTS_RUN_NO_RETRY: {TENANT_REPLACEMENTS_RUN}"
-            " must return the reload's and every step's refusal as is: no"
-            " compare of rc against a refusal, no rc reset to"
-            " WYRELOG_E_OK, no continue or goto, no loop beyond the reload"
-            " loop and the two phase counts, and both refusals returned"
-            " before the next pass"
+            f"{code} writes rc as {', '.join(outliers)}: it may assign rc"
+            " only one call of its store entries, steps or journal helpers"
+            " or WYRELOG_E_BUSY or WYRELOG_E_POLICY, and no parenthesised"
+            " rc at all, read or write"
+        )
+    if rc_declarations(shared) != 1:
+        raise ContractError(
+            f"{code} declares rc {rc_declarations(shared)} times, not once"
+        )
+    sequence = rc_guarded_sequence(shared)
+    if sequence != TENANT_REPLACEMENTS_RUN_RC_SEQUENCE:
+        raise ContractError(pin_mismatch(
+            code, "assigns rc", "TENANT_REPLACEMENTS_RUN_RC_SEQUENCE",
+            sequence, TENANT_REPLACEMENTS_RUN_RC_SEQUENCE))
+    returns = return_sequence(shared)
+    if returns != TENANT_REPLACEMENTS_RUN_RETURN_SEQUENCE:
+        raise ContractError(pin_mismatch(
+            code, "returns", "TENANT_REPLACEMENTS_RUN_RETURN_SEQUENCE",
+            returns, TENANT_REPLACEMENTS_RUN_RETURN_SEQUENCE))
+    keyword = TENANT_CONTROL_KEYWORD.search(blank_literals(shared))
+    if keyword is not None:
+        raise ContractError(
+            f"{code} has a {keyword.group(0)}: it may loop only in for"
+            " loops, and may not switch"
         )
 
 
@@ -14244,6 +14694,24 @@ TENANT_REPLACEMENTS_RETURN_LINES = (
     "    if (rc != WYRELOG_E_OK)\n      return rc;\n"
     "    revision = result.revision;\n"
 )
+TENANT_RELOAD_REFUSAL_LINES = (
+    "    if (rc != WYRELOG_E_OK) {\n"
+    "      wyl_policy_offline_restore_record_free (record);\n"
+    "      return rc;\n    }\n"
+)
+TENANT_RESERVE_CALL_LINES = (
+    "        rc = wyl_fact_offline_restore_tenant_reserve_replacements_run\n"
+    "              (policy, fact_root, runtime, operation_uuid, revision,\n"
+    "                remaining, &result);\n"
+)
+TENANT_V7_RETURN_LINES = (
+    "    if (journal.version ==\n"
+    "        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_SELECTED_VERSION) {\n"
+    "      wyl_policy_offline_restore_record_free (record);\n"
+    "      return wyl_fact_offline_restore_tenant_commit_v7_prove_selected\n"
+    "               (policy, fact_root, runtime, operation_uuid, revision,\n"
+    "                 remaining, out_committed);\n    }\n"
+)
 
 
 def replacements_run_replaced(old: str, new: str):
@@ -14258,6 +14726,14 @@ def replacements_run_replaced(old: str, new: str):
     return transform
 
 
+# The v5 branch's reservation, exact source.
+TENANT_RESERVE_BLOCK = (
+    "      if (rc == WYRELOG_E_OK) {\n"
+    "        rc = wyl_fact_offline_restore_tenant_reserve_replacements_run\n"
+    "              (policy, fact_root, runtime, operation_uuid, revision,\n"
+    "                remaining, &result);\n"
+    "      }\n"
+)
 RESUME_MUTANTS = (
     ("finalize resume: gate back to #ifndef __linux__", FR, replace(
         REPLAY_GATE + "\n", "#ifndef __linux__\n"),
@@ -14535,6 +15011,352 @@ RESUME_MUTANTS = (
          "      wyl_policy_offline_restore_record_free (record);\n"
          "      record = NULL;\n    }\n"),
      "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # Every other right-hand side of rc, at the positions the WYRELOG_E_OK
+    # pattern alone missed (#1303 U6-10 C3).
+    ("tenant replacements: rc zeroed after the selection", TV5,
+     replacements_run_replaced(
+         "        if (rc == WYRELOG_E_OK && (synced != journal.graphs->len\n",
+         "        rc = 0;\n"
+         "        if (rc == WYRELOG_E_OK && (synced != journal.graphs->len\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc cast to OK in the v5 branch", TV5,
+     replacements_run_replaced(
+         "      if (rc == WYRELOG_E_OK && result.revision <= revision)\n",
+         "      rc = (wyrelog_error_t) 0;\n"
+         "      if (rc == WYRELOG_E_OK && result.revision <= revision)\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a refusal swallowed by a ternary", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      rc = synced > 0 ? WYRELOG_E_OK : rc;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a refusal swallowed by a call", TV5,
+     replacements_run_replaced(
+         "          g_clear_pointer (&after, g_ptr_array_unref);\n",
+         "          rc = MIN (rc, WYRELOG_E_OK);\n"
+         "          g_clear_pointer (&after, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a callee's result masked", TV5,
+     replacements_run_replaced(
+         "      rc = wyl_fact_offline_restore_journal_encode (&journal,"
+         " &canonical);\n",
+         "      rc = wyl_fact_offline_restore_journal_encode (&journal,"
+         " &canonical) * 0;\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a refusal cancelled to 0", TV5,
+     replacements_run_replaced(
+         "      if (rc == WYRELOG_E_OK && result.revision <= revision)\n"
+         "        rc = WYRELOG_E_POLICY;\n",
+         "      if (rc == WYRELOG_E_OK && result.revision <= revision)\n"
+         "        rc = WYRELOG_E_POLICY - WYRELOG_E_POLICY;\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # Writes to rc other than a plain assignment, and step results that
+    # never reach rc (#1303 U6-10 C3 review).
+    ("tenant replacements: rc and-masked to 0", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      rc &= 0;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc multiplied by 0", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      rc *= 0;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc subtracted from itself", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      rc -= rc;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a parenthesised rc zeroed", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      (rc) = 0;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc zeroed through its address", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      *(&rc) = 0;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc cleared by memset", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      memset (&rc, 0, sizeof rc);\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc incremented", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      rc++;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc pre-decremented", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      --rc;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the selection's result cast away", TV5,
+     replacements_run_replaced(
+         "        rc = wyl_fact_offline_restore_tenant_select_replacements"
+         "_run\n",
+         "        (void) wyl_fact_offline_restore_tenant_select_replacements"
+         "_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_STEPS"),
+    ("tenant replacements: the reservation's result in another variable",
+     TV5, replacements_run_replaced(
+         "        rc = wyl_fact_offline_restore_tenant_reserve_replacements"
+         "_run\n",
+         "        wyrelog_error_t ignored ="
+         " wyl_fact_offline_restore_tenant_reserve_replacements_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_STEPS"),
+    ("tenant replacements: the companion step's rc shadowed", TV5,
+     replacements_run_replaced(
+         "        rc = wyl_fact_offline_restore_tenant_companion_sync_run\n",
+         "        wyrelog_error_t rc ="
+         " wyl_fact_offline_restore_tenant_companion_sync_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a second rc declared", TV5,
+     replacements_run_replaced(
+         "    g_auto (WylFactOfflineRestoreJournal) result = { 0 };\n",
+         "    g_auto (WylFactOfflineRestoreJournal) result = { 0 };\n"
+         "    wyrelog_error_t rc = WYRELOG_E_POLICY;\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a NOMEM assigned", TV5,
+     replacements_run_replaced(
+         "      if (rc == WYRELOG_E_OK && result.revision <= revision)\n"
+         "        rc = WYRELOG_E_POLICY;\n",
+         "      if (rc == WYRELOG_E_OK && result.revision <= revision)\n"
+         "        rc = WYRELOG_E_NOMEM;\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # Parenthesised rc, extra returns, break, any rc declarator, the rc
+    # and return multisets, directives and uncalled names (#1303 U6-10 C3
+    # review 2).
+    ("tenant replacements: a doubly parenthesised rc zeroed", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      ((rc)) = 0;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a parenthesised rc and-masked", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      (rc) &= 0;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a parenthesised rc post-decremented", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      (rc)--;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a parenthesised rc pre-incremented", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      ++(rc);\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a step refusal returned as OK", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      if (rc != WYRELOG_E_OK) {\n"
+         "        wyl_policy_offline_restore_record_free (record);\n"
+         "        return WYRELOG_E_OK;\n"
+         "      }\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: any refusal returned as OK", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      if (rc)\n"
+         "        return WYRELOG_E_OK;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a refusal breaks out of the reload loop", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      if (rc != WYRELOG_E_OK)\n"
+         "        break;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a refusal rewritten to POLICY", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      if (rc != WYRELOG_E_OK)\n"
+         "        rc = WYRELOG_E_POLICY;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the companion step's rc shadowed as gint", TV5,
+     replacements_run_replaced(
+         "        rc = wyl_fact_offline_restore_tenant_companion_sync_run\n",
+         "        gint rc ="
+         " wyl_fact_offline_restore_tenant_companion_sync_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc shadowed in a comma declarator list", TV5,
+     replacements_run_replaced(
+         "        rc = wyl_fact_offline_restore_tenant_companion_sync_run\n",
+         "        wyrelog_error_t ignored, rc ="
+         " wyl_fact_offline_restore_tenant_companion_sync_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a BUSY rewritten to POLICY", TV5,
+     replacements_run_replaced(
+         "            rc = WYRELOG_E_BUSY;\n",
+         "            rc = WYRELOG_E_POLICY;\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: rc zeroed by a local macro", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "#define ZAP(v) v = 0\n"
+         "      ZAP (rc);\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_ARMS"),
+    ("tenant replacements: a name undefined in the body", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "#undef g_clear_pointer\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_ARMS"),
+    ("tenant replacements: a graph-scope run's address taken", TV5,
+     replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      gpointer f ="
+         " (gpointer) wyl_fact_offline_restore_graph_commit_promote;\n"
+         "      (void) f;\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_DIRECT"),
+    ("tenant replacements: the re-encode moved after the steps", TV5,
+     lambda text: replacements_run_replaced(
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+         "      rc = wyl_fact_offline_restore_journal_encode (&journal,"
+         " &canonical);\n"
+         "      g_clear_pointer(&phases, g_ptr_array_unref);\n")(
+         replacements_run_replaced(
+             "    if (rc == WYRELOG_E_OK)\n"
+             "      rc = wyl_fact_offline_restore_journal_encode (&journal,"
+             " &canonical);\n", "")(text)),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # A dropped, weakened or inverted rc guard before a step (#1303 U6-10
+    # C3 review 3).
+    ("tenant replacements: the reservation's guard dropped", TV5,
+     replacements_run_replaced(
+         "      if (rc == WYRELOG_E_OK) {\n"
+         "        rc = wyl_fact_offline_restore_tenant_reserve_replacements"
+         "_run\n",
+         "      {\n"
+         "        rc = wyl_fact_offline_restore_tenant_reserve_replacements"
+         "_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the selection's guard dropped", TV5,
+     replacements_run_replaced(
+         "      } else if (rc == WYRELOG_E_OK) {\n"
+         "        rc = wyl_fact_offline_restore_tenant_select_replacements"
+         "_run\n",
+         "      } else {\n"
+         "        rc = wyl_fact_offline_restore_tenant_select_replacements"
+         "_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the second phases load's guard dropped", TV5,
+     replacements_run_replaced(
+         "        if (rc == WYRELOG_E_OK) {\n"
+         "          GPtrArray *after = NULL;\n",
+         "        {\n"
+         "          GPtrArray *after = NULL;\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the reservation's guard weakened", TV5,
+     replacements_run_replaced(
+         "      if (rc == WYRELOG_E_OK) {\n"
+         "        rc = wyl_fact_offline_restore_tenant_reserve_replacements"
+         "_run\n",
+         "      if (rc == WYRELOG_E_OK || TRUE) {\n"
+         "        rc = wyl_fact_offline_restore_tenant_reserve_replacements"
+         "_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the reservation's guard inverted", TV5,
+     replacements_run_replaced(
+         "      if (rc == WYRELOG_E_OK) {\n"
+         "        rc = wyl_fact_offline_restore_tenant_reserve_replacements"
+         "_run\n",
+         "      if (rc != WYRELOG_E_OK) {\n"
+         "        rc = wyl_fact_offline_restore_tenant_reserve_replacements"
+         "_run\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # The same guards and right-hand sides, in another order: only the
+    # order of the pinned sequence sees it.
+    ("tenant replacements: the reservation moved before the v5 deadline",
+     TV5, lambda text: replacements_run_replaced(
+         "      if (rc == WYRELOG_E_OK) {\n"
+         "        wyl_fact_offline_restore_journal_clear (&result);\n",
+         TENANT_RESERVE_BLOCK
+         + "      if (rc == WYRELOG_E_OK) {\n"
+         "        wyl_fact_offline_restore_journal_clear (&result);\n")(
+         replacements_run_replaced(TENANT_RESERVE_BLOCK, "")(text)),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # A refusal return wrapped in a new condition: its heads change.
+    ("tenant replacements: the step's refusal return made conditional",
+     TV5, replacements_run_replaced(
+         TENANT_REPLACEMENTS_RETURN_LINES + "    steps++;\n",
+         "    if (result.revision > 0) {\n"
+         + TENANT_REPLACEMENTS_RETURN_LINES + "    steps++;\n    }\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the reload's refusal return only on pass 0",
+     TV5, replacements_run_replaced(
+         TENANT_RELOAD_REFUSAL_LINES,
+         "    if (steps == 0) {\n" + TENANT_RELOAD_REFUSAL_LINES
+         + "    }\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the reload's refusal return before a deadline",
+     TV5, replacements_run_replaced(
+         TENANT_RELOAD_REFUSAL_LINES,
+         "    if (deadline > 0) {\n" + TENANT_RELOAD_REFUSAL_LINES
+         + "    }\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # The same returns under the same heads, in another order: only the
+    # order of the pinned sequence sees it.
+    ("tenant replacements: the v7 proof taken before the reload's refusal",
+     TV5, replacements_run_replaced(
+         TENANT_RELOAD_REFUSAL_LINES + TENANT_V7_RETURN_LINES,
+         TENANT_V7_RETURN_LINES + TENANT_RELOAD_REFUSAL_LINES),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # Only the refusal compare sees a backoff that writes neither rc nor
+    # a return.
+    ("tenant replacements: a backoff on a busy refusal", TV5,
+     replacements_run_replaced(
+         TENANT_REPLACEMENTS_RETURN_LINES,
+         "    if (rc == WYRELOG_E_BUSY)\n      g_usleep (1000);\n"
+         + TENANT_REPLACEMENTS_RETURN_LINES),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    # No head is read for a braceless do or a case label: only the
+    # control keyword ban sees these.
+    ("tenant replacements: the reservation retried in a braceless do",
+     TV5, replacements_run_replaced(
+         TENANT_RESERVE_CALL_LINES,
+         "        do\n" + TENANT_RESERVE_CALL_LINES
+         + "        while (rc != WYRELOG_E_OK && result.revision == 0);\n"),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the step's refusal return behind a case",
+     TV5, replacements_run_replaced(
+         TENANT_REPLACEMENTS_RETURN_LINES,
+         "    switch (result.revision > 0)\n    case 1:\n"
+         + TENANT_REPLACEMENTS_RETURN_LINES),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: the reload's refusal return behind a case",
+     TV5, replacements_run_replaced(
+         TENANT_RELOAD_REFUSAL_LINES,
+         "    switch (steps == 0)\n    case 1:\n"
+         + TENANT_RELOAD_REFUSAL_LINES),
+     "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
+    ("tenant replacements: a direct graph promotion", TV5,
+     replacements_run_replaced(
+         TENANT_REPLACEMENTS_RETURN_LINES,
+         "    (void) wyl_fact_offline_restore_graph_commit_promote_run"
+         " (policy,\n        fact_root, runtime, operation_uuid, revision,"
+         " remaining, &result);\n" + TENANT_REPLACEMENTS_RETURN_LINES),
+     "E_TENANT_REPLACEMENTS_RUN_DIRECT"),
     ("tenant selected cleanup: gate opened to macOS", TV5,
      tenant_fence_opened(
          "wyl_fact_offline_restore_tenant_selected_cleanup_run"),
@@ -14980,6 +15802,27 @@ def self_test() -> None:
                 f"self-test spelling did not apply: {name}"
             )
     check_resume_source("".join(spelled.values()))
+    check_rc_helpers()
+    # A literal that reads like a write to rc is no write (#1303 U6-10 C3).
+    literal = replacements_run_replaced(
+        "      g_clear_pointer(&phases, g_ptr_array_unref);\n",
+        "      g_debug (\"rc = 0; rc++; &rc\");\n"
+        "      g_clear_pointer(&phases, g_ptr_array_unref);\n")(
+        TENANT_RESUME_FIXTURE)
+    check_resume_source("".join(
+        literal if name == TV5 else text
+        for name, text in RESUME_POSITIVE.items()))
+    # Braces that add no condition move no pinned head.
+    braced = replacements_run_replaced(
+        "    } else\n      rc = WYRELOG_E_POLICY;\n",
+        "    } else {\n      rc = WYRELOG_E_POLICY;\n    }\n")(
+        replacements_run_replaced(
+            "    if (rc != WYRELOG_E_OK)\n      return rc;\n",
+            "    if (rc != WYRELOG_E_OK) {\n      return rc;\n    }\n")(
+            TENANT_RESUME_FIXTURE))
+    check_resume_source("".join(
+        braced if name == TV5 else text
+        for name, text in RESUME_POSITIVE.items()))
     respelled = SELECT_RESUME_RUN_FIXTURE.replace(
         SELECT_RESUME_REFUSAL_LINES,
         "  (void)drain_timeout_us;\n  return WYRELOG_E_POLICY;\n#else\n")
