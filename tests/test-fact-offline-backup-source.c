@@ -26566,10 +26566,11 @@ darwin_publish_interrupted (BackupFixture *fixture, const gchar *operation,
 
 /* macOS (#1303): from RETAINED with PUBLISH next, PUBLISH renames the
  * staged object onto the main name and journals PUBLISHED; the directory
- * flush then journals PUBLISHED_DURABLE with FINALIZE next, where a macOS
- * graph restore stops: selection, finalize and promotion still refuse.  The
- * resume dispatcher reaches the same point from the decision, and a run
- * stopped after the rename resumes there.  Each step resumes from an UNKNOWN
+ * flush then journals PUBLISHED_DURABLE with FINALIZE next; the steps
+ * after it have their own macOS cases.  The resume dispatcher reaches the
+ * same point from the decision and stops there, where the resume case drives
+ * selection with the select resume dispatcher; a run stopped after the
+ * rename resumes to PUBLISHED_DURABLE.  Each step resumes from an UNKNOWN
  * attempt, and a failed rename or flush leaves that journal alone.  A record
  * without evidence is refused before any journal change; evidence naming
  * another volume, a same-bytes object at the rollback name and a foreign
