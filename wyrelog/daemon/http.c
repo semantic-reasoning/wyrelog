@@ -17699,11 +17699,19 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
     }
     if (rc == WYRELOG_E_OK && resume) {
       if (!graph_scope) {
+        /* From a published (v8) journal resume_one itself runs the v8
+         * terminal proof and terminalizes, and the request answers as its
+         * receipt does.  Only the request whose resume_one promoted runs
+         * that proof here. */
+        gboolean published = journal.version ==
+            WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION;
         wyl_fact_offline_restore_journal_clear (&journal);
         rc = wyl_fact_offline_restore_tenant_commit_resume_one (write.store,
                 ctx->fact_root, runtime, values[5], expected_revision,
                 30 * G_USEC_PER_SEC, &journal);
-        if (rc == WYRELOG_E_OK && journal.version ==
+        if (rc == WYRELOG_E_OK && published)
+          response_publication_eligible = FALSE;
+        else if (rc == WYRELOG_E_OK && journal.version ==
             WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)
           rc = wyl_fact_offline_restore_tenant_selected_cleanup_run
                 (write.store, ctx->fact_root, runtime, values[5],

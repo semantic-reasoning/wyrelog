@@ -1089,14 +1089,20 @@ not used on it.
   macOS branch, and a new one needs a guard edit (E_HTTP_NO_APPLE);
 - exactly one ``if (rc == WYRELOG_E_OK && resume) {`` anchors the resume
   handler, whose first statement is ``if (!graph_scope) {``; that tenant
-  branch clears the journal and calls
+  branch first sets ``gboolean published`` to whether the loaded journal's
+  version is WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION,
+  then clears the journal and calls
   wyl_fact_offline_restore_tenant_commit_resume_one, and the statement
-  right after that call is ``if (rc == WYRELOG_E_OK && journal.version ==
+  right after that call is ``if (rc == WYRELOG_E_OK && published)
+  response_publication_eligible = FALSE; else if (rc == WYRELOG_E_OK &&
+  journal.version ==
   WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)`` calling
   wyl_fact_offline_restore_tenant_selected_cleanup_run at the returned
   journal's revision, ``journal.revision``; each of the two is called
-  exactly once in the file, so the daemon's tenant resume takes one step
-  and runs the v8 terminal proof only after a promotion
+  exactly once in the file.  So the daemon's tenant resume takes one step;
+  the request whose resume_one promoted runs the v8 terminal proof, and
+  one whose resume_one ran that proof from a published journal answers
+  as the receipt does, not eligible, without a second call
   (E_HTTP_TENANT_RESUME_ORDER).
 
 Admission rules (check_prepare_source), on
@@ -3514,15 +3520,20 @@ HTTP_COMMIT_GATE = "#ifdef G_OS_WIN32"
 HTTP_RESUME_ANCHOR = re.compile(
     r"^\s*if\s*\(rc == WYRELOG_E_OK && resume\)\s*\{", re.M
 )
-# The tenant branch of the resume handler, flattened: resume_one, then the
-# selected-cleanup dispatcher only on the published v8 journal (#1303
-# U6-12).
+# The tenant branch of the resume handler, flattened: whether the loaded
+# journal is published (v8), then resume_one; from a published journal
+# resume_one ran the v8 terminal proof and the answer is not eligible,
+# otherwise the selected-cleanup dispatcher runs only on a v8 journal that
+# this request promoted (#1303 U6-12).
 HTTP_TENANT_RESUME = (
-    "if(!graph_scope){wyl_fact_offline_restore_journal_clear(&journal);"
+    "if(!graph_scope){gbooleanpublished=journal.version=="
+    "WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION;"
+    "wyl_fact_offline_restore_journal_clear(&journal);"
     "rc=wyl_fact_offline_restore_tenant_commit_resume_one("
 )
 HTTP_TENANT_CLEANUP = (
-    "if(rc==WYRELOG_E_OK&&journal.version=="
+    "if(rc==WYRELOG_E_OK&&published)response_publication_eligible=FALSE;"
+    "elseif(rc==WYRELOG_E_OK&&journal.version=="
     "WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)"
     "rc=wyl_fact_offline_restore_tenant_selected_cleanup_run("
     "write.store,ctx->fact_root,runtime,values[5],journal.revision,"
@@ -6201,9 +6212,11 @@ def check_http_source(source: str) -> None:
             or count_calls(source, TENANT_SELECTED_CLEANUP_RUN) != 1):
         raise ContractError(
             "E_HTTP_TENANT_RESUME_ORDER: the resume handler must open with"
-            f" the tenant branch calling {TENANT_RESUME_ONE}, then, as the"
-            " next statement and only on a TENANT_PUBLISHED journal,"
-            f" {TENANT_SELECTED_CLEANUP_RUN}, each once in the file"
+            " the tenant branch noting whether the loaded journal is"
+            f" TENANT_PUBLISHED and calling {TENANT_RESUME_ONE}, then, as"
+            " the next statement, answer not eligible for a published one"
+            f" and otherwise call {TENANT_SELECTED_CLEANUP_RUN} only on a"
+            " TENANT_PUBLISHED result, each call once in the file"
         )
 
 
@@ -8807,11 +8820,19 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg)
     }
     if (rc == WYRELOG_E_OK && resume) {
       if (!graph_scope) {
+        /* From a published (v8) journal resume_one itself runs the v8
+         * terminal proof and terminalizes, and the request answers as its
+         * receipt does.  Only the request whose resume_one promoted runs
+         * that proof here. */
+        gboolean published = journal.version ==
+            WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION;
         wyl_fact_offline_restore_journal_clear (&journal);
         rc = wyl_fact_offline_restore_tenant_commit_resume_one (write.store,
                 ctx->fact_root, runtime, values[5], expected_revision,
                 30 * G_USEC_PER_SEC, &journal);
-        if (rc == WYRELOG_E_OK && journal.version ==
+        if (rc == WYRELOG_E_OK && published)
+          response_publication_eligible = FALSE;
+        else if (rc == WYRELOG_E_OK && journal.version ==
             WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)
           rc = wyl_fact_offline_restore_tenant_selected_cleanup_run
                 (write.store, ctx->fact_root, runtime, values[5],
@@ -17611,10 +17632,11 @@ def http_admit_first(text: str) -> str:
 
 
 def http_tenant_cleanup_first(text: str) -> str:
-    """The tenant v8 cleanup moved ahead of resume_one, still guarded."""
+    """The tenant v8 answer and cleanup moved ahead of resume_one, still
+    guarded."""
     start = text.index(
         "        rc = wyl_fact_offline_restore_tenant_commit_resume_one")
-    middle = text.index("        if (rc == WYRELOG_E_OK && journal.version ==")
+    middle = text.index("        if (rc == WYRELOG_E_OK && published)\n")
     end = text.index("      } else {\n        rc = WYRELOG_E_OK;")
     return text[:start] + text[middle:end] + text[start:middle] + text[end:]
 
@@ -17665,9 +17687,34 @@ HTTP_MUTANTS = (
         "    if (rc == WYRELOG_E_OK && commit) {\n    }\n"
         "    if (rc == WYRELOG_E_OK && resume) {\n"), "E_HTTP_COMMIT_ANCHOR"),
     ("http: tenant v8 cleanup unconditional", replace(
-        "        if (rc == WYRELOG_E_OK && journal.version ==\n"
+        "        else if (rc == WYRELOG_E_OK && journal.version ==\n"
         "            WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)"
-        "\n", "        if (rc == WYRELOG_E_OK)\n"),
+        "\n", "        else if (rc == WYRELOG_E_OK)\n"),
+     "E_HTTP_TENANT_RESUME_ORDER"),
+    # The defect fixed in #1303 U6-12: the cleanup called again on a
+    # journal resume_one already finished from v8, which answers 404.
+    ("http: tenant cleanup again on an already-v8 journal", replace(
+        "        if (rc == WYRELOG_E_OK && published)\n"
+        "          response_publication_eligible = FALSE;\n"
+        "        else if (rc == WYRELOG_E_OK && journal.version ==\n",
+        "        if (rc == WYRELOG_E_OK && journal.version ==\n"),
+     "E_HTTP_TENANT_RESUME_ORDER"),
+    ("http: tenant cleanup after promotion dropped", replace(
+        "        else if (rc == WYRELOG_E_OK && journal.version ==\n",
+        "        else if (rc == WYRELOG_E_OK && published && journal.version"
+        " ==\n"),
+     "E_HTTP_TENANT_RESUME_ORDER"),
+    ("http: tenant v8 answer eligible", replace(
+        "          response_publication_eligible = FALSE;\n",
+        "          response_publication_eligible = TRUE;\n"),
+     "E_HTTP_TENANT_RESUME_ORDER"),
+    ("http: tenant published read after resume_one", replace(
+        "                30 * G_USEC_PER_SEC, &journal);\n"
+        "        if (rc == WYRELOG_E_OK && published)\n",
+        "                30 * G_USEC_PER_SEC, &journal);\n"
+        "        published = journal.version ==\n            "
+        "WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION;\n"
+        "        if (rc == WYRELOG_E_OK && published)\n"),
      "E_HTTP_TENANT_RESUME_ORDER"),
     ("http: tenant cleanup before resume_one", http_tenant_cleanup_first,
      "E_HTTP_TENANT_RESUME_ORDER"),
