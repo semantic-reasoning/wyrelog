@@ -282,7 +282,9 @@ test('darwin-restore-bind-wiring', python3,
 # 75.8 seconds alone on one Apple M2 Max, and 78.3 seconds each with three
 # copies in parallel there; 120 left too little room for a loaded runner.
 # At #1303 U6-11, with the v8 terminal proof's rules: 117.5 seconds alone
-# and 137.7 inside the full run on one Apple M2 Max.
+# and 137.7 inside the full run on one Apple M2 Max.  At #1303 U6-12, with
+# resume_one opened: 117.6 seconds alone and 127.2 inside the full run
+# there.
 test('darwin-restore-bind-wiring-self', python3,
   args : [
     darwin_restore_bind_wiring_checker,
@@ -481,7 +483,8 @@ if get_option('enable_fact_store').allowed() and \
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
     # seconds in the secure-bridge suite at one wyrelog commit on one Linux
     # host.  ubuntu-latest took 718 seconds on 1.5.5, which that factor puts
-    # at 855 against the former 900-second deadline.
+    # at 855 against the former 900-second deadline.  #1303 U6-12 runs
+    # tenant-commit-resume-v5 here on macOS too, about 14 seconds more.
     timeout : 1200,
   )
   test('fact-offline-restore-tenant-old-binding', test_offline_backup_source,
@@ -535,8 +538,8 @@ if get_option('enable_fact_store').allowed() and \
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
   # macos/tenant/reserve, macos/tenant/companion, macos/tenant/select,
   # macos/tenant/replacements, macos/tenant/v7, macos/tenant/finalize,
-  # macos/tenant/selected-cleanup, macos/tenant/promote and
-  # macos/tenant/v8 cases show as SKIP here.
+  # macos/tenant/selected-cleanup, macos/tenant/promote, macos/tenant/v8
+  # and macos/tenant/resume-one cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -550,7 +553,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/macos/tenant/finalize',
             '-x', '/fact-offline-backup-source/macos/tenant/selected-cleanup',
             '-x', '/fact-offline-backup-source/macos/tenant/promote',
-            '-x', '/fact-offline-backup-source/macos/tenant/v8'],
+            '-x', '/fact-offline-backup-source/macos/tenant/v8',
+            '-x', '/fact-offline-backup-source/macos/tenant/resume-one'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -812,6 +816,19 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/v8/recovery'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant resume_one (#1303 U6-12), one child component of the
+  # first suite above, which excludes it: each case decides a two-graph
+  # tenant restore and resumes it one step per call, two of them to
+  # terminal.  9 cases: 24.0 seconds alone and 54.0 inside
+  # the full run on one Apple M2 Max; the macos-latest CI runner has not
+  # measured it yet.
+  test('fact-offline-restore-macos-tenant-resume-one',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/resume-one'],
     protocol : 'tap',
     timeout : 300,
   )

@@ -807,7 +807,7 @@ wyl_fact_offline_restore_tenant_commit_resume_one
       || *operation_uuid == '\0' || expected_revision == 0
       || expected_revision >= G_MAXINT64 || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else

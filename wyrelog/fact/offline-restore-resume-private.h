@@ -74,7 +74,10 @@ wyrelog_error_t wyl_fact_offline_restore_graph_selected_promote_resume_run
  * its authority under the root lease and all-graph quiescence. An error
  * leaves output empty; retry must reload durable state. At v8, prove the
  * terminal graph vector, release restore-only leases, and hand every selected
- * graph to the normal unseal/replay path before returning success. Linux only. */
+ * graph to the normal unseal/replay path before returning success. It runs
+ * neither the dispatchers' step eligibility filter nor their pre-proofs: it
+ * selects one step and calls its driver, which proves its own graphs, on
+ * macOS by ADR 0006 evidence. Linux and macOS. */
 wyrelog_error_t wyl_fact_offline_restore_tenant_commit_resume_one
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
