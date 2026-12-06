@@ -311,6 +311,17 @@
 /fact-offline-backup-source/macos/commit-sync-staged-missing-evidence
 /fact-offline-backup-source/macos/commit-sync-staged-unknown-retry
 /fact-offline-backup-source/macos/commit-sync-staged-wrong-evidence
+/fact-offline-backup-source/macos/tenant/admit/bundle-missing
+/fact-offline-backup-source/macos/tenant/admit/cancelled
+/fact-offline-backup-source/macos/tenant/admit/decided
+/fact-offline-backup-source/macos/tenant/admit/lost-response
+/fact-offline-backup-source/macos/tenant/admit/missing-evidence
+/fact-offline-backup-source/macos/tenant/admit/prepared
+/fact-offline-backup-source/macos/tenant/admit/runtime-open
+/fact-offline-backup-source/macos/tenant/admit/stale
+/fact-offline-backup-source/macos/tenant/admit/stray-sidecar
+/fact-offline-backup-source/macos/tenant/admit/substituted-main
+/fact-offline-backup-source/macos/tenant/admit/wrong-evidence
 /fact-offline-backup-source/macos/tenant/bind
 /fact-offline-backup-source/macos/tenant/bind-bad-mode
 /fact-offline-backup-source/macos/tenant/bind-hard-link

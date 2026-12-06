@@ -438,7 +438,7 @@ wyl_fact_offline_restore_tenant_commit_admit_run
   (void) cancellable;
   return WYRELOG_E_POLICY;
 #else
-#if defined(__APPLE__) || defined(G_OS_WIN32)
+#ifdef G_OS_WIN32
   /* The commit steps after admission are Linux-only on macOS (#1303 U5)
    * and stop at PUBLISHED_DURABLE on Windows (#1304).  Refuse here so a
    * bound journal never reaches decision COMMIT, where abort would be

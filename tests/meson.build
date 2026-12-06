@@ -284,7 +284,7 @@ test('darwin-restore-bind-wiring', python3,
 # At #1303 U6-11, with the v8 terminal proof's rules: 117.5 seconds alone
 # and 137.7 inside the full run on one Apple M2 Max.  At #1303 U6-12, with
 # resume_one opened: 117.6 seconds alone and 127.2 inside the full run
-# there.
+# there; with tenant admission's rules too, 117.1 and 126.8.
 test('darwin-restore-bind-wiring-self', python3,
   args : [
     darwin_restore_bind_wiring_checker,
@@ -538,8 +538,8 @@ if get_option('enable_fact_store').allowed() and \
   # excluded macos/tenant/retain, macos/tenant/publish, macos/tenant/v5,
   # macos/tenant/reserve, macos/tenant/companion, macos/tenant/select,
   # macos/tenant/replacements, macos/tenant/v7, macos/tenant/finalize,
-  # macos/tenant/selected-cleanup, macos/tenant/promote, macos/tenant/v8
-  # and macos/tenant/resume-one cases show as SKIP here.
+  # macos/tenant/selected-cleanup, macos/tenant/promote, macos/tenant/v8,
+  # macos/tenant/resume-one and macos/tenant/admit cases show as SKIP here.
   test('fact-offline-restore-macos-tenant', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant',
             '-x', '/fact-offline-backup-source/macos/tenant/retain',
@@ -554,7 +554,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/macos/tenant/selected-cleanup',
             '-x', '/fact-offline-backup-source/macos/tenant/promote',
             '-x', '/fact-offline-backup-source/macos/tenant/v8',
-            '-x', '/fact-offline-backup-source/macos/tenant/resume-one'],
+            '-x', '/fact-offline-backup-source/macos/tenant/resume-one',
+            '-x', '/fact-offline-backup-source/macos/tenant/admit'],
     protocol : 'tap',
     timeout : 300,
   )
@@ -829,6 +830,18 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/macos/tenant/resume-one'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The macOS tenant commit admission (#1303 U6-12), one child component of
+  # the first suite above, which excludes it: each case binds a two-graph
+  # tenant restore graph by graph and admits it, replaying both graphs.
+  # 11 cases: 19.3 seconds alone and 45.8 inside the full run on one
+  # Apple M2 Max; the macos-latest CI runner has not measured it yet.
+  test('fact-offline-restore-macos-tenant-admit',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/admit'],
     protocol : 'tap',
     timeout : 300,
   )

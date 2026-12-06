@@ -487,8 +487,9 @@ drain_timeout_us; return WYRELOG_E_POLICY;``, and no wyl_policy_store_* or
 wyl_fact_offline_restore_journal_store_* call precedes it
 (E_TENANT_BIND_ALL_GATE).  Since #1303 U5-16 the daemon's commit handler
 reaches this function on macOS, and this gate is what keeps a tenant commit
-there from binding anything; it opens with tenant admission in #1303
-U6-12.  The per-graph tenant bind it calls is open on macOS since U6-1.
+there from binding anything, and so from reaching tenant admission, which
+the handler calls only after it and which runs on macOS since #1303 U6-12.
+The per-graph tenant bind it calls is open on macOS since U6-1.
 
 Tenant bind rules (check_tenant_bind_rules), on the authority source, for
 the macOS per-graph tenant bind (#1303 U6-1):
@@ -1084,9 +1085,8 @@ wyrelog/fact/offline-restore-prepare-private.c with c_code_only:
   is that ``#ifdef G_OS_WIN32``, with no ``#else`` and the true arm exactly
   ``(void) drain_timeout_us; (void) cancellable; return WYRELOG_E_POLICY;``
   (E_GRAPH_ADMIT_GATE);
-- wyl_fact_offline_restore_tenant_commit_admit_run keeps the same shape with
-  ``#if defined(__APPLE__) || defined(G_OS_WIN32)`` as its platform gate
-  until tenant commit is ported (#1303 U6) (E_TENANT_ADMIT_GATE).
+- wyl_fact_offline_restore_tenant_commit_admit_run follows the same rules:
+  it runs on Linux and macOS since #1303 U6-12 (E_TENANT_ADMIT_GATE).
 
 Unreserved shape rules (check_locator_source), on
 wyrelog/fact/graph-locator-private.c with c_code_only (#1303 U6-4a).  The
@@ -3473,7 +3473,7 @@ HTTP_COMMIT_GATE = "#ifdef G_OS_WIN32"
 HTTP_COMMIT_REFUSAL = "rc=WYRELOG_E_POLICY;"
 BRIDGE_GATE = "#ifndef WYL_HAS_SECURE_DUCKDB_BRIDGE"
 GRAPH_ADMIT_GATE = "#ifdef G_OS_WIN32"
-TENANT_ADMIT_GATE = "#if defined(__APPLE__) || defined(G_OS_WIN32)"
+TENANT_ADMIT_GATE = "#ifdef G_OS_WIN32"
 ADMIT_REFUSING_ARM = (
     "(void)drain_timeout_us;(void)cancellable;returnWYRELOG_E_POLICY;"
 )
@@ -6151,14 +6151,22 @@ def check_prepare_source(source: str) -> None:
             " drain_timeout_us; (void) cancellable; return WYRELOG_E_POLICY;"
         )
     body = function_body(source, TENANT_ADMIT_RUN)
+    if (re.search(r"\b__APPLE__\b", body) or LINUX_CONDITIONAL.search(body)
+            or len(re.findall(r"^\s*#\s*ifdef\s+G_OS_WIN32\s*$", body,
+                              re.M)) != 1):
+        raise ContractError(
+            f"E_TENANT_ADMIT_GATE: {TENANT_ADMIT_RUN} must name neither"
+            " __APPLE__ nor a __linux__ conditional and hold exactly one"
+            " #ifdef G_OS_WIN32: tenant admission runs on Linux and macOS"
+            " (#1303 U6-12)"
+        )
     gate, arm = admit_platform_gate(body, TENANT_ADMIT_RUN,
                                     "E_TENANT_ADMIT_GATE")
     if gate != TENANT_ADMIT_GATE or flat(arm) != ADMIT_REFUSING_ARM:
         raise ContractError(
             f"E_TENANT_ADMIT_GATE: the platform gate of {TENANT_ADMIT_RUN}"
-            f" must stay {TENANT_ADMIT_GATE!r} with the true arm exactly"
-            " (void) drain_timeout_us; (void) cancellable; return"
-            " WYRELOG_E_POLICY; until tenant commit is ported (U6)"
+            f" must be {TENANT_ADMIT_GATE!r} with the true arm exactly (void)"
+            " drain_timeout_us; (void) cancellable; return WYRELOG_E_POLICY;"
         )
 
 
@@ -8708,7 +8716,7 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg)
 }
 """
 
-# The real tenant and graph admit runs after #1303 U5-16, trimmed after
+# The real tenant and graph admit runs after #1303 U6-12, trimmed after
 # their gates.
 PREPARE_FIXTURE = """\
 wyrelog_error_t
@@ -8735,7 +8743,7 @@ wyl_fact_offline_restore_tenant_commit_admit_run
   (void) cancellable;
   return WYRELOG_E_POLICY;
 #else
-#if defined(__APPLE__) || defined(G_OS_WIN32)
+#ifdef G_OS_WIN32
   /* The commit steps after admission are Linux-only on macOS (#1303 U5)
    * and stop at PUBLISHED_DURABLE on Windows (#1304).  Refuse here so a
    * bound journal never reaches decision COMMIT, where abort would be
@@ -17392,6 +17400,27 @@ def prepare_graph_gate(new: str):
                    new + PREPARE_GRAPH_GATE_LINES[len("#ifdef G_OS_WIN32\n"):])
 
 
+PREPARE_TENANT_GATE_LINES = (
+    "#ifdef G_OS_WIN32\n"
+    "  /* The commit steps after admission are Linux-only on macOS (#1303 U5)\n"
+)
+PREPARE_TENANT_GATE_END = "  return WYRELOG_E_POLICY;\n#endif\n"
+
+
+def prepare_tenant_gate_end(text: str) -> int:
+    """The offset just past the tenant admit run's platform gate."""
+    start = text.index(PREPARE_TENANT_GATE_LINES)
+    return (text.index(PREPARE_TENANT_GATE_END, start)
+            + len(PREPARE_TENANT_GATE_END))
+
+
+def prepare_tenant_added(lines: str):
+    """lines added to the tenant admit body just after its platform gate,
+    before the bundle revalidation and the journal load."""
+    return lambda text: (text[:prepare_tenant_gate_end(text)] + lines
+                         + text[prepare_tenant_gate_end(text):])
+
+
 PREPARE_MUTANTS = (
     ("graph admit: gate back to macOS and Windows", prepare_graph_gate(
         "#if defined(__APPLE__) || defined(G_OS_WIN32)\n"),
@@ -17418,12 +17447,29 @@ PREPARE_MUTANTS = (
     ("graph admit: an Apple block in the body", prepare_graph_added(
         "#ifdef __APPLE__\n  return WYRELOG_E_POLICY;\n#endif\n"),
      "E_GRAPH_ADMIT_GATE"),
-    ("tenant admit: gate narrowed to Windows", replace(
-        "#if defined(__APPLE__) || defined(G_OS_WIN32)\n",
-        "#ifdef G_OS_WIN32\n", 1), "E_TENANT_ADMIT_GATE"),
-    ("tenant admit: refusal returns OK", lambda text: text.replace(
-        "  return WYRELOG_E_POLICY;\n#endif\n",
-        "  return WYRELOG_E_OK;\n#endif\n", 1), "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: gate back to macOS and Windows", replace(
+        PREPARE_TENANT_GATE_LINES,
+        "#if defined(__APPLE__) || defined(G_OS_WIN32)\n"
+        + PREPARE_TENANT_GATE_LINES[len("#ifdef G_OS_WIN32\n"):]),
+     "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: gate deleted", lambda text: text[:text.index(
+        PREPARE_TENANT_GATE_LINES)] + text[prepare_tenant_gate_end(text):],
+     "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: refusal returns OK", lambda text: text[
+        :prepare_tenant_gate_end(text) - len(PREPARE_TENANT_GATE_END)]
+     + "  return WYRELOG_E_OK;\n#endif\n"
+     + text[prepare_tenant_gate_end(text):], "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: an Apple refusal before the journal load",
+     prepare_tenant_added(
+         "#ifdef __APPLE__\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: #ifndef __linux__ in the body", prepare_tenant_added(
+        "#ifndef __linux__\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: a second #ifdef G_OS_WIN32 in the body",
+     prepare_tenant_added(
+         "#ifdef G_OS_WIN32\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_TENANT_ADMIT_GATE"),
 )
 
 
