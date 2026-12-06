@@ -33771,14 +33771,46 @@ static const guint64 daemon_tenant_walk[] = {
 #define DAEMON_TENANT_COMMITTED (G_N_ELEMENTS (daemon_tenant_walk) - 1)
 
 /* Resume requests from step from to step to of daemon_tenant_walk, each
- * answered 200 at the next revision, committing until the last. */
+ * answered 200 at the next revision, committing until the last.  The
+ * promoting request also runs the v8 terminal proof (the handler's
+ * selected-cleanup call), so no journal is left after it. */
 static void
 daemon_tenant_resume (DaemonCommit *d, guint from, guint to)
 {
-  for (guint k = from; k < to; k++)
+  for (guint k = from; k < to; k++) {
     daemon_commit_expect_state (d, "resume", daemon_tenant_walk[k],
         k + 1 == DAEMON_TENANT_COMMITTED ? "committed" : "committing",
         daemon_tenant_walk[k + 1]);
+    if (k + 1 == DAEMON_TENANT_COMMITTED) {
+      g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (d->policy, daemon_commit_operation, &journal), ==,
+          WYRELOG_E_NOT_FOUND);
+    }
+  }
+}
+
+/* A resume at revision of the published (v8) journal: its resume_one runs
+ * the v8 terminal proof and terminalizes, and the request answers 200 with
+ * the receipt's body, byte for byte as status then replays it: committed
+ * at 39, not eligible for publication. */
+static void
+daemon_tenant_expect_receipt (DaemonCommit *d, guint64 revision)
+{
+  guint status = 0;
+  g_autofree gchar *resumed = daemon_commit_post (d, "resume", revision,
+          &status);
+  if (status != 200)
+    g_test_message ("resume at %" G_GUINT64_FORMAT " returned HTTP %u: %s",
+        revision, status, resumed);
+  g_assert_cmpuint (status, ==, 200);
+  g_autofree gchar *replayed = daemon_commit_post (d, "status", 0, &status);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_cmpstr (resumed, ==, replayed);
+  g_assert_nonnull (strstr (resumed, "\"state\":\"committed\""));
+  g_assert_nonnull (strstr (resumed, "\"publication_eligible\":false"));
+  g_assert_cmpuint (restore_http_revision (resumed), ==,
+      daemon_tenant_walk[DAEMON_TENANT_COMMITTED]);
 }
 
 /* graph_id's one provisioning record, ACTIVE with its evidence, whose
@@ -33928,16 +33960,22 @@ daemon_tenant_busy_at_v8 (const gchar *point, gpointer data)
  *     the resumes to 38; resume at 38 with the v8 proof BUSY once after
  *     the promotion; status; resume at 39; status | 409 restore_conflict,
  *     because the promotion moved the journal to 39 in that request;
- *     committed at 39, eligible; 404 restore_not_found, as below;
- *     committed from the receipt, not eligible
+ *     committed at 39, eligible; 200 committed at 39, not eligible, the
+ *     receipt's body, as below; the same body from the receipt
  *   promotion-v8-refused
  *     the resumes to 38; resume at 38 with a stray placed beside zeta's
  *     main after the promotion; abort at 39; the stray removed; resume at
  *     39; status | 403 restore_refused with the journal published (v8) at
  *     39 and COMMIT, which status reads as committed and eligible for
- *     publication; 403 restore_refused; 404 restore_not_found, because the
- *     retry's resume_one terminalizes and the handler's own v8 call after
- *     it finds no journal; committed at 39 from the receipt, not eligible */
+ *     publication; 403 restore_refused; 200 committed at 39, not eligible:
+ *     the retry's resume_one runs the v8 proof and terminalizes, and the
+ *     handler, which runs the selected-cleanup call only in the request
+ *     that promoted, answers with the receipt's body; the same body from
+ *     the receipt
+ *
+ * The retried v8 resume shares the handler with Linux, but no Linux HTTP
+ * case covers it: this fixture (DaemonCommit) is macOS-only, and no Linux
+ * HTTP test walks a tenant restore past COMMIT. */
 static void
 test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
 {
@@ -34035,9 +34073,7 @@ test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
     daemon_commit_expect_state (&d, "status", 0, "committed", 39);
     daemon_commit_expect (&d, "status", 0, 200,
         "\"publication_eligible\":true");
-    daemon_commit_expect (&d, "resume", 39, 404, "restore_not_found");
-    daemon_commit_expect (&d, "status", 0, 200,
-        "\"publication_eligible\":false");
+    daemon_tenant_expect_receipt (&d, 39);
   } else if (g_str_equal (mode, "promotion-v8-refused")) {
     daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
     daemon_tenant_resume (&d, 0, DAEMON_TENANT_PROMOTE);
@@ -34066,10 +34102,8 @@ test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
         published, 39);
     darwin_tenant_stray (&d.f.fixture, "zeta", "facts.duckdb.stray", FALSE);
     /* The retry's resume_one runs the v8 proof and terminalizes; the
-     * handler's own v8 call after it then finds no journal. */
-    daemon_commit_expect (&d, "resume", 39, 404, "restore_not_found");
-    daemon_commit_expect (&d, "status", 0, 200,
-        "\"publication_eligible\":false");
+     * handler answers it from the receipt. */
+    daemon_tenant_expect_receipt (&d, 39);
   } else {
     g_assert_not_reached ();
   }

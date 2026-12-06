@@ -150,11 +150,12 @@ finishes (ADR 0006, #1571). A promoting `resume` refused by the promotion
 itself leaves the journal unpromoted, and status still reports `committing`;
 one refused by the terminal proof after the promotion leaves it promoted, and
 status reports `committed` with `publication_eligible: true`. The `resume` that
-retries a refused terminal proof finishes the restore but currently answers
-`404 restore_not_found`, and the terminal proof can also answer `404` with the
-journal still live, so read status after a `404` and apply the same test. The
-daemon reports only a sanitized `failure_code`, not the cause of a refusal. No
-forced clear exists for a tenant restore after COMMIT (#1594); the [restore
+retries a refused terminal proof and finishes the restore answers `200` with
+the receipt, `committed` with `publication_eligible: false`; the terminal proof
+can also answer `404` with the journal still live, so read status after a `404`
+and apply the same test. The daemon reports only a sanitized `failure_code`,
+not the cause of a refusal. No forced clear exists for a tenant restore after
+COMMIT (#1594); the [restore
 runbook](fact-offline-restore-runbook.md#macos-tenant-restores-after-commit)
 lists which refusals clear on retry and which files must never be touched.
 Windows refuses every `commit` (#1304).
@@ -173,7 +174,7 @@ placeholders before running it.
 | `0` | Step completed | Continue using the returned revision and state |
 | `2` | Invalid CLI arguments | Correct the command before retrying |
 | `4` | Refused, cancelled, or not found | Check authorization, scope, and recovery guidance |
-| `5` | Other failure | Inspect the sanitized result; the daemon logs do not carry restore refusal causes |
+| `5` | Other failure | Inspect the sanitized result; the daemon logs do not carry restore failure causes |
 | `6` | Authentication failure | Refresh the access token |
 | `7` | Revision or tuple conflict | Read status and reconcile the operation |
 | `8` | Operation remains in progress | Read status; continue with the indicated step |

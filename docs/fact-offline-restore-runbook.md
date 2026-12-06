@@ -233,12 +233,12 @@ use the revision it reports.
 | `404` | `restore_not_found` | No live journal for the UUID; or, with the journal still live, a step that did not find something it needs (at the terminal proof a missing graph directory, a WAL file with no main, or the graph's runtime check) | Absent, terminal or live | Read `status` and apply the completion test above. |
 | `500` | `restore_operation_failed` | An I/O or other failure | Unknown until read | Read `status`; do not assume a rollback. |
 
-A `commit` refused with `403` before the COMMIT decision leaves a
-`PREPARED` journal: retry `commit` with the revision status reports, or
-abort it. Read status first: a `commit` sent to a journal already
-`COMMITTING` is also refused with `403`, and there only `resume` goes
-forward. After a `500`, status
-reports `PREPARED`, with the same choice, or `COMMITTING` if the COMMIT
+A `commit` refused with `403` before the COMMIT decision leaves a `PREPARED`
+journal: retry `commit` with the revision status reports, or abort it. Read
+status first: a `commit` at the revision status reports for a journal already
+`COMMITTING` is also refused with `403`, or answers `409` (`restore_conflict`)
+at an older revision, and there only `resume` goes forward. After a `500`,
+status reports `PREPARED`, with the same choice, or `COMMITTING` if the COMMIT
 decision became durable before the failure.
 
 After COMMIT, abort is refused and no forced clear exists for a tenant
@@ -254,14 +254,15 @@ A refused promoting `resume` leaves the journal in one of two states. If
 the promotion itself refused, the journal is unchanged and status still
 reports `COMMITTING`: follow the paragraph above. If the promotion
 committed and the terminal proof after it refused, status reports
-`COMMITTED` with `publication_eligible: true`. Only in that state these
+`COMMITTED` with `publication_eligible: true`. Only in that state do these
 causes clear on retry once they are gone:
 
 - `409`: retry as soon as the other work finishes.
 - A name in a graph directory other than `facts.duckdb`,
   `facts.duckdb.lock` and the WAL-family names: the terminal proof accepts
   only the first two there (ADR 0006, "macOS tenant terminal proof"). An
-  operator who finds another name can remove it, then run `resume` again.
+  operator who finds another name can move it out of the fact root, then
+  run `resume` again.
 - A second hard link to `facts.duckdb` or `facts.duckdb.lock` made
   elsewhere: remove that other link, never the file in the graph
   directory, then run `resume` again.
@@ -279,13 +280,13 @@ snapshot rollback, or a replacement that diverged from its record, does not
 clear on retry. Record the UUID, the revision and the `failure_code`, and
 escalate (#1594).
 
-The `resume` that retries a refused terminal proof finishes the restore but
-currently answers `404` (`restore_not_found`). Read `status`: `COMMITTED`
-with `publication_eligible: false` is the terminal receipt and means the
-restore finished; `COMMITTED` with `publication_eligible: true` means the
-journal is still live and the `404` came from the proof. If that `404`
-persists, record the UUID, the revision and the `failure_code`, and
-escalate (#1594); never recreate, move or remove `facts.duckdb` or a
+The `resume` that retries a refused terminal proof and finishes the restore
+answers `200` with the terminal receipt: `COMMITTED` with
+`publication_eligible: false`. After any other answer, read `status` and apply
+the completion test above. If the proof refused again, status still reports
+`COMMITTED` with `publication_eligible: true`, and a `404` came from the proof.
+If that `404` persists, record the UUID, the revision and the `failure_code`,
+and escalate (#1594); never recreate, move or remove `facts.duckdb` or a
 WAL-family file.
 
 If a mutation response is lost, malformed or mismatched, keep the original UUID and inspect status before retrying. Never create a new UUID for an uncertain operation. If BEGIN may not have reached the daemon, run status with `--retry-begin` and the original bundle tuple. The CLI offers a retry `begin` only when status returns `failure_code=restore_not_found`; an `UNKNOWN` state by itself is not sufficient:
@@ -310,7 +311,7 @@ The command's exit code is authoritative for automation; also inspect its saniti
 | `0` | Requested step completed | Read the returned state and revision before the next step. |
 | `2` | Invalid local arguments | Correct the command; no request was made. |
 | `4` | Refused, cancelled or not found | Check authorization, destination scope and status. A not-found after an ambiguous release does not prove release succeeded; inspect destination and policy. |
-| `5` | Other failure | Inspect the sanitized failure code; the daemon logs do not carry restore refusal causes. Do not assume a mutation rolled back. Read status before deciding. |
+| `5` | Other failure | Inspect the sanitized failure code; the daemon logs do not carry restore failure causes. Do not assume a mutation rolled back. Read status before deciding. |
 | `6` | Authentication failed | Refresh the access token, then retry with the same UUID and tuple. |
 | `7` | Revision or tuple conflict | Read status; use its revision and verify the original operation tuple. Do not replace the UUID. |
 | `8` | Operation remains in progress or busy | Read status and continue the indicated durable phase. |
