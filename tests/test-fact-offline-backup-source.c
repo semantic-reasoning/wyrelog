@@ -1324,6 +1324,14 @@ tenant_commit_callback_failure (gpointer data)
   *fired = TRUE;
   return WYRELOG_E_IO;
 }
+
+G_GNUC_UNUSED static wyrelog_error_t
+tenant_commit_callback_refusal (gpointer data)
+{
+  gboolean *fired = data;
+  *fired = TRUE;
+  return WYRELOG_E_POLICY;
+}
 #endif
 
 typedef struct
@@ -1423,6 +1431,12 @@ assert_restore_operation_absent (wyl_policy_store_t *policy,
   g_assert_cmpint (sqlite3_column_int (rows, 0), ==, 0);
   g_assert_cmpint (sqlite3_finalize (rows), ==, SQLITE_OK);
 }
+
+#ifdef __APPLE__
+static guint64 darwin_tenant_prepared (BackupFixture *fixture,
+    DestinationCapture *capture, WylFactOfflineBackupBundle *bundle,
+    const gchar *operation, GBytes **out_prepared);
+#endif
 
 static void
 test_restore_begin_authenticated (void)
@@ -1806,14 +1820,16 @@ test_restore_begin_authenticated (void)
     g_assert_cmpuint (committed.revision, ==, prepared_revision);
     wyl_fact_offline_restore_journal_clear (&committed);
 #ifdef __APPLE__
-    /* macOS (#1303): a prepared tenant journal stops there, because
-     * bind-all and commit admission refuse with the journal byte-identical
-     * (U6; the per-graph bind of U6-1 is macos/tenant/bind), and abort
-     * retires both stages and releases the claim, leaving both namespaces
-     * exactly as they were before begin.  A graph journal binds to its
-     * provisioned main through the ADR 0006 evidence witness (U3), and
-     * commit admission decides COMMIT (U5-16), after which abort is barred
-     * and only resume moves it on. */
+    /* macOS (#1303): commit admission refuses a prepared tenant journal
+     * with it byte-identical, and abort from it retires both stages and
+     * releases the claim, leaving both namespaces exactly as they were
+     * before begin.  On the plain tenant pass a second operation then
+     * binds every graph through bind-all and is admitted, after which
+     * abort is barred (U6-12; macos/tenant/bind-all and macos/tenant/admit
+     * hold the cases).  A graph journal binds to its provisioned main
+     * through the ADR 0006 evidence witness (U3), and commit admission
+     * decides COMMIT (U5-16), after which abort is barred and only resume
+     * moves it on. */
     {
       g_autoptr (GBytes) prepared_journal = NULL;
       g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -1831,17 +1847,9 @@ test_restore_begin_authenticated (void)
                 stage_name);
         g_assert_true (g_file_test (alpha_stage, G_FILE_TEST_EXISTS));
         g_assert_true (g_file_test (zeta_stage, G_FILE_TEST_EXISTS));
-        /* The per-graph bind is open (macos/tenant/bind), but bind-all
-         * still refuses before it reads anything, and commit admission,
-         * open since #1303 U6-12 (macos/tenant/admit), refuses a journal
-         * that is not TENANT_BOUND; abort from prepared works. */
-        g_assert_cmpint
-          (wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
-              (fixture.policy, fixture.root, fixture.runtime, operation,
-            prepared_revision, 0, &committed), ==, WYRELOG_E_POLICY);
-        g_assert_null (committed.operation_uuid);
-        assert_restore_journal_unchanged (fixture.policy, operation,
-            prepared_journal, prepared_revision);
+        /* Commit admission, open since #1303 U6-12 (macos/tenant/admit),
+         * refuses a journal that is not TENANT_BOUND; abort from prepared
+         * works. */
         g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_admit_run
               (fixture.policy, fixture.root, fixture.runtime, scheduler,
             bundle, operation, prepared_revision, 0, NULL, &committed), ==,
@@ -1990,6 +1998,44 @@ test_restore_begin_authenticated (void)
             alpha_before);
       assert_dry_run_graph_namespace_unchanged (&fixture, "zeta",
           zeta_before);
+      if (selected == NULL && !schema_transition) {
+        /* A second operation, as the first is released and its namespaces
+         * are as before begin: bind-all binds each graph to its ACTIVE
+         * operation (P+2), admission decides COMMIT (P+3), and abort is
+         * then refused with the journal byte-identical. */
+        const gchar *second = "018f22d0-7b6d-7a5b-8c31-123456789ad5";
+        g_autoptr (GBytes) second_prepared = NULL;
+        const guint64 p = darwin_tenant_prepared (&fixture, &capture,
+                bundle, second, &second_prepared);
+        g_assert_cmpint
+          (wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
+              (fixture.policy, fixture.root, fixture.runtime, second, p,
+            0, &committed), ==, WYRELOG_E_OK);
+        g_assert_cmpuint (committed.revision, ==, p + 2);
+        g_assert_cmpuint (committed.version, ==,
+            WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION);
+        for (guint i = 0; i < committed.graphs->len; i++)
+          g_assert_nonnull (((WylFactOfflineRestoreJournalGraph *)
+              g_ptr_array_index (committed.graphs, i))->
+              old_provisioning_uuid);
+        wyl_fact_offline_restore_journal_clear (&committed);
+        g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_admit_run
+              (fixture.policy, fixture.root, fixture.runtime, scheduler,
+            bundle, second, p + 2, 0, NULL, &committed), ==, WYRELOG_E_OK);
+        g_assert_cmpuint (committed.revision, ==, p + 3);
+        g_assert_cmpint (committed.decision, ==,
+            WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT);
+        g_autoptr (GBytes) second_decided = NULL;
+        g_assert_cmpint (wyl_fact_offline_restore_journal_encode
+              (&committed, &second_decided), ==, WYRELOG_E_OK);
+        wyl_fact_offline_restore_journal_clear (&committed);
+        g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+              (fixture.policy, fixture.root, fixture.runtime, second, 0,
+            &committed), ==, WYRELOG_E_POLICY);
+        g_assert_null (committed.operation_uuid);
+        assert_restore_journal_unchanged (fixture.policy, second,
+            second_decided, p + 3);
+      }
       if (schema_transition) {
         const gchar *activated[] = { "alpha", "zeta" };
         const guint activated_graphs = selected == NULL ? 2 : 1;
@@ -4638,8 +4684,10 @@ test_restore_daemon_http_stateful_refusal (void)
 
   /* A tenant restore on macOS (#1303): begin and prepare are admitted,
    * prepare stages both graphs and records their preflight at revision 5,
-   * commit and resume refuse with the journal byte-identical (tenant commit
-   * is U6), and abort retires both stages. */
+   * a commit at a stale revision and a resume of the undecided journal
+   * refuse with it byte-identical, and abort retires both stages.  Tenant
+   * commit and resume run on macOS since #1303 U6-12 and are covered by
+   * the daemon-macos-tenant-commit cases. */
   const gchar *tenant_operation = "01890c10-2e3f-7000-8000-000000000032";
   body = restore_http_request_body (bundle_root, digest, tenant_operation, 0,
           TRUE);
@@ -4689,19 +4737,20 @@ test_restore_daemon_http_stateful_refusal (void)
       tenant_prepared_journal, 5);
   g_clear_pointer (&body, g_free);
   g_clear_pointer (&response, g_free);
-  body = restore_http_request_body (bundle_root, digest, tenant_operation, 5,
+  body = restore_http_request_body (bundle_root, digest, tenant_operation, 4,
           TRUE);
   g_assert_true (restore_http_post (session, base_url, token, "commit", body,
       &status, &response));
-  g_assert_cmpuint (status, ==, 403);
-  g_assert_nonnull (strstr (response, "restore_refused"));
+  g_assert_cmpuint (status, ==, 409);
+  g_assert_nonnull (strstr (response, "restore_conflict"));
   assert_restore_journal_unchanged (policy, tenant_operation,
       tenant_prepared_journal, 5);
   g_assert_true (g_file_test (alpha_stage, G_FILE_TEST_EXISTS));
   g_assert_true (g_file_test (zeta_stage, G_FILE_TEST_EXISTS));
   g_clear_pointer (&body, g_free);
   g_clear_pointer (&response, g_free);
-  /* Tenant resume is refused outright on macOS, unlike the graph no-op. */
+  /* Tenant resume refuses a journal without the COMMIT decision, unlike
+   * the graph no-op. */
   body = restore_http_request_body ("", "", tenant_operation, 5, FALSE);
   g_assert_true (restore_http_post (session, base_url, token, "resume", body,
       &status, &response));
@@ -7571,8 +7620,8 @@ test_tenant_provisioned_binding (void)
 static void
 test_tenant_provisioned_binding_all (gconstpointer data)
 {
-#ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+#if !defined(__linux__) && !defined(__APPLE__)
+  g_test_skip ("tenant bind runs on Linux and macOS");
   return;
 #endif
   const gchar *mode = data;
@@ -7957,10 +8006,8 @@ tenant_bound_abort_fault (WylFactOfflineRestoreRollbackCheckpoint point,
 static void
 test_tenant_bound_abort (gconstpointer data)
 {
-#ifndef __linux__
-  /* macOS pins the same abort from a per-graph bind in macos/tenant/bind;
-   * bind-all is refused there until #1303 U6-12. */
-  g_test_skip ("tenant bind-all is Linux-only");
+#if !defined(__linux__) && !defined(__APPLE__)
+  g_test_skip ("tenant bind-all runs on Linux and macOS");
   return;
 #endif
   const gchar *mode = data;
@@ -8062,8 +8109,8 @@ test_tenant_bound_abort (gconstpointer data)
 static void
 test_restore_daemon_http_tenant_bound_abort (void)
 {
-#ifndef __linux__
-  g_test_skip ("tenant bind-all is Linux-only until #1303 U6-12");
+#if !defined(__linux__) && !defined(__APPLE__)
+  g_test_skip ("tenant bind-all runs on Linux and macOS");
 #else
   SessionFixture f = { 0 };
   session_fixture_init (&f, "daemon-http");
@@ -8149,7 +8196,7 @@ test_restore_daemon_http_tenant_bound_abort (void)
   g_assert_nonnull (token);
 
   g_autoptr (GError) file_error = NULL;
-  g_autofree gchar *bundle_path = g_dir_make_tmp
+  g_autofree gchar *bundle_path = wyl_test_make_secure_fact_root
         ("wyl-restore-bound-abort-XXXXXX", &file_error);
   g_assert_no_error (file_error);
   gsize manifest_length = 0;
@@ -8278,8 +8325,8 @@ test_restore_daemon_http_tenant_bound_abort (void)
 static void
 test_tenant_provisioned_binding_all_replay_rejects (gconstpointer data)
 {
-#ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+#if !defined(__linux__) && !defined(__APPLE__)
+  g_test_skip ("tenant bind runs on Linux and macOS");
   return;
 #endif
   const gchar *mode = data;
@@ -12643,8 +12690,8 @@ tenant_bind_reject_effect (GBytes *journal, const GPtrArray *uuids,
 static void
 test_tenant_provisioned_binding_rejects (gconstpointer data)
 {
-#ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+#if !defined(__linux__) && !defined(__APPLE__)
+  g_test_skip ("tenant bind runs on Linux and macOS");
   return;
 #endif
   const gchar *mode = data;
@@ -12754,7 +12801,14 @@ test_tenant_provisioned_binding_rejects (gconstpointer data)
       || g_str_equal (mode, "effect-refused"))
     g_assert_cmpint (rc, ==, WYRELOG_E_IO);
   else if (g_str_equal (mode, "wrong-active-uuid"))
+#ifdef __APPLE__
+    /* macOS reads every graph's ACTIVE record before it opens any graph
+     * and decodes its ADR 0006 evidence against the record's operation,
+     * which the rewrite no longer matches; Linux finds no companion. */
+    g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
+#else
     g_assert_cmpint (rc, ==, WYRELOG_E_NOT_FOUND);
+#endif
   else
     g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
   g_assert_null (f.committed.graphs);
@@ -18644,9 +18698,10 @@ darwin_tenant_damage (BackupFixture *fixture, const gchar *operation,
  * with the journal byte-identical, and the same bind succeeds once the
  * damage is undone.  A stale revision is BUSY and a bound graph does not
  * bind again; the bind survives a store reopen between graphs and a lost
- * commit response.  Bind-all from the bound journal still refuses with it
- * byte-identical (commit admission from it is macos/tenant/admit), and
- * abort from it retires both stages and releases the operation (#1575). */
+ * commit response.  Bind-all from the bound journal proves every graph and
+ * writes nothing (macos/tenant/bind-all; commit admission from it is
+ * macos/tenant/admit), and abort from it retires both stages and releases
+ * the operation (#1575). */
 static void
 test_tenant_bind_macos (gconstpointer data)
 {
@@ -18687,11 +18742,11 @@ test_tenant_bind_macos (gconstpointer data)
             WYRELOG_E_OK);
     (void) darwin_tenant_bind (&fixture, operation, "zeta", revision,
         WYRELOG_E_POLICY);
-    /* With every graph bound, bind-all still refuses before it reads
-     * anything; commit admission from here decides COMMIT since #1303
-     * U6-12 (macos/tenant/admit/decided).  Abort works (#1575): it decides
-     * ROLLBACK through the writer scoped to a TENANT_BOUND journal,
-     * retires both stages and releases. */
+    /* With every graph bound, bind-all only proves them and writes
+     * nothing (#1303 U6-12, macos/tenant/bind-all/bound); commit
+     * admission from here decides COMMIT (macos/tenant/admit/decided).
+     * Abort works (#1575): it decides ROLLBACK through the writer scoped
+     * to a TENANT_BOUND journal, retires both stages and releases. */
     g_autoptr (GBytes) bound_journal = NULL;
     WylFactOfflineRestoreJournal committed = { 0 };
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -18702,8 +18757,9 @@ test_tenant_bind_macos (gconstpointer data)
     g_assert_cmpint
       (wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
           (fixture.policy, fixture.root, fixture.runtime, operation,
-        revision, 0, &committed), ==, WYRELOG_E_POLICY);
-    g_assert_null (committed.operation_uuid);
+        revision, 0, &committed), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (committed.revision, ==, revision);
+    wyl_fact_offline_restore_journal_clear (&committed);
     assert_restore_journal_unchanged (fixture.policy, operation,
         bound_journal, revision);
     if (g_str_equal (mode, "bound")) {
@@ -25635,7 +25691,8 @@ darwin_tenant_admit (BackupFixture *fixture,
 
 /* macOS (#1303 U6-12): tenant commit admission, the Linux function opened
  * in place, called directly on a two-graph tenant restore bound graph by
- * graph through the evidence witness (bind-all still refuses on macOS).
+ * graph through the evidence witness (bind-all, which the daemon runs
+ * first, is macos/tenant/bind-all).
  * Its validation session opens each graph's pair through the ACTIVE
  * record's ADR 0006 evidence and replays and re-observes both graphs in
  * the scheduler; the callback then decides COMMIT at B+1, the bound
@@ -25834,6 +25891,241 @@ test_tenant_admit_macos (gconstpointer data)
         operation, bound, NULL, WYRELOG_E_OK), ==, bound + 1);
   g_assert_cmpint (wyl_fact_replay_scheduler_shutdown (scheduler), ==,
       WYRELOG_E_OK);
+  g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
+  remove_tree (bundle_root);
+  destination_capture_clear (&capture);
+  fixture_clear (&fixture);
+#endif
+}
+
+#if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+/* wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run at
+ * revision with drain_timeout_us, answering expected.  A refusal leaves no
+ * output and, unless it is IO, the journal byte-identical, and returns
+ * revision.  A success returns the stored journal exactly, TENANT_BOUND at
+ * bound with no decision and every graph bound to its ACTIVE operation,
+ * and returns bound. */
+static guint64
+darwin_tenant_bind_all (BackupFixture *fixture, const gchar *operation,
+    guint64 revision, gint64 drain_timeout_us, guint64 bound,
+    wyrelog_error_t expected)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  const guint64 current = journal.revision;
+  g_autoptr (GBytes) before = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &before), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  g_assert_cmpint
+    (wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
+        (fixture->policy, fixture->root, fixture->runtime, operation,
+      revision, drain_timeout_us, &journal), ==, expected);
+  if (expected != WYRELOG_E_OK) {
+    g_assert_null (journal.operation_uuid);
+    if (expected != WYRELOG_E_IO)
+      assert_restore_journal_unchanged (fixture->policy, operation, before,
+          current);
+    return revision;
+  }
+  g_assert_cmpstr (journal.operation_uuid, ==, operation);
+  g_assert_cmpuint (journal.revision, ==, bound);
+  g_assert_cmpuint (journal.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION);
+  g_assert_cmpint (journal.decision, ==,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+  g_assert_cmpuint (journal.graphs->len, ==, 2);
+  for (guint i = 0; i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    g_autofree gchar *active = darwin_active_provisioning (fixture,
+            graph->graph_id, NULL);
+    g_assert_cmpstr (graph->old_provisioning_uuid, ==, active);
+    g_assert_cmpint (graph->transition_state, ==,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY);
+  }
+  g_autoptr (GBytes) after = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &after), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  assert_restore_journal_unchanged (fixture->policy, operation, after,
+      bound);
+  if (current == bound)
+    g_assert_true (g_bytes_equal (before, after));
+  return bound;
+}
+#endif
+
+/* macOS (#1303 U6-12): tenant bind-all, the Linux function opened in place.
+ * From the prepared journal at P it binds each unbound graph in journal
+ * order through the per-graph tenant bind, whose run reads every graph's
+ * ACTIVE record and ADR 0006 evidence before any open and proves every
+ * graph inside its transaction, and then runs the same proof once more
+ * with nothing to write (prove-bound), leaving TENANT_BOUND at P+2.
+ *
+ * Per mode: what is done | code | state afterwards.  Unless stated, a
+ * refusal leaves no output and the journal byte-identical, and the same
+ * bind-all from the same revision then binds both graphs.
+ *
+ *   applied
+ *     bind-all at P, then again at P+2 | OK, OK | P+2; the second call
+ *     only proves and writes nothing
+ *   partial
+ *     alpha bound by the per-graph bind, bind-all at P+1 | OK | P+2, zeta
+ *     bound by bind-all
+ *   bound
+ *     both bound by per-graph binds, bind-all at P+2 | OK | P+2, nothing
+ *     written
+ *   stale
+ *     bind-all at P-1 and at P+1 | BUSY | P
+ *   deadline
+ *     a drain budget of one microsecond | BUSY | P
+ *   missing-evidence, wrong-evidence, substituted-main, stray-sidecar
+ *     zeta's damage, the same as macos/tenant/bind's | POLICY, from alpha's
+ *     bind, which proves the whole tenant | P, alpha not bound either
+ *   bound-tamper
+ *     both bound, then zeta's main substituted, bind-all at P+2 | POLICY,
+ *     from the prove-bound run | P+2; once undone, bind-all at P+2 proves
+ *     and writes nothing
+ *   lost-response
+ *     alpha's bind durable but answered as lost | IO | after a store
+ *     reopen alpha is bound at P+1; bind-all at P is BUSY and at P+1 binds
+ *     zeta
+ *   abort
+ *     bind-all at P | OK | abort decides ROLLBACK, retires both stages and
+ *     releases the operation (#1575) */
+static void
+test_tenant_bind_all_macos (gconstpointer data)
+{
+#if !defined(__APPLE__) || !defined(WYL_TEST_HANDLE_SEAMS)
+  (void) data;
+  g_test_skip ("macOS tenant bind-all by evidence");
+#else
+  const gchar *mode = data;
+  const gchar *operation = "018f22d0-7b6d-7a5b-8c31-1234567a0088";
+  BackupFixture fixture = { 0 };
+  DestinationCapture capture;
+  g_autofree gchar *bundle_root = NULL;
+  g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
+  darwin_restore_fixture_init (&fixture,
+      "wyl-offline-restore-tenant-bind-all-mac-XXXXXX", &capture,
+      &bundle_root, &bundle);
+  g_autoptr (GBytes) prepared_journal = NULL;
+  const guint64 p = darwin_tenant_prepared (&fixture, &capture, bundle,
+          operation, &prepared_journal);
+  /* The positive control most refusals below end with. */
+  gboolean control = TRUE;
+  if (g_str_equal (mode, "applied")) {
+    (void) darwin_tenant_bind_all (&fixture, operation, p, 0, p + 2,
+        WYRELOG_E_OK);
+    (void) darwin_tenant_bind_all (&fixture, operation, p + 2, 0, p + 2,
+        WYRELOG_E_OK);
+    control = FALSE;
+  } else if (g_str_equal (mode, "partial")) {
+    const guint64 half = darwin_tenant_bind (&fixture, operation, "alpha", p,
+            WYRELOG_E_OK);
+    (void) darwin_tenant_bind_all (&fixture, operation, half, 0, p + 2,
+        WYRELOG_E_OK);
+    control = FALSE;
+  } else if (g_str_equal (mode, "bound")) {
+    guint64 bound = darwin_tenant_bind (&fixture, operation, "alpha", p,
+            WYRELOG_E_OK);
+    bound = darwin_tenant_bind (&fixture, operation, "zeta", bound,
+            WYRELOG_E_OK);
+    (void) darwin_tenant_bind_all (&fixture, operation, bound, 0, p + 2,
+        WYRELOG_E_OK);
+    control = FALSE;
+  } else if (g_str_equal (mode, "stale")) {
+    (void) darwin_tenant_bind_all (&fixture, operation, p - 1, 0, 0,
+        WYRELOG_E_BUSY);
+    (void) darwin_tenant_bind_all (&fixture, operation, p + 1, 0, 0,
+        WYRELOG_E_BUSY);
+  } else if (g_str_equal (mode, "deadline")) {
+    (void) darwin_tenant_bind_all (&fixture, operation, p, 1, 0,
+        WYRELOG_E_BUSY);
+  } else if (g_str_equal (mode, "missing-evidence")
+      || g_str_equal (mode, "wrong-evidence")
+      || g_str_equal (mode, "substituted-main")
+      || g_str_equal (mode, "stray-sidecar")) {
+    g_autoptr (GBytes) saved = NULL;
+    darwin_tenant_damage (&fixture, operation, "zeta", mode, FALSE, &saved);
+    (void) darwin_tenant_bind_all (&fixture, operation, p, 0, 0,
+        WYRELOG_E_POLICY);
+    darwin_tenant_damage (&fixture, operation, "zeta", mode, TRUE, &saved);
+  } else if (g_str_equal (mode, "bound-tamper")) {
+    guint64 bound = darwin_tenant_bind (&fixture, operation, "alpha", p,
+            WYRELOG_E_OK);
+    bound = darwin_tenant_bind (&fixture, operation, "zeta", bound,
+            WYRELOG_E_OK);
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        FALSE, NULL);
+    (void) darwin_tenant_bind_all (&fixture, operation, bound, 0, 0,
+        WYRELOG_E_POLICY);
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        TRUE, NULL);
+    (void) darwin_tenant_bind_all (&fixture, operation, bound, 0, p + 2,
+        WYRELOG_E_OK);
+    control = FALSE;
+  } else if (g_str_equal (mode, "lost-response")) {
+    /* alpha's bind is durable but reported as IO, and the store is
+     * terminal afterwards, so reopen it. */
+    wyl_policy_store_offline_restore_fail_once (fixture.policy,
+        WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+    (void) darwin_tenant_bind_all (&fixture, operation, p, 0, 0,
+        WYRELOG_E_IO);
+    darwin_policy_reopen (&fixture);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (journal.revision, ==, p + 1);
+    g_autofree gchar *alpha = darwin_active_provisioning (&fixture, "alpha",
+            NULL);
+    g_assert_cmpstr (darwin_journal_graph (&journal,
+        "alpha")->old_provisioning_uuid, ==, alpha);
+    g_assert_null (darwin_journal_graph (&journal,
+        "zeta")->old_provisioning_uuid);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    (void) darwin_tenant_bind_all (&fixture, operation, p, 0, 0,
+        WYRELOG_E_BUSY);
+    (void) darwin_tenant_bind_all (&fixture, operation, p + 1, 0, p + 2,
+        WYRELOG_E_OK);
+    control = FALSE;
+  } else if (g_str_equal (mode, "abort")) {
+    const guint64 bound = darwin_tenant_bind_all (&fixture, operation, p, 0,
+            p + 2, WYRELOG_E_OK);
+    WylFactOfflineRestoreJournal committed = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+          (fixture.policy, fixture.root, fixture.runtime, operation, 0,
+        &committed), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (committed.graphs->len, ==, 2);
+    g_assert_cmpuint (committed.revision, ==,
+        bound + 1 + 2 * committed.graphs->len);
+    g_assert_cmpint (committed.decision, ==,
+        WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_recovery (&committed),
+        ==, WYL_FACT_OFFLINE_RESTORE_RECOVERY_COMPLETE);
+    const guint64 aborted = committed.revision;
+    wyl_fact_offline_restore_journal_clear (&committed);
+    g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+            operation);
+    g_autofree gchar *alpha_stage = graph_file_path (&fixture, "alpha",
+            stage_name);
+    g_autofree gchar *zeta_stage = graph_file_path (&fixture, "zeta",
+            stage_name);
+    g_assert_false (g_file_test (alpha_stage, G_FILE_TEST_EXISTS));
+    g_assert_false (g_file_test (zeta_stage, G_FILE_TEST_EXISTS));
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_release_run
+          (fixture.policy, fixture.root, fixture.runtime, operation,
+        aborted, 0), ==, WYRELOG_E_OK);
+    assert_restore_operation_aborted (fixture.policy, operation, 2);
+    control = FALSE;
+  } else {
+    g_assert_not_reached ();
+  }
+  if (control)
+    (void) darwin_tenant_bind_all (&fixture, operation, p, 0, p + 2,
+        WYRELOG_E_OK);
   g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
   remove_tree (bundle_root);
   destination_capture_clear (&capture);
@@ -32904,9 +33196,11 @@ test_graph_commit_admit_macos (gconstpointer data)
 /* The macOS daemon commit fixture: the daemon-http session fixture served
  * by a handle, its HTTP server on a thread, a skip-MFA login, and a bundle
  * from which a graph restore of alpha is begun (1) and prepared (3) over
- * HTTP. */
+ * HTTP, or with tenant set a tenant restore of both graphs, prepared at
+ * 5. */
 typedef struct
 {
+  gboolean tenant;
   SessionFixture f;
   WylHandle *handle;
   WylDaemonRuntime daemon_runtime;
@@ -32929,8 +33223,8 @@ typedef struct
 static const gchar daemon_commit_operation[] =
     "01890c10-2e3f-7000-8000-000000000041";
 
-/* One restore request for alpha.  begin, prepare and commit carry the
- * bundle; begin and commit are confirmed. */
+/* One restore request for alpha, or for the tenant.  begin, prepare and
+ * commit carry the bundle; begin and commit are confirmed. */
 static gchar *
 daemon_commit_post (DaemonCommit *d, const gchar *operation,
     guint64 revision, guint *out_status)
@@ -32940,10 +33234,10 @@ daemon_commit_post (DaemonCommit *d, const gchar *operation,
       || g_str_equal (operation, "commit");
   gboolean confirmed = g_str_equal (operation, "begin")
       || g_str_equal (operation, "commit");
-  g_autofree gchar *body = restore_http_request_body_for_scope ("graph",
-          "tenant-a", "alpha", with_bundle ? d->bundle_root : "",
-          with_bundle ? d->digest : "", daemon_commit_operation, revision,
-          confirmed);
+  g_autofree gchar *body = restore_http_request_body_for_scope
+        (d->tenant ? "tenant" : "graph", "tenant-a", d->tenant ? "" : "alpha",
+          with_bundle ? d->bundle_root : "", with_bundle ? d->digest : "",
+          daemon_commit_operation, revision, confirmed);
   gchar *response = NULL;
   g_assert_true (restore_http_post (d->session, d->base_url, d->token,
       operation, body, out_status, &response));
@@ -32988,10 +33282,10 @@ daemon_commit_drop (DaemonCommit *d, const gchar *operation,
     guint64 revision)
 {
   gboolean with_bundle = g_str_equal (operation, "commit");
-  g_autofree gchar *body = restore_http_request_body_for_scope ("graph",
-          "tenant-a", "alpha", with_bundle ? d->bundle_root : "",
-          with_bundle ? d->digest : "", daemon_commit_operation, revision,
-          with_bundle);
+  g_autofree gchar *body = restore_http_request_body_for_scope
+        (d->tenant ? "tenant" : "graph", "tenant-a", d->tenant ? "" : "alpha",
+          with_bundle ? d->bundle_root : "", with_bundle ? d->digest : "",
+          daemon_commit_operation, revision, with_bundle);
   g_assert_true (restore_http_post_and_drop_response (d->base_url, d->token,
       operation, body, NULL, NULL));
 }
@@ -33113,9 +33407,10 @@ daemon_commit_init (DaemonCommit *d)
   d->alpha_main_before = darwin_file_identity (alpha_main);
   d->session = soup_session_new ();
 
+  const guint64 prepared = d->tenant ? 5 : 3;
   daemon_commit_expect_state (d, "begin", 0, "preparing", 1);
-  daemon_commit_expect_state (d, "prepare", 1, "prepared", 3);
-  d->prepared_journal = daemon_commit_journal_bytes (d, 3);
+  daemon_commit_expect_state (d, "prepare", 1, "prepared", prepared);
+  d->prepared_journal = daemon_commit_journal_bytes (d, prepared);
   g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
           daemon_commit_operation);
   d->stage = graph_file_path (&d->f.fixture, "alpha", stage_name);
@@ -33457,6 +33752,330 @@ test_restore_daemon_http_graph_commit_macos (gconstpointer data)
     g_assert_not_reached ();
   }
   daemon_commit_assert_completed (&d, replacement);
+  daemon_commit_clear (&d);
+#endif
+}
+
+#if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+/* The revisions a tenant resume answers, one request per step, from the
+ * decision at 8: the twelve v5 steps (+2 each), the reservation (+1), the
+ * two companion steps (+0), the selection (+1), the two FINALIZEs (+2
+ * each), and the promotion (+1), after which the same request runs the v8
+ * terminal proof and answers committed. */
+static const guint64 daemon_tenant_walk[] = {
+  8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 33, 33, 33, 34, 36, 38,
+  39,
+};
+
+#define DAEMON_TENANT_PROMOTE (G_N_ELEMENTS (daemon_tenant_walk) - 2)
+#define DAEMON_TENANT_COMMITTED (G_N_ELEMENTS (daemon_tenant_walk) - 1)
+
+/* Resume requests from step from to step to of daemon_tenant_walk, each
+ * answered 200 at the next revision, committing until the last. */
+static void
+daemon_tenant_resume (DaemonCommit *d, guint from, guint to)
+{
+  for (guint k = from; k < to; k++)
+    daemon_commit_expect_state (d, "resume", daemon_tenant_walk[k],
+        k + 1 == DAEMON_TENANT_COMMITTED ? "committed" : "committing",
+        daemon_tenant_walk[k + 1]);
+}
+
+/* graph_id's one provisioning record, ACTIVE with its evidence, whose
+ * operation it returns. */
+static gchar *
+daemon_tenant_active (DaemonCommit *d, const gchar *graph_id)
+{
+  g_autoptr (GPtrArray) records = NULL;
+  g_assert_cmpint (wyl_policy_store_graph_provisioning_list_for_graph
+        (d->policy, "tenant-a", graph_id, &records), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (records->len, ==, 1);
+  const WylPolicyGraphProvisioningRecord *record =
+      g_ptr_array_index (records, 0);
+  g_assert_cmpint (record->phase, ==, WYL_POLICY_GRAPH_PROVISIONING_ACTIVE);
+  g_assert_nonnull (record->darwin_operation_evidence);
+  gsize length = 0;
+  const guint8 *bytes = g_bytes_get_data (record->darwin_operation_evidence,
+          &length);
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_evidence_decode (bytes, length,
+      record->op_uuid, &evidence), ==, WYRELOG_E_OK);
+  return g_strdup (record->op_uuid);
+}
+
+/* The committed tenant restore: the receipt at 39 and no journal, each
+ * graph's one provisioning record ACTIVE as a new operation with its
+ * evidence, both graphs ACTIVE in policy, READY, OPEN and queryable in the
+ * daemon's runtime, and no stage left. */
+static void
+daemon_tenant_assert_completed (DaemonCommit *d, gchar *const old[2])
+{
+  daemon_commit_expect_state (d, "status", 0, "committed", 39);
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d->policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_NOT_FOUND);
+  WylPolicyOfflineRestoreReceipt *receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+        (d->policy, daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
+  g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+  g_assert_cmpuint (receipt->final_revision, ==, 39);
+  g_assert_null (receipt->selected_graph_id);
+  g_assert_cmpuint (receipt->graph_count, ==, 2);
+  wyl_policy_offline_restore_receipt_free (receipt);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+          daemon_commit_operation);
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    g_autofree gchar *active = daemon_tenant_active (d, graphs[i]);
+    g_assert_cmpstr (active, !=, old[i]);
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+          (d->policy, graphs[i]);
+    g_assert_cmpint (authority->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+    g_assert_false (authority->sealed_compatibility);
+    wyl_policy_graph_authority_record_free (authority);
+    tenant_v8_assert_runtime (d->runtime, graphs[i], TRUE);
+    g_autofree gchar *stage = graph_file_path (&d->f.fixture, graphs[i],
+            stage_name);
+    g_assert_false (g_file_test (stage, G_FILE_TEST_EXISTS));
+  }
+}
+
+/* The sizes of each graph's main and stage, for the timing messages. */
+static gchar *
+daemon_tenant_sizes (DaemonCommit *d)
+{
+  const gchar *graphs[] = { "alpha", "zeta" };
+  g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+          daemon_commit_operation);
+  GString *sizes = g_string_new (NULL);
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    const gchar *names[] = { "facts.duckdb", stage_name };
+    for (guint j = 0; j < G_N_ELEMENTS (names); j++) {
+      g_autofree gchar *path = graph_file_path (&d->f.fixture, graphs[i],
+              names[j]);
+      GStatBuf st = { 0 };
+      g_string_append_printf (sizes, "%s%s/%s %" G_GINT64_FORMAT,
+          sizes->len > 0 ? ", " : "", graphs[i], j == 0 ? "main" : "stage",
+          g_stat (path, &st) == 0 ? (gint64) st.st_size : (gint64) - 1);
+    }
+  }
+  return g_string_free (sizes, FALSE);
+}
+
+/* A non-WAL stray beside zeta's main, placed once the v8 terminal proof
+ * has loaded every record, so after the promotion is durable. */
+typedef struct
+{
+  BackupFixture *fixture;
+  guint placed;
+} DaemonTenantStray;
+
+static wyrelog_error_t
+daemon_tenant_stray_at_v8 (const gchar *point, gpointer data)
+{
+  DaemonTenantStray *stray = data;
+  if (stray->placed == 0 && g_str_equal (point, TENANT_V8_LOADED)) {
+    stray->placed++;
+    darwin_tenant_stray (stray->fixture, "zeta", "facts.duckdb.stray", TRUE);
+  }
+  return WYRELOG_E_OK;
+}
+
+/* The v8 terminal proof answers BUSY once, after the promotion is
+ * durable. */
+static wyrelog_error_t
+daemon_tenant_busy_at_v8 (const gchar *point, gpointer data)
+{
+  guint *fired = data;
+  if (*fired == 0 && g_str_equal (point, TENANT_V8_LOADED)) {
+    (*fired)++;
+    return WYRELOG_E_BUSY;
+  }
+  return WYRELOG_E_OK;
+}
+#endif
+
+/* macOS (#1303 U6-12): a tenant restore of alpha and zeta committed
+ * through the daemon's HTTP routes, prepared at 5 by the fixture.  commit
+ * binds both graphs (bind-all, 7) and admits (COMMIT at 8, "committing");
+ * each resume takes one step (daemon_tenant_walk) and the one that
+ * promotes (38 to 39) also runs the v8 terminal proof and answers
+ * committed at 39.  Every graph is then ACTIVE with a new provisioning
+ * operation and open (daemon_tenant_assert_completed).
+ *
+ * Per mode: the requests | the answers.
+ *
+ *   fresh
+ *     commit at 5; abort at 8; the resumes; resume at 8 and 39, status,
+ *     commit at 8, abort at 39 | 200 committing at 8; 403 restore_refused
+ *     with the journal byte-identical; committed at 39; 200 committed at
+ *     39 from the receipt, then 404 restore_not_found twice.  The commit
+ *     request and the promoting resume are timed (g_test_message).
+ *   lost-response
+ *     commit at 5 dropped; status; commit at 5; resume at 8 dropped;
+ *     status; resume at 8; the resumes from 10 | committing at 8; 409
+ *     restore_conflict; committing at 10; 409 restore_conflict; committed
+ *     at 39
+ *   admit-refused-retry
+ *     commit at 5 with POLICY in admission's callback; status; commit at
+ *     7 with IO there; commit at 5; commit at 7; the resumes | 403
+ *     restore_refused with the journal TENANT_BOUND at 7, no decision;
+ *     prepared at 7; 500 restore_operation_failed with the journal
+ *     byte-identical; 409 restore_conflict; 200 committing at 8, bind-all
+ *     only proving; committed at 39
+ *   promotion-v8-busy
+ *     the resumes to 38; resume at 38 with the v8 proof BUSY once after
+ *     the promotion; status; resume at 39; status | 409 restore_conflict,
+ *     because the promotion moved the journal to 39 in that request;
+ *     committed at 39, eligible; 404 restore_not_found, as below;
+ *     committed from the receipt, not eligible
+ *   promotion-v8-refused
+ *     the resumes to 38; resume at 38 with a stray placed beside zeta's
+ *     main after the promotion; abort at 39; the stray removed; resume at
+ *     39; status | 403 restore_refused with the journal published (v8) at
+ *     39 and COMMIT, which status reads as committed and eligible for
+ *     publication; 403 restore_refused; 404 restore_not_found, because the
+ *     retry's resume_one terminalizes and the handler's own v8 call after
+ *     it finds no journal; committed at 39 from the receipt, not eligible */
+static void
+test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
+{
+#if !defined(__APPLE__) || !defined(WYL_TEST_HANDLE_SEAMS)
+  (void) data;
+  g_test_skip ("macOS daemon tenant restore commit");
+#else
+  const gchar *mode = data;
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  gchar *old[2] = {
+    daemon_tenant_active (&d, "alpha"), daemon_tenant_active (&d, "zeta"),
+  };
+
+  if (g_str_equal (mode, "fresh")) {
+    g_autofree gchar *sizes = daemon_tenant_sizes (&d);
+    gint64 started = g_get_monotonic_time ();
+    daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+    gint64 commit_us = g_get_monotonic_time () - started;
+    g_autoptr (GBytes) decided = daemon_commit_journal_bytes (&d, 8);
+    daemon_commit_expect (&d, "abort", 8, 403, "restore_refused");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        decided, 8);
+    daemon_tenant_resume (&d, 0, DAEMON_TENANT_PROMOTE);
+    g_autofree gchar *promote_sizes = daemon_tenant_sizes (&d);
+    started = g_get_monotonic_time ();
+    daemon_tenant_resume (&d, DAEMON_TENANT_PROMOTE,
+        DAEMON_TENANT_COMMITTED);
+    gint64 promote_us = g_get_monotonic_time () - started;
+    g_test_message ("tenant commit request: %" G_GINT64_FORMAT " us (%s)",
+        commit_us, sizes);
+    g_test_message ("tenant promoting resume request: %" G_GINT64_FORMAT
+        " us (%s)", promote_us, promote_sizes);
+    daemon_tenant_assert_completed (&d, old);
+    daemon_commit_expect_state (&d, "resume", 8, "committed", 39);
+    daemon_commit_expect_state (&d, "resume", 39, "committed", 39);
+    daemon_commit_expect_state (&d, "status", 0, "committed", 39);
+    daemon_commit_expect (&d, "commit", 8, 404, "restore_not_found");
+    daemon_commit_expect (&d, "abort", 39, 404, "restore_not_found");
+  } else if (g_str_equal (mode, "lost-response")) {
+    daemon_commit_drop (&d, "commit", 5);
+    daemon_commit_expect_state (&d, "status", 0, "committing", 8);
+    daemon_commit_expect (&d, "commit", 5, 409, "restore_conflict");
+    daemon_commit_drop (&d, "resume", 8);
+    daemon_commit_expect_state (&d, "status", 0, "committing", 10);
+    daemon_commit_expect (&d, "resume", 8, 409, "restore_conflict");
+    daemon_tenant_resume (&d, 1, DAEMON_TENANT_COMMITTED);
+  } else if (g_str_equal (mode, "admit-refused-retry")) {
+    gboolean refused = FALSE;
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+      (tenant_commit_callback_refusal, &refused);
+    daemon_commit_expect (&d, "commit", 5, 403, "restore_refused");
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_true (refused);
+    g_autoptr (GBytes) refused_journal = daemon_commit_journal_bytes (&d, 7);
+    daemon_commit_expect_state (&d, "status", 0, "prepared", 7);
+    refused = FALSE;
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+      (tenant_commit_callback_failure, &refused);
+    daemon_commit_expect (&d, "commit", 7, 500, "restore_operation_failed");
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_true (refused);
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        refused_journal, 7);
+    g_auto (WylFactOfflineRestoreJournal) bound = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+        daemon_commit_operation, &bound), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (bound.revision, ==, 7);
+    g_assert_cmpuint (bound.version, ==,
+        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION);
+    g_assert_cmpint (bound.decision, ==,
+        WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+    for (guint i = 0; i < bound.graphs->len; i++)
+      g_assert_cmpstr (((const WylFactOfflineRestoreJournalGraph *)
+          g_ptr_array_index (bound.graphs, i))->old_provisioning_uuid, ==,
+          old[i]);
+    daemon_commit_expect_state (&d, "status", 0, "prepared", 7);
+    daemon_commit_expect (&d, "commit", 5, 409, "restore_conflict");
+    daemon_commit_expect_state (&d, "commit", 7, "committing", 8);
+    daemon_tenant_resume (&d, 0, DAEMON_TENANT_COMMITTED);
+  } else if (g_str_equal (mode, "promotion-v8-busy")) {
+    daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+    daemon_tenant_resume (&d, 0, DAEMON_TENANT_PROMOTE);
+    guint busy = 0;
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (daemon_tenant_busy_at_v8, &busy);
+    /* The promotion moved the journal to 39 within this request, so the
+     * proof's BUSY reloads as a conflict. */
+    daemon_commit_expect (&d, "resume", 38, 409, "restore_conflict");
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+    g_assert_cmpuint (busy, ==, 1);
+    daemon_commit_expect_state (&d, "status", 0, "committed", 39);
+    daemon_commit_expect (&d, "status", 0, 200,
+        "\"publication_eligible\":true");
+    daemon_commit_expect (&d, "resume", 39, 404, "restore_not_found");
+    daemon_commit_expect (&d, "status", 0, 200,
+        "\"publication_eligible\":false");
+  } else if (g_str_equal (mode, "promotion-v8-refused")) {
+    daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+    daemon_tenant_resume (&d, 0, DAEMON_TENANT_PROMOTE);
+    DaemonTenantStray stray = { .fixture = &d.f.fixture };
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (daemon_tenant_stray_at_v8, &stray);
+    daemon_commit_expect (&d, "resume", 38, 403, "restore_refused");
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+    g_assert_cmpuint (stray.placed, ==, 1);
+    g_autoptr (GBytes) published = daemon_commit_journal_bytes (&d, 39);
+    g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+        daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (journal.version, ==,
+        WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION);
+    g_assert_cmpint (journal.decision, ==,
+        WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT);
+    /* The stored published journal reads as committed, eligible for
+     * publication; only the receipt reads as not eligible. */
+    daemon_commit_expect_state (&d, "status", 0, "committed", 39);
+    daemon_commit_expect (&d, "status", 0, 200,
+        "\"publication_eligible\":true");
+    daemon_commit_expect (&d, "abort", 39, 403, "restore_refused");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        published, 39);
+    darwin_tenant_stray (&d.f.fixture, "zeta", "facts.duckdb.stray", FALSE);
+    /* The retry's resume_one runs the v8 proof and terminalizes; the
+     * handler's own v8 call after it then finds no journal. */
+    daemon_commit_expect (&d, "resume", 39, 404, "restore_not_found");
+    daemon_commit_expect (&d, "status", 0, 200,
+        "\"publication_eligible\":false");
+  } else {
+    g_assert_not_reached ();
+  }
+  daemon_tenant_assert_completed (&d, old);
+  for (guint i = 0; i < G_N_ELEMENTS (old); i++)
+    g_free (old[i]);
   daemon_commit_clear (&d);
 #endif
 }
@@ -35344,6 +35963,42 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/admit/lost-response",
       "lost-response", test_tenant_admit_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/applied",
+      "applied", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/partial",
+      "partial", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/bound",
+      "bound", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/stale",
+      "stale", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/deadline",
+      "deadline", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/missing-evidence",
+      "missing-evidence", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/wrong-evidence",
+      "wrong-evidence", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/substituted-main",
+      "substituted-main", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/stray-sidecar",
+      "stray-sidecar", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/bound-tamper",
+      "bound-tamper", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/lost-response",
+      "lost-response", test_tenant_bind_all_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/bind-all/abort",
+      "abort", test_tenant_bind_all_macos);
   /* macOS ports of the graph commit steps; each case skips off macOS. */
   g_test_add_data_func ("/fact-offline-backup-source/macos/commit-sync-staged",
       "applied", test_graph_commit_sync_staged_macos);
@@ -36049,6 +36704,21 @@ main (int argc, char **argv)
             daemon_macos_commit_modes[i], NULL);
     g_test_add_data_func (path, daemon_macos_commit_modes[i],
         test_restore_daemon_http_graph_commit_macos);
+  }
+  const gchar *daemon_macos_tenant_commit_modes[] = {
+    "admit-refused-retry",
+    "fresh",
+    "lost-response",
+    "promotion-v8-busy",
+    "promotion-v8-refused",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (daemon_macos_tenant_commit_modes);
+      i++) {
+    g_autofree gchar *path = g_strconcat
+          ("/fact-offline-backup-source/daemon-macos-tenant-commit/",
+            daemon_macos_tenant_commit_modes[i], NULL);
+    g_test_add_data_func (path, daemon_macos_tenant_commit_modes[i],
+        test_restore_daemon_http_tenant_commit_macos);
   }
   g_test_add_func
     ("/fact-offline-backup-source/restore-daemon-http-graph-lifecycle",
