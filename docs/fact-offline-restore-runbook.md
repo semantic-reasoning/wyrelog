@@ -261,14 +261,20 @@ causes clear on retry once they are gone:
 - A name in a graph directory other than `facts.duckdb`,
   `facts.duckdb.lock` and the WAL-family names: the terminal proof accepts
   only the first two there (ADR 0006, "macOS tenant terminal proof"). An
-  operator who finds another name can move it out of the fact root, then
-  run `resume` again.
+  operator who finds another name can, while no restore request is running,
+  move it out of the fact root, then run `resume` again.
 - A second hard link to `facts.duckdb` or `facts.duckdb.lock` made
   elsewhere: remove that other link, never the file in the graph
   directory, then run `resume` again.
-- A WAL file the restore could not fold in because the graph is DEGRADED or
-  the tenant's concurrent-open quota is full. Clear that condition, then
-  run `resume` again.
+- A WAL file the restore could not fold in because the tenant's concurrent-open
+  quota is full: `wyctl fact quota status` for the tenant with
+  `--dimension concurrent_opens` shows `charged` at or above `limit`. Wait
+  until the tenant's other fact requests release their opens, or raise the
+  limit with `wyctl fact quota configure` for the tenant with
+  `--dimension concurrent_opens` and a higher `--limit`, then run `resume`
+  again. The fold also refuses a graph that is DEGRADED in policy, and no
+  daemon request returns a graph from DEGRADED to ACTIVE; if the quota is not
+  full, treat the refusal as one that persists (below).
 
 Never move or delete `facts.duckdb` or a WAL-family file
 (`facts.duckdb.wal`, `facts.duckdb.wal.checkpoint` or
