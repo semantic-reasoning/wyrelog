@@ -382,6 +382,7 @@ jobs:
             fact-offline-restore-tenant-bound-abort \
             fact-offline-restore-unseal-recovery \
             fact-offline-restore-daemon-macos-commit \
+            fact-offline-restore-daemon-macos-tenant-commit \
             fact-offline-restore-macos-tenant \
             fact-offline-restore-macos-tenant-retain \
             fact-offline-restore-macos-tenant-publish \
@@ -407,6 +408,7 @@ jobs:
             fact-offline-restore-macos-tenant-v8-recovery \
             fact-offline-restore-macos-tenant-resume-one \
             fact-offline-restore-macos-tenant-admit \
+            fact-offline-restore-macos-tenant-bind-all \
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \

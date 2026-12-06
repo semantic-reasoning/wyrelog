@@ -4,7 +4,7 @@ This guide covers daemon-managed, staged restore of a tenant's selected graph se
 
 ## Before starting
 
-Run a tenant restore on Linux. On macOS a graph restore runs the whole lifecycle, `commit` and `resume` included, as on Linux; a tenant restore there admits `begin` and `prepare`, but its `commit` answers `403 restore_refused` and its `resume` is refused, so a macOS tenant restore can only be aborted (#1303 U6). Once commit has been decided, on any platform, `abort` is refused and `resume` is the only forward action. On macOS a fresh graph `resume` hashes the restored main file several times, about 22 seconds per GiB, and the daemon answers nothing else meanwhile; for a large graph raise wyctl's 2000 ms default with the global option before `fact`, as in `wyctl --timeout-ms 600000 --daemon-url "$DAEMON_URL" fact restore resume ...`, and after a client timeout read `status` rather than assuming failure, with the same raised timeout, because the daemon answers it only after the resume finishes (ADR 0006, #1571). Windows refuses `commit` (#1304). See [the daemon API](offline-restore-daemon-api.md). A successful `dry-run` does not mean `commit` or `resume` is supported on that platform.
+A tenant or graph restore runs the whole lifecycle, `commit` and `resume` included, on Linux and on macOS (#1303 U6). Windows refuses `commit` (#1304). Once commit has been decided, on any platform, `abort` is refused and `resume` is the only forward action. Some requests run long on macOS, and the daemon answers nothing else meanwhile: a fresh graph `resume` hashes the restored main file several times, about 22 seconds per GiB; a tenant `commit` hashes every graph's stage once for each graph and once more, then replays each graph; and the tenant `resume` that promotes the restore compares every graph's main file, about 22 seconds per GiB of all of them together. For a large restore raise wyctl's 2000 ms default with the global option before `fact`, as in `wyctl --timeout-ms 600000 --daemon-url "$DAEMON_URL" fact restore resume ...`. A client timeout is a lost response, not a failure: read `status` with the same raised timeout, because the daemon answers it only after the request finishes (ADR 0006, #1571), and follow [macOS tenant restores after COMMIT](#macos-tenant-restores-after-commit). See [the daemon API](offline-restore-daemon-api.md). A successful `dry-run` does not mean `commit` or `resume` is supported on that platform.
 
 Obtain the bundle manifest SHA-256 through a separately trusted channel, such as a signed backup receipt. Do not trust a digest copied from the bundle or restore journal. Put the bundle in the daemon-readable owner-only bundle directory, and use the exact same bundle and digest throughout this operation. Register every schema definition selected by the backup on the destination before sealing it; the backup manifest carries selected versions, not schema definitions. See [schema transition limits](fact-offline-restore-schema-transition.md).
 
@@ -200,6 +200,94 @@ finishes over it without unsealing it, records it as `sealed` in the
 terminal history, and leaves its runtime closed until you unseal it or the
 daemon restarts. Unseal it when you are ready (#1569).
 
+A tenant `resume` runs one step of the restore per request and answers
+`COMMITTING` with the journal's revision, which a companion step leaves
+unchanged. Repeat `resume` with each returned revision. The restore has
+finished only when the answer, or `status`, reports `COMMITTED` with
+`publication_eligible: false`: that is the terminal receipt. `COMMITTED`
+with `publication_eligible: true` is a live journal that is promoted but
+not finished; run `resume` again. `wyctl` prints `next_command=-` and
+exits `0` for both, so check `publication_eligible` rather than
+`next_command` or the exit code. A `resume` of an operation that has
+already finished answers `200` and replays its terminal receipt.
+
+### macOS tenant restores after COMMIT
+
+On macOS a tenant `commit` request for two graphs with 2.8 MiB stages took
+1.04 seconds, and the `resume` that promoted them 0.26 seconds, on one
+Apple M2 Max (#1303 U6-12). Neither grows only with the data: a `commit`
+hashes every stage once per graph plus once, and the promoting `resume`
+compares every main file. Budget the client timeout for the largest
+restore you run, as in [Before starting](#before-starting).
+
+The daemon answers a refusal with a sanitized `failure_code` only; it does
+not log the cause or name a file. Read `status` before the next step, and
+use the revision it reports.
+
+| HTTP | `failure_code` | Cause | Journal after it | Next action |
+| --- | --- | --- | --- | --- |
+| `409` | `restore_in_progress` | Another request holds the restore, or a step's drain deadline ran out, with the journal not moved | Unchanged | Retry the same step with the same revision. |
+| `409` | `restore_conflict` | The revision is stale, including a busy step after the journal moved, by another request or by an earlier step of this request | Moved | Read `status` and retry with its revision. |
+| `409` | `restore_cancelled` | The request was cancelled | Read `status` | Continue from the state status reports. |
+| `403` | `restore_refused` | A proof or policy refusal | Read `status`: a refused `commit` can leave it bound to the old provisioning operations; see below for `resume` | See below. |
+| `404` | `restore_not_found` | No live journal for the UUID; or, with the journal still live, a step that did not find something it needs (at the terminal proof a missing graph directory, a WAL file with no main, or the graph's runtime check) | Absent, terminal or live | Read `status` and apply the completion test above. |
+| `500` | `restore_operation_failed` | An I/O or other failure | Unknown until read | Read `status`; do not assume a rollback. |
+
+A `commit` refused with `403` before the COMMIT decision leaves a
+`PREPARED` journal: retry `commit` with the revision status reports, or
+abort it. Read status first: a `commit` sent to a journal already
+`COMMITTING` is also refused with `403`, and there only `resume` goes
+forward. After a `500`, status
+reports `PREPARED`, with the same choice, or `COMMITTING` if the COMMIT
+decision became durable before the failure.
+
+After COMMIT, abort is refused and no forced clear exists for a tenant
+restore ([#1594](https://github.com/semantic-reasoning/wyrelog/issues/1594)),
+so a file removed by mistake can leave the restore unable to finish. While
+status reports `COMMITTING`, the restore has not been promoted: do not move,
+rename or remove any file in a graph directory or the tenant's directory.
+The old main at its rollback name, among others, is required by a later
+step. Retry `resume` after a `409`; if a `403`, `404` or `500` persists,
+record the UUID, the revision and the `failure_code`, and escalate.
+
+A refused promoting `resume` leaves the journal in one of two states. If
+the promotion itself refused, the journal is unchanged and status still
+reports `COMMITTING`: follow the paragraph above. If the promotion
+committed and the terminal proof after it refused, status reports
+`COMMITTED` with `publication_eligible: true`. Only in that state these
+causes clear on retry once they are gone:
+
+- `409`: retry as soon as the other work finishes.
+- A name in a graph directory other than `facts.duckdb`,
+  `facts.duckdb.lock` and the WAL-family names: the terminal proof accepts
+  only the first two there (ADR 0006, "macOS tenant terminal proof"). An
+  operator who finds another name can remove it, then run `resume` again.
+- A second hard link to `facts.duckdb` or `facts.duckdb.lock` made
+  elsewhere: remove that other link, never the file in the graph
+  directory, then run `resume` again.
+- A WAL file the restore could not fold in because the graph is DEGRADED or
+  the tenant's concurrent-open quota is full. Clear that condition, then
+  run `resume` again.
+
+Never move or delete `facts.duckdb` or a WAL-family file
+(`facts.duckdb.wal`, `facts.duckdb.wal.checkpoint` or
+`facts.duckdb.wal.recovery`) to get past a refusal: a WAL-family file can
+hold committed rows, and they are lost silently once the file is gone and
+the proof passes. A refusal that persists when none of these causes is
+present, such as a substituted or cloned main file, a volume migration or
+snapshot rollback, or a replacement that diverged from its record, does not
+clear on retry. Record the UUID, the revision and the `failure_code`, and
+escalate (#1594).
+
+The `resume` that retries a refused terminal proof finishes the restore but
+currently answers `404` (`restore_not_found`). Read `status`: `COMMITTED`
+with `publication_eligible: false` is the terminal receipt and means the
+restore finished; `COMMITTED` with `publication_eligible: true` means the
+journal is still live and the `404` came from the proof. If that `404`
+persists, record the UUID, the revision and the `failure_code`, and
+escalate (#1594); never recreate, move or remove `facts.duckdb` or a
+WAL-family file.
+
 If a mutation response is lost, malformed or mismatched, keep the original UUID and inspect status before retrying. Never create a new UUID for an uncertain operation. If BEGIN may not have reached the daemon, run status with `--retry-begin` and the original bundle tuple. The CLI offers a retry `begin` only when status returns `failure_code=restore_not_found`; an `UNKNOWN` state by itself is not sufficient:
 
 ```sh
@@ -222,7 +310,7 @@ The command's exit code is authoritative for automation; also inspect its saniti
 | `0` | Requested step completed | Read the returned state and revision before the next step. |
 | `2` | Invalid local arguments | Correct the command; no request was made. |
 | `4` | Refused, cancelled or not found | Check authorization, destination scope and status. A not-found after an ambiguous release does not prove release succeeded; inspect destination and policy. |
-| `5` | Other failure | Inspect the sanitized failure code and daemon logs. Do not assume a mutation rolled back. Read status before deciding. |
+| `5` | Other failure | Inspect the sanitized failure code; the daemon logs do not carry restore refusal causes. Do not assume a mutation rolled back. Read status before deciding. |
 | `6` | Authentication failed | Refresh the access token, then retry with the same UUID and tuple. |
 | `7` | Revision or tuple conflict | Read status; use its revision and verify the original operation tuple. Do not replace the UUID. |
 | `8` | Operation remains in progress or busy | Read status and continue the indicated durable phase. |
@@ -235,11 +323,12 @@ An exit `8` is not evidence of failure. Exit `9` requires inspection because the
 If status or a restore mutation refuses because a stage is foreign, replaced,
 or has an unexpected identity, stop the operation. Preserve the bundle, stage,
 claim and journal. Record the UUID and sanitized failure code, then have an
-operator inspect the destination and daemon logs. Do not delete, rename, adopt
-or recreate the artifact, and do not release the claim manually. Continue only
-through the daemon's verified recovery path after the identity and policy
-checks succeed. A partial abort also retains its claim and journal so a later
-abort retry can recheck completed graphs. See [abort recovery](fact-offline-restore-abort-recovery.md).
+operator inspect the destination (the daemon logs do not name the cause). Do
+not delete, rename, adopt or recreate the artifact, and do not release the
+claim manually. Continue only through the daemon's verified recovery path after
+the identity and policy checks succeed. A partial abort also retains its claim
+and journal so a later abort retry can recheck completed graphs. See [abort
+recovery](fact-offline-restore-abort-recovery.md).
 
 ## Schema and rollback boundary
 

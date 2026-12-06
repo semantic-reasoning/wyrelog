@@ -479,17 +479,30 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
   elsewhere in the file and expanded in the body is invisible to it, and
   so is a helper outside the body that is handed rc's value.
 
-Tenant bind-all rule (check_tenant_bind_all_rules), on the authority
-source: the first conditional of
-wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run is exactly
-``#ifndef __linux__`` with an ``#else``, its true arm is exactly ``(void)
-drain_timeout_us; return WYRELOG_E_POLICY;``, and no wyl_policy_store_* or
-wyl_fact_offline_restore_journal_store_* call precedes it
-(E_TENANT_BIND_ALL_GATE).  Since #1303 U5-16 the daemon's commit handler
-reaches this function on macOS, and this gate is what keeps a tenant commit
-there from binding anything, and so from reaching tenant admission, which
-the handler calls only after it and which runs on macOS since #1303 U6-12.
-The per-graph tenant bind it calls is open on macOS since U6-1.
+Tenant bind-all rules (check_tenant_bind_all_rules), on the authority
+source, for wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run,
+which the daemon's commit handler calls before tenant admission and which
+runs on Linux and macOS since #1303 U6-12:
+
+- its first conditional is exactly ``#if !defined(__linux__) &&
+  !defined(__APPLE__)`` with an ``#else``, its true arm is exactly
+  ``(void) drain_timeout_us; return WYRELOG_E_POLICY;``, and no
+  wyl_policy_store_* or wyl_fact_offline_restore_journal_store_* call
+  precedes it, so Windows refuses before it reads anything
+  (E_TENANT_BIND_ALL_GATE);
+- the ``#else`` of that gate holds no conditional and calls none of
+  wyl_policy_store_open_fact_graph_directory, the tenant provenance
+  loaders, tenant_darwin_capture_provisioned or tenant_bind_prove_graph:
+  bind-all opens no graph itself, and every graph's ADR 0006 evidence
+  proof on macOS lives in the per-graph run it calls
+  (E_TENANT_BIND_ALL_SHARED);
+- it calls the per-graph wrapper
+  wyl_fact_offline_restore_tenant_bind_provisioned_old_run exactly once
+  and then tenant_bind_provisioned_old_run exactly once, with TRUE as its
+  last argument, the prove-bound run that re-proves every graph with
+  nothing to write; after that call, a version other than
+  WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION sets rc to
+  WYRELOG_E_POLICY (E_TENANT_BIND_ALL_PROVE).
 
 Tenant bind rules (check_tenant_bind_rules), on the authority source, for
 the macOS per-graph tenant bind (#1303 U6-1):
@@ -1073,7 +1086,18 @@ not used on it.
   admissions, with ``if (rc == WYRELOG_E_OK)`` between the last bind and
   the first admission (E_HTTP_COMMIT_ORDER);
 - no ``__APPLE__`` appears anywhere in the file: #1303 U5-16 removed its one
-  macOS branch, and a new one needs a guard edit (E_HTTP_NO_APPLE).
+  macOS branch, and a new one needs a guard edit (E_HTTP_NO_APPLE);
+- exactly one ``if (rc == WYRELOG_E_OK && resume) {`` anchors the resume
+  handler, whose first statement is ``if (!graph_scope) {``; that tenant
+  branch clears the journal and calls
+  wyl_fact_offline_restore_tenant_commit_resume_one, and the statement
+  right after that call is ``if (rc == WYRELOG_E_OK && journal.version ==
+  WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)`` calling
+  wyl_fact_offline_restore_tenant_selected_cleanup_run at the returned
+  journal's revision, ``journal.revision``; each of the two is called
+  exactly once in the file, so the daemon's tenant resume takes one step
+  and runs the v8 terminal proof only after a promotion
+  (E_HTTP_TENANT_RESUME_ORDER).
 
 Admission rules (check_prepare_source), on
 wyrelog/fact/offline-restore-prepare-private.c with c_code_only:
@@ -3462,7 +3486,24 @@ PUBLISHED_REFUSALS = (
 TENANT_BIND_ALL_RUN = (
     "wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run"
 )
-TENANT_BIND_ALL_GATE = "#ifndef __linux__"
+TENANT_BIND_ALL_GATE = "#if !defined(__linux__) && !defined(__APPLE__)"
+TENANT_BIND_ALL_PER_GRAPH = (
+    "wyl_fact_offline_restore_tenant_bind_provisioned_old_run"
+)
+TENANT_BIND_ALL_VERSION_CHECK = (
+    "if(rc==WYRELOG_E_OK&&current.version!="
+    "WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION)"
+    "rc=WYRELOG_E_POLICY;"
+)
+# What bind-all must not call itself: graph opens, evidence loads and
+# proofs belong to the per-graph run (#1303 U6-12).
+TENANT_BIND_ALL_FORBIDDEN = (
+    "wyl_policy_store_open_fact_graph_directory",
+    "tenant_darwin_provenance_load", "tenant_darwin_provenance_load_all",
+    "tenant_darwin_active_provenance_load",
+    "tenant_darwin_active_provenance_load_all",
+    "tenant_darwin_capture_provisioned", "tenant_bind_prove_graph",
+)
 GRAPH_BIND_RUN = "wyl_fact_offline_restore_graph_bind_provisioned_old_run"
 GRAPH_ADMIT_RUN = "wyl_fact_offline_restore_graph_commit_admit_run"
 TENANT_ADMIT_RUN = "wyl_fact_offline_restore_tenant_commit_admit_run"
@@ -3470,6 +3511,22 @@ HTTP_COMMIT_ANCHOR = re.compile(
     r"^\s*if\s*\(rc == WYRELOG_E_OK && commit\)\s*\{", re.M
 )
 HTTP_COMMIT_GATE = "#ifdef G_OS_WIN32"
+HTTP_RESUME_ANCHOR = re.compile(
+    r"^\s*if\s*\(rc == WYRELOG_E_OK && resume\)\s*\{", re.M
+)
+# The tenant branch of the resume handler, flattened: resume_one, then the
+# selected-cleanup dispatcher only on the published v8 journal (#1303
+# U6-12).
+HTTP_TENANT_RESUME = (
+    "if(!graph_scope){wyl_fact_offline_restore_journal_clear(&journal);"
+    "rc=wyl_fact_offline_restore_tenant_commit_resume_one("
+)
+HTTP_TENANT_CLEANUP = (
+    "if(rc==WYRELOG_E_OK&&journal.version=="
+    "WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)"
+    "rc=wyl_fact_offline_restore_tenant_selected_cleanup_run("
+    "write.store,ctx->fact_root,runtime,values[5],journal.revision,"
+)
 HTTP_COMMIT_REFUSAL = "rc=WYRELOG_E_POLICY;"
 BRIDGE_GATE = "#ifndef WYL_HAS_SECURE_DUCKDB_BRIDGE"
 GRAPH_ADMIT_GATE = "#ifdef G_OS_WIN32"
@@ -3584,7 +3641,32 @@ def check_tenant_bind_all_rules(source: str) -> None:
         raise ContractError(
             f"E_TENANT_BIND_ALL_GATE: {TENANT_BIND_ALL_RUN} calls"
             f" {store.group(0).rstrip('( ')} before its gate, but a tenant"
-            " bind must refuse off Linux before it reads anything"
+            " bind must refuse off Linux and macOS before it reads anything"
+        )
+    shared = split[2]
+    opened = [name for name in TENANT_BIND_ALL_FORBIDDEN
+              if count_calls(shared, name) > 0]
+    if (re.search(r"^\s*#\s*(?:if|elif|else|endif)", shared, re.M)
+            or re.search(r"\b__APPLE__\b", shared) or opened):
+        raise ContractError(
+            f"E_TENANT_BIND_ALL_SHARED: the #else of the gate of"
+            f" {TENANT_BIND_ALL_RUN} must hold no conditional and call none"
+            f" of {', '.join(TENANT_BIND_ALL_FORBIDDEN)}: each graph's"
+            " evidence proof lives in the per-graph run it calls"
+        )
+    text = flat(shared)
+    prove = first_call(text, TENANT_BIND_RUN)
+    version = text.find(TENANT_BIND_ALL_VERSION_CHECK, prove)
+    if (count_calls(shared, TENANT_BIND_ALL_PER_GRAPH) != 1
+            or count_calls(shared, TENANT_BIND_RUN) != 1
+            or not 0 <= text.find(TENANT_BIND_ALL_PER_GRAPH + "(") < prove
+            or not text[prove:].split(";", 1)[0].endswith(",TRUE)")
+            or version < 0):
+        raise ContractError(
+            f"E_TENANT_BIND_ALL_PROVE: {TENANT_BIND_ALL_RUN} must call"
+            f" {TENANT_BIND_ALL_PER_GRAPH} once, then {TENANT_BIND_RUN} once"
+            " with TRUE last, and after it refuse POLICY any version but"
+            " TENANT_BOUND"
         )
 
 
@@ -6109,6 +6191,19 @@ def check_http_source(source: str) -> None:
         raise ContractError(
             f"E_HTTP_NO_APPLE: {HTTP_SOURCE} names __APPLE__, but the restore"
             " handler has no macOS branch since #1303 U5-16"
+        )
+    resumes = list(HTTP_RESUME_ANCHOR.finditer(source))
+    text = flat(source[resumes[0].end():]) if len(resumes) == 1 else ""
+    cleanup = text.find(HTTP_TENANT_CLEANUP)
+    if (not text.startswith(HTTP_TENANT_RESUME) or cleanup < 0
+            or text[len(HTTP_TENANT_RESUME):cleanup].count(";") != 1
+            or count_calls(source, TENANT_RESUME_ONE) != 1
+            or count_calls(source, TENANT_SELECTED_CLEANUP_RUN) != 1):
+        raise ContractError(
+            "E_HTTP_TENANT_RESUME_ORDER: the resume handler must open with"
+            f" the tenant branch calling {TENANT_RESUME_ONE}, then, as the"
+            " next statement and only on a TENANT_PUBLISHED journal,"
+            f" {TENANT_SELECTED_CLEANUP_RUN}, each once in the file"
         )
 
 
@@ -8711,7 +8806,19 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg)
 #endif
     }
     if (rc == WYRELOG_E_OK && resume) {
-      rc = WYRELOG_E_OK;
+      if (!graph_scope) {
+        wyl_fact_offline_restore_journal_clear (&journal);
+        rc = wyl_fact_offline_restore_tenant_commit_resume_one (write.store,
+                ctx->fact_root, runtime, values[5], expected_revision,
+                30 * G_USEC_PER_SEC, &journal);
+        if (rc == WYRELOG_E_OK && journal.version ==
+            WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)
+          rc = wyl_fact_offline_restore_tenant_selected_cleanup_run
+                (write.store, ctx->fact_root, runtime, values[5],
+                  journal.revision, 30 * G_USEC_PER_SEC, &journal);
+      } else {
+        rc = WYRELOG_E_OK;
+      }
     }
 }
 """
@@ -9036,7 +9143,7 @@ wyl_fact_graph_restore_darwin_published_terminal_prove
 #endif
 """
 
-# The real tenant bind-all run, trimmed after its gate.
+# The real tenant bind-all run (#1303 U6-12).
 TENANT_BIND_ALL_FIXTURE = """\
 wyrelog_error_t
 wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
@@ -9051,7 +9158,7 @@ wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
       || runtime == NULL || operation_uuid == NULL || expected_revision == 0
       || expected_revision >= G_MAXINT64 || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
@@ -9060,6 +9167,134 @@ wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
   g_autoptr (GBytes) canonical = NULL;
   wyrelog_error_t rc = wyl_fact_offline_restore_journal_store_load (policy,
           operation_uuid, &current);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &record);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_encode (&current, &canonical);
+  if (rc == WYRELOG_E_OK && (current.revision != expected_revision
+      || !g_bytes_equal (canonical, record->journal_blob)))
+    rc = WYRELOG_E_BUSY;
+  wyl_policy_offline_restore_record_free (record);
+  if (rc == WYRELOG_E_OK && (current.scope !=
+      WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || (current.version != WYL_FACT_OFFLINE_RESTORE_JOURNAL_VERSION
+      && current.version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION)
+      || current.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_NONE
+      || current.graphs == NULL || current.graphs->len == 0))
+    rc = WYRELOG_E_POLICY;
+
+  gboolean seen_unbound = FALSE;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < current.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (current.graphs, i);
+    if (graph->expected_main_absent || !graph->replay_preflighted
+        || graph->transition_state !=
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY
+        || graph->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED
+        || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_NONE
+        || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || (seen_unbound && graph->old_provisioning_uuid != NULL)) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+    if (graph->old_provisioning_uuid == NULL)
+      seen_unbound = TRUE;
+  }
+  gint64 deadline = 0;
+  if (drain_timeout_us > 0) {
+    gint64 now = g_get_monotonic_time ();
+    deadline = drain_timeout_us > G_MAXINT64 - now ? G_MAXINT64 :
+        now + drain_timeout_us;
+  }
+  for (guint i = 0; rc == WYRELOG_E_OK && i < current.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (current.graphs, i);
+    if (graph->old_provisioning_uuid != NULL)
+      continue;
+    gint64 remaining = drain_timeout_us;
+    if (deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0) {
+        rc = WYRELOG_E_BUSY;
+        break;
+      }
+    }
+    g_autofree gchar *graph_id = g_strdup (graph->graph_id);
+    g_auto (WylFactOfflineRestoreJournal) next = { 0 };
+    wyrelog_error_t bind_rc =
+        wyl_fact_offline_restore_tenant_bind_provisioned_old_run
+          (policy, fact_root, runtime, operation_uuid, graph_id,
+            current.revision, remaining, &next);
+    if (bind_rc != WYRELOG_E_OK) {
+      rc = wyl_fact_offline_restore_journal_store_load (policy,
+              operation_uuid, &next);
+      if (rc != WYRELOG_E_OK)
+        break;
+      WylPolicyOfflineRestoreRecord *loaded = NULL;
+      g_autoptr (GBytes) reloaded_bytes = NULL;
+      rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+              &loaded);
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_offline_restore_journal_encode (&next,
+                &reloaded_bytes);
+      if (rc == WYRELOG_E_OK && !g_bytes_equal (reloaded_bytes,
+          loaded->journal_blob))
+        rc = WYRELOG_E_BUSY;
+      wyl_policy_offline_restore_record_free (loaded);
+      if (rc != WYRELOG_E_OK)
+        break;
+      g_autoptr (GBytes) current_bytes = NULL;
+      rc = wyl_fact_offline_restore_journal_encode (&current, &current_bytes);
+      if (rc != WYRELOG_E_OK)
+        break;
+      if (g_bytes_equal (current_bytes, reloaded_bytes)) {
+        rc = bind_rc;
+        break;
+      }
+    }
+    rc = tenant_bind_matches_next (&current, &next, graph_id);
+    if (rc != WYRELOG_E_OK)
+      break;
+    wyl_fact_offline_restore_journal_clear (&current);
+    current = next;
+    memset (&next, 0, sizeof next);
+  }
+  if (rc == WYRELOG_E_OK) {
+    gint64 remaining = drain_timeout_us;
+    if (deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0)
+        rc = WYRELOG_E_BUSY;
+    }
+    if (rc != WYRELOG_E_OK)
+      goto done;
+    const WylFactOfflineRestoreJournalGraph *first =
+        g_ptr_array_index (current.graphs, 0);
+    g_auto (WylFactOfflineRestoreJournal) proven = { 0 };
+    rc = tenant_bind_provisioned_old_run (policy, fact_root, runtime,
+            operation_uuid, first->graph_id, current.revision,
+            remaining, &proven, TRUE);
+    if (rc == WYRELOG_E_OK) {
+      g_autoptr (GBytes) actual = NULL;
+      g_autoptr (GBytes) expected = NULL;
+      rc = wyl_fact_offline_restore_journal_encode (&current, &expected);
+      if (rc == WYRELOG_E_OK)
+        rc = wyl_fact_offline_restore_journal_encode (&proven, &actual);
+      if (rc == WYRELOG_E_OK && !g_bytes_equal (expected, actual))
+        rc = WYRELOG_E_BUSY;
+    }
+  }
+  if (rc == WYRELOG_E_OK
+      && current.version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION)
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK) {
+    *out_committed = current;
+    memset (&current, 0, sizeof current);
+  }
+done:
   return rc;
 #endif
 }
@@ -15180,26 +15415,73 @@ MUTANTS = (
         "wyl_policy_store_transition_graph_authority (policy, tenant_id,"
         " graph_id, from, to, error, generation, reconciliation, &result)"),
      "E_RESTORE_UNSEAL_RECOVERY"),
-    ("tenant bind all: gate opened to macOS", TENANT_BIND_ALL_RUN, replace(
-        "#ifndef __linux__\n",
-        "#if !defined(__linux__) && !defined(__APPLE__)\n"),
+    ("tenant bind all: gate back to #ifndef __linux__", TENANT_BIND_ALL_RUN,
+     replace(TENANT_BIND_ALL_GATE + "\n", "#ifndef __linux__\n"),
      "E_TENANT_BIND_ALL_GATE"),
     ("tenant bind all: gate refusal returns OK", TENANT_BIND_ALL_RUN,
      replace("  (void) drain_timeout_us;\n  return WYRELOG_E_POLICY;\n",
              "  (void) drain_timeout_us;\n  return WYRELOG_E_OK;\n"),
      "E_TENANT_BIND_ALL_GATE"),
     ("tenant bind all: store load before the gate", TENANT_BIND_ALL_RUN,
-     replace("#ifndef __linux__\n",
+     replace(TENANT_BIND_ALL_GATE + "\n",
              "  WylPolicyOfflineRestoreRecord *early = NULL;\n"
              "  (void) wyl_policy_store_offline_restore_load (policy,"
-             " operation_uuid,\n      &early);\n#ifndef __linux__\n"),
+             " operation_uuid,\n      &early);\n" + TENANT_BIND_ALL_GATE
+             + "\n"),
      "E_TENANT_BIND_ALL_GATE"),
     ("tenant bind all: journal load before the gate", TENANT_BIND_ALL_RUN,
-     replace("#ifndef __linux__\n",
+     replace(TENANT_BIND_ALL_GATE + "\n",
              "  WylFactOfflineRestoreJournal early = { 0 };\n"
              "  (void) wyl_fact_offline_restore_journal_store_load (policy,"
-             " operation_uuid,\n      &early);\n#ifndef __linux__\n"),
+             " operation_uuid,\n      &early);\n" + TENANT_BIND_ALL_GATE
+             + "\n"),
      "E_TENANT_BIND_ALL_GATE"),
+    ("tenant bind all: an Apple refusal in the shared arm",
+     TENANT_BIND_ALL_RUN, replace(
+         "  gboolean seen_unbound = FALSE;\n",
+         "#ifdef __APPLE__\n  rc = WYRELOG_E_POLICY;\n#endif\n"
+         "  gboolean seen_unbound = FALSE;\n"),
+     "E_TENANT_BIND_ALL_SHARED"),
+    ("tenant bind all: a __linux__ arm in the shared arm",
+     TENANT_BIND_ALL_RUN, replace(
+         "  gboolean seen_unbound = FALSE;\n",
+         "#ifdef __linux__\n  (void) 0;\n#endif\n"
+         "  gboolean seen_unbound = FALSE;\n"),
+     "E_TENANT_BIND_ALL_SHARED"),
+    ("tenant bind all: opens a graph directory itself", TENANT_BIND_ALL_RUN,
+     replace("  gboolean seen_unbound = FALSE;\n",
+             "  WylFactGraphDirectory *dir = NULL;\n"
+             "  rc = wyl_policy_store_open_fact_graph_directory (policy,"
+             " fact_root,\n      &dir);\n"
+             "  gboolean seen_unbound = FALSE;\n"),
+     "E_TENANT_BIND_ALL_SHARED"),
+    ("tenant bind all: loads the evidence itself", TENANT_BIND_ALL_RUN,
+     replace("  gboolean seen_unbound = FALSE;\n",
+             "  rc = tenant_darwin_provenance_load_all (policy, &current,"
+             " NULL, 0);\n  gboolean seen_unbound = FALSE;\n"),
+     "E_TENANT_BIND_ALL_SHARED"),
+    ("tenant bind all: prove-bound run dropped", TENANT_BIND_ALL_RUN,
+     replace("    rc = tenant_bind_provisioned_old_run (policy, fact_root,"
+             " runtime,\n",
+             "    rc = tenant_bind_skipped (policy, fact_root, runtime,\n"),
+     "E_TENANT_BIND_ALL_PROVE"),
+    ("tenant bind all: prove-bound run with FALSE", TENANT_BIND_ALL_RUN,
+     replace("            remaining, &proven, TRUE);\n",
+             "            remaining, &proven, FALSE);\n"),
+     "E_TENANT_BIND_ALL_PROVE"),
+    ("tenant bind all: a second prove-bound run", TENANT_BIND_ALL_RUN,
+     replace("            remaining, &proven, TRUE);\n",
+             "            remaining, &proven, TRUE);\n"
+             "    rc = tenant_bind_provisioned_old_run (policy, fact_root,"
+             " runtime,\n            operation_uuid, first->graph_id,"
+             " current.revision,\n            remaining, &proven, FALSE);\n"),
+     "E_TENANT_BIND_ALL_PROVE"),
+    ("tenant bind all: final version check dropped", TENANT_BIND_ALL_RUN,
+     replace("      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION)\n"
+             "    rc = WYRELOG_E_POLICY;\n  if (rc == WYRELOG_E_OK) {\n",
+             "      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION)\n"
+             "    (void) 0;\n  if (rc == WYRELOG_E_OK) {\n"),
+     "E_TENANT_BIND_ALL_PROVE"),
     ("tenant bind: gate back to #ifndef __linux__", TENANT_BIND_RUN, replace(
         TENANT_BIND_GATE_LINE, "#ifndef __linux__\n"), "E_TENANT_BIND_GATE"),
     ("tenant bind: gate refusal returns OK", TENANT_BIND_RUN, replace(
@@ -17328,6 +17610,15 @@ def http_admit_first(text: str) -> str:
     return text.replace(HTTP_COMMIT_BIND, admit + HTTP_COMMIT_BIND, 1)
 
 
+def http_tenant_cleanup_first(text: str) -> str:
+    """The tenant v8 cleanup moved ahead of resume_one, still guarded."""
+    start = text.index(
+        "        rc = wyl_fact_offline_restore_tenant_commit_resume_one")
+    middle = text.index("        if (rc == WYRELOG_E_OK && journal.version ==")
+    end = text.index("      } else {\n        rc = WYRELOG_E_OK;")
+    return text[:start] + text[middle:end] + text[start:middle] + text[end:]
+
+
 def http_else_added(lines: str):
     return replace(HTTP_COMMIT_ELSE_LINE, HTTP_COMMIT_ELSE_LINE + lines, 1)
 
@@ -17373,6 +17664,22 @@ HTTP_MUTANTS = (
         "    if (rc == WYRELOG_E_OK && resume) {\n",
         "    if (rc == WYRELOG_E_OK && commit) {\n    }\n"
         "    if (rc == WYRELOG_E_OK && resume) {\n"), "E_HTTP_COMMIT_ANCHOR"),
+    ("http: tenant v8 cleanup unconditional", replace(
+        "        if (rc == WYRELOG_E_OK && journal.version ==\n"
+        "            WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION)"
+        "\n", "        if (rc == WYRELOG_E_OK)\n"),
+     "E_HTTP_TENANT_RESUME_ORDER"),
+    ("http: tenant cleanup before resume_one", http_tenant_cleanup_first,
+     "E_HTTP_TENANT_RESUME_ORDER"),
+    ("http: tenant cleanup at the request's revision", replace(
+        "                  journal.revision, 30 * G_USEC_PER_SEC, &journal);",
+        "                  expected_revision, 30 * G_USEC_PER_SEC,"
+        " &journal);"),
+     "E_HTTP_TENANT_RESUME_ORDER"),
+    ("http: tenant resume_one dropped", replace(
+        "rc = wyl_fact_offline_restore_tenant_commit_resume_one (write.store,",
+        "rc = wyl_fact_offline_restore_tenant_commit_v5_run (write.store,"),
+     "E_HTTP_TENANT_RESUME_ORDER"),
 )
 
 PREPARE_GRAPH_GATE_LINES = (

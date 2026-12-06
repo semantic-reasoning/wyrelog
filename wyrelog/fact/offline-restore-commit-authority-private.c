@@ -2795,7 +2795,7 @@ wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run
       || runtime == NULL || operation_uuid == NULL || expected_revision == 0
       || expected_revision >= G_MAXINT64 || out_committed == NULL)
     return WYRELOG_E_INVALID;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else

@@ -125,24 +125,39 @@ command retains that tuple. Replay `begin` only with the same UUID, scope,
 destination, bundle, and digest. A status result of `PREPARING` means the BEGIN
 was recorded and the next step is `prepare`.
 
-On macOS the daemon admits `dry-run`, `begin`, `status`, `prepare` and
-`abort --confirm` for a tenant or graph restore, and `commit` and `resume`
-for a graph restore (#1303 U5-16). A graph `commit` binds and admits the
+On macOS the daemon admits every restore route for a tenant or graph restore,
+as on Linux: `commit` and `resume` run for a graph restore since #1303 U5-16
+and for a tenant restore since #1303 U6-12. A `commit` binds and admits the
 restore and answers `committing`; `resume` then runs the commit steps to the
-committed receipt and answers `committed`, as on Linux. Once commit has been
-decided, `abort --confirm` is refused with `403 restore_refused` and `resume`
-is the only forward action. A fresh macOS graph `resume` takes about 22 s
-per GiB of restored main and blocks the daemon's HTTP loop meanwhile, so a
-client timeout there is a lost response that `status`, sent with the same
-raised timeout, resolves once the resume finishes (ADR 0006, #1571).
-A tenant restore cannot commit on macOS yet
-(#1303 U6): its `commit` returns `403 restore_refused` and leaves the journal
-unchanged, and its `resume` is refused the same way, so after a tenant
-`prepare` the only forward action is `abort --confirm`, which retires the
-staged artifacts, records an `aborted` receipt, and releases the claim. The
-next-command hints the CLI prints after a `PREPARING` or `PREPARED` result
-are platform-agnostic; on macOS the `commit` they suggest for a tenant
-restore is refused. Windows refuses every `commit` (#1304).
+committed receipt and answers `committed`. A tenant `resume` runs one step per
+request and answers `committing` with the journal's revision, which a companion
+step leaves unchanged, so repeat it with each returned revision. Only
+`committed` with `publication_eligible: false`, the terminal receipt, means a
+tenant restore finished: a live journal that is promoted but not finished also
+answers `committed`, with `publication_eligible: true`, and needs another
+`resume`; `wyctl`'s `next_command` and exit code do not distinguish the two, so
+check `publication_eligible`. A `resume` of a finished operation answers `200`
+and replays its receipt. Once commit has been decided, `abort --confirm` is
+refused with `403 restore_refused` and `resume` is the only forward action.
+Some macOS requests block the daemon's HTTP loop for a long time: a fresh graph
+`resume` takes about 22 s per GiB of restored main; a tenant `commit` hashes
+every stage once per graph plus once and replays each graph (1.04 s for two
+graphs with 2.8 MiB stages on one Apple M2 Max); and the tenant `resume` that
+promotes the restore compares every main, about 22 s per GiB of all of them
+(0.26 s for the same two graphs). A client timeout there is a lost response
+that `status`, sent with the same raised timeout, resolves once the request
+finishes (ADR 0006, #1571). A promoting `resume` refused by the promotion
+itself leaves the journal unpromoted, and status still reports `committing`;
+one refused by the terminal proof after the promotion leaves it promoted, and
+status reports `committed` with `publication_eligible: true`. The `resume` that
+retries a refused terminal proof finishes the restore but currently answers
+`404 restore_not_found`, and the terminal proof can also answer `404` with the
+journal still live, so read status after a `404` and apply the same test. The
+daemon reports only a sanitized `failure_code`, not the cause of a refusal. No
+forced clear exists for a tenant restore after COMMIT (#1594); the [restore
+runbook](fact-offline-restore-runbook.md#macos-tenant-restores-after-commit)
+lists which refusals clear on retry and which files must never be touched.
+Windows refuses every `commit` (#1304).
 
 The CLI emits one JSON object or one text line. JSON keys are stable and
 ordered: `operation`, `outcome`, `scope`, `tenant_id`, `graph_id`,
@@ -158,7 +173,7 @@ placeholders before running it.
 | `0` | Step completed | Continue using the returned revision and state |
 | `2` | Invalid CLI arguments | Correct the command before retrying |
 | `4` | Refused, cancelled, or not found | Check authorization, scope, and recovery guidance |
-| `5` | Other failure | Inspect the sanitized result and daemon logs |
+| `5` | Other failure | Inspect the sanitized result; the daemon logs do not carry restore refusal causes |
 | `6` | Authentication failure | Refresh the access token |
 | `7` | Revision or tuple conflict | Read status and reconcile the operation |
 | `8` | Operation remains in progress | Read status; continue with the indicated step |
