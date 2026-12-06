@@ -439,6 +439,15 @@
 /fact-offline-backup-source/macos/tenant/reserve/stale-active
 /fact-offline-backup-source/macos/tenant/reserve/strays
 /fact-offline-backup-source/macos/tenant/reserve/substituted-main
+/fact-offline-backup-source/macos/tenant/resume-one/lost-response
+/fact-offline-backup-source/macos/tenant/resume-one/mixed/retain
+/fact-offline-backup-source/macos/tenant/resume-one/mixed/retain-dir
+/fact-offline-backup-source/macos/tenant/resume-one/mixed/rollback
+/fact-offline-backup-source/macos/tenant/resume-one/refusal
+/fact-offline-backup-source/macos/tenant/resume-one/stale
+/fact-offline-backup-source/macos/tenant/resume-one/unknown-first
+/fact-offline-backup-source/macos/tenant/resume-one/v8
+/fact-offline-backup-source/macos/tenant/resume-one/walk
 /fact-offline-backup-source/macos/tenant/retain/commit-retain/applied
 /fact-offline-backup-source/macos/tenant/retain/commit-retain/begin-response
 /fact-offline-backup-source/macos/tenant/retain/commit-retain/both-forward

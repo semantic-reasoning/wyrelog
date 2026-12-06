@@ -351,10 +351,15 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
 (#1303 U6-5):
 
 - every wyl_fact_offline_restore_tenant_* function defined there is listed
-  in exactly one of TENANT_RESUME_OPEN, whose members pass
-  check_refusing_gate, and TENANT_RESUME_LINUX, whose members still open
-  with ``#ifndef __linux__``, refuse in its true arm and have an ``#else``
+  in TENANT_RESUME_OPEN and passes check_refusing_gate: all of them are
+  opened to macOS in place, the last, resume_one, at #1303 U6-12
   (E_TENANT_RESUME_FENCE);
+- wyl_fact_offline_restore_tenant_commit_resume_one calls no
+  wyl_policy_store_* or wyl_fact_offline_restore_journal_store_* function
+  before its gate (E_TENANT_RESUME_ONE_GATE), and the #else of its gate
+  holds no conditional, so any platform difference, each graph's ADR 0006
+  evidence proof on macOS included, must live behind the step drivers it
+  calls (E_TENANT_RESUME_ONE_ARMS);
 - the #else of the gate of wyl_fact_offline_restore_tenant_commit_v5_run
   holds no conditional (E_TENANT_V5_RUN_ARMS); it switches on
   ``selected->next_op``, calls each of the six tenant commit step runs
@@ -2630,14 +2635,12 @@ TENANT_V5_RUN = "wyl_fact_offline_restore_tenant_commit_v5_run"
 TENANT_REPLACEMENTS_RUN = "wyl_fact_offline_restore_tenant_replacements_run"
 TENANT_SELECTED_CLEANUP_RUN = (
     "wyl_fact_offline_restore_tenant_selected_cleanup_run")
-# The tenant dispatchers opened to macOS in place, and those that still
-# refuse off Linux.  Every tenant dispatcher defined in the resume source
-# is in exactly one of them; each later unit that opens one moves it.
+TENANT_RESUME_ONE = "wyl_fact_offline_restore_tenant_commit_resume_one"
+# The tenant dispatchers, all opened to macOS in place, resume_one last
+# (#1303 U6-12).  Every tenant dispatcher defined in the resume source is
+# one of them.
 TENANT_RESUME_OPEN = (TENANT_V5_RUN, TENANT_REPLACEMENTS_RUN,
-                      TENANT_SELECTED_CLEANUP_RUN)
-TENANT_RESUME_LINUX = (
-    "wyl_fact_offline_restore_tenant_commit_resume_one",
-)
+                      TENANT_SELECTED_CLEANUP_RUN, TENANT_RESUME_ONE)
 TENANT_RESUME_PREFIX = "wyl_fact_offline_restore_tenant_"
 TENANT_V5_RUN_STEPS = tuple(
     f"wyl_fact_offline_restore_tenant_commit_{step}_run"
@@ -3230,22 +3233,31 @@ def check_tenant_resume_rules(source: str) -> None:
     for name in TENANT_RESUME_OPEN:
         check_refusing_gate(function_body(source, name), name,
                             "E_TENANT_RESUME_FENCE")
-    for name in TENANT_RESUME_LINUX:
-        split = gate_arms(function_body(source, name), name,
-                          "E_TENANT_RESUME_FENCE")
-        if (split is None or split[0] != "#ifndef __linux__"
-                or not refuses(split[1]) or split[2] is None):
-            raise ContractError(
-                f"E_TENANT_RESUME_FENCE: {name} must still refuse off Linux"
-                " behind #ifndef __linux__ with an #else"
-            )
     for name in dict.fromkeys(DEFINITION_NAME.findall(source)):
         if (name.startswith(TENANT_RESUME_PREFIX)
-                and name not in TENANT_RESUME_OPEN + TENANT_RESUME_LINUX):
+                and name not in TENANT_RESUME_OPEN):
             raise ContractError(
                 f"E_TENANT_RESUME_FENCE: {name} is a tenant dispatcher that"
-                " is neither opened to macOS nor fenced to Linux"
+                " is not listed as opened to macOS"
             )
+
+    body = function_body(source, TENANT_RESUME_ONE)
+    shared = check_refusing_gate(body, TENANT_RESUME_ONE,
+                                 "E_TENANT_RESUME_FENCE")
+    store = STORE_ENTRY.search(
+        body[:re.search(r"^\s*#\s*if", body, re.M).start()])
+    if store is not None:
+        raise ContractError(
+            f"E_TENANT_RESUME_ONE_GATE: {TENANT_RESUME_ONE} calls"
+            f" {store.group(0).rstrip('( ')} before its gate, but off Linux"
+            " and macOS it must refuse before it calls any store"
+        )
+    if re.search(r"^\s*#\s*(?:if|elif|else|endif)", shared, re.M):
+        raise ContractError(
+            f"E_TENANT_RESUME_ONE_ARMS: the #else of the gate of"
+            f" {TENANT_RESUME_ONE} must hold no conditional: every platform"
+            " difference lives behind the step drivers it calls"
+        )
 
     body = function_body(source, TENANT_V5_RUN)
     shared = check_refusing_gate(body, TENANT_V5_RUN, "E_TENANT_RESUME_FENCE")
@@ -8634,11 +8646,15 @@ wyl_fact_offline_restore_tenant_commit_resume_one
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed)
 {
-#ifndef __linux__
+  if (policy == NULL || expected_revision == 0 || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
   (void) drain_timeout_us;
   return WYRELOG_E_POLICY;
 #else
-  return WYRELOG_E_OK;
+  return wyl_fact_offline_restore_tenant_commit_sync_staged_run (policy,
+      fact_root, runtime, operation_uuid, "alpha", expected_revision,
+      drain_timeout_us, out_committed);
 #endif
 }
 """
@@ -16376,13 +16392,14 @@ TENANT_V5_RUN_PROVE_LINE = (
 )
 
 
-def tenant_fence_opened(name: str):
-    """The Linux fence of ``name`` in TENANT_RESUME_FIXTURE opened to macOS
-    in place, as the v5 dispatcher is."""
+def tenant_resume_one_replaced(old: str, new: str):
+    """The first ``old`` after the name of resume_one in
+    TENANT_RESUME_FIXTURE, or in the real resume source, replaced by
+    ``new``."""
     def transform(text: str) -> str:
-        start = re.search(r"(?<![\w])" + name + r"\s*\(", text).end()
-        return (text[:start]
-                + text[start:].replace("#ifndef __linux__\n", V5_GATE_LINE, 1))
+        start = re.search(r"(?<![\w])" + TENANT_RESUME_ONE + r"\s*\(",
+                          text).end()
+        return text[:start] + text[start:].replace(old, new, 1)
     return transform
 
 
@@ -17251,9 +17268,21 @@ RESUME_MUTANTS = (
          + "        wh\\\nile (rc != WYRELOG_E_OK && result.revision =="
          " 0);\n"),
      "E_TENANT_REPLACEMENTS_RUN_NO_RETRY"),
-    ("tenant resume one: gate opened to macOS", TV5,
-     tenant_fence_opened("wyl_fact_offline_restore_tenant_commit_resume_one"),
+    ("tenant resume one: gate back to Linux only", TV5,
+     tenant_resume_one_replaced(V5_GATE_LINE, "#ifndef __linux__\n"),
      "E_TENANT_RESUME_FENCE"),
+    ("tenant resume one: journal load before the gate", TV5,
+     tenant_resume_one_replaced(
+         "    return WYRELOG_E_INVALID;\n#if",
+         "    return WYRELOG_E_INVALID;\n"
+         "  (void) wyl_fact_offline_restore_journal_store_load (policy,\n"
+         "      operation_uuid, out_committed);\n#if"),
+     "E_TENANT_RESUME_ONE_GATE"),
+    ("tenant resume one: an Apple refusal in the shared arm", TV5,
+     tenant_resume_one_replaced(
+         "#else\n",
+         "#else\n#ifdef __APPLE__\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_TENANT_RESUME_ONE_ARMS"),
     ("tenant resume: an unlisted dispatcher", TV5, lambda text: text
      + "\nwyrelog_error_t\nwyl_fact_offline_restore_tenant_extra_run\n"
      "  (gint64 drain_timeout_us)\n{\n" + V5_GATE_LINE + V5_REFUSAL_LINES
