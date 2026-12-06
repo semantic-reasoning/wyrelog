@@ -424,21 +424,29 @@ rollback can retire the stage and release the reservation with an aborted
 receipt. Linux and macOS regression tests cover a persistent refusal at
 the admission proof and a retry of interrupted release (#1570).
 
-Tenant-scope commit stays refused on macOS. The daemon now reaches
-`wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run`, which refuses
-on every host but Linux before it reads the journal, so a tenant commit still
-answers 403 with the journal byte-identical, and tenant admission refuses on
-macOS and Windows as well. Since #1303 U6-12 `resume_one`, which the daemon's
-tenant resume calls, runs on macOS. It refuses a journal short of decision
-COMMIT (`WYRELOG_E_POLICY` at its current revision), which on macOS only a
-direct library caller sets, so the daemon's resume refuses every tenant journal
-that only daemon requests have advanced and drives one that a library caller
-brought to COMMIT. The per-graph tenant bind that bind-all calls is open on
-macOS since #1303 U6-1 (see "macOS tenant bind"), but only a direct caller
-reaches it. `tests/test-darwin-restore-bind-wiring.py` pins both gates
-(E_TENANT_BIND_ALL_GATE, E_TENANT_ADMIT_GATE), and both open together in #1303
-U6-12. Windows still refuses commit, at the handler and at admission (#1304).
-The `G_OS_WIN32` blocks in `wyrelog/daemon/http.c` and
+Tenant-scope commit stays refused at the daemon on macOS. The daemon now
+reaches `wyl_fact_offline_restore_tenant_bind_all_provisioned_old_run`, which
+refuses on every host but Linux before it reads the journal, so a tenant commit
+still answers 403 with the journal byte-identical; the handler calls tenant
+admission only after bind-all succeeds. Tenant admission
+(`wyl_fact_offline_restore_tenant_commit_admit_run`) runs on macOS since #1303
+U6-12, the Linux function opened in place as graph admission was: its
+validation session opens each graph's pair through the `ACTIVE` record's
+evidence, replays and re-observes every graph, and decides COMMIT, the journal
+still `TENANT_BOUND`. On macOS only a direct library caller reaches it, after a
+per-graph bind of every graph (`macos/tenant/admit/*`); Windows refuses it.
+Since #1303 U6-12 `resume_one`, which the daemon's tenant resume calls, runs on
+macOS. It refuses a journal short of decision COMMIT (`WYRELOG_E_POLICY` at its
+current revision), which on macOS only a direct library caller sets, so the
+daemon's resume refuses every tenant journal that only daemon requests have
+advanced and drives one that a library caller brought to COMMIT. The per-graph
+tenant bind that bind-all calls is open on macOS since #1303 U6-1 (see "macOS
+tenant bind"), but only a direct caller reaches it.
+`tests/test-darwin-restore-bind-wiring.py` pins bind-all's gate
+(E_TENANT_BIND_ALL_GATE) and holds tenant admission to graph admission's rule,
+one `#ifdef G_OS_WIN32` gate and no conditional on `__APPLE__` or `__linux__`
+(E_TENANT_ADMIT_GATE). Windows still refuses commit, at the handler and at
+admission (#1304). The `G_OS_WIN32` blocks in `wyrelog/daemon/http.c` and
 `wyrelog/fact/offline-restore-prepare-private.c` keep comments that still name
 macOS, because the Windows view of both files stays byte-identical; #1304
 rewrites them. The guard pins the handler's gate, its bind-before-admit order
@@ -512,35 +520,33 @@ between `tenant_bind_effect` and the sync's own captures: the positive
 cases, which would refuse if an arm kept a name-only call, and the guard
 cover those arms.
 
-`tenant_commit_step_run` serves all six tenant steps and is open on
-macOS. At U6-2 it refused `RETAIN`, `SYNC_ROLLBACK_FILE`,
-`SYNC_RETAIN_DIR`, `PUBLISH` and `SYNC_PUBLISH_DIR` there with
-`WYRELOG_E_POLICY` as the first statement after argument validation,
-before the root writer lease or any read; U6-3 narrowed that refusal, as
-below, and U6-4b removed it, so all six steps run on macOS since U6-4b.
-Until then the effects of a refused step compiled on macOS but were
-unreachable there, and a direct caller could leave a journal short of
+`tenant_commit_step_run` serves all six tenant steps and is open on macOS. At
+U6-2 it refused `RETAIN`, `SYNC_ROLLBACK_FILE`, `SYNC_RETAIN_DIR`, `PUBLISH`
+and `SYNC_PUBLISH_DIR` there with `WYRELOG_E_POLICY` as the first statement
+after argument validation, before the root writer lease or any read; U6-3
+narrowed that refusal, as below, and U6-4b removed it, so all six steps run on
+macOS since U6-4b. Until then the effects of a refused step compiled on macOS
+but were unreachable there, and a direct caller could leave a journal short of
 publication; U6-2 to U6-4b ship together for that reason. A decided macOS
-tenant journal is still reachable only by a direct library caller, because
-tenant admission still refuses (#1303 U6-12). Since #1303 U6-5 the
+tenant journal is still reachable only by a direct library caller: tenant
+admission runs there since #1303 U6-12, but the daemon's commit handler calls
+it only after bind-all, which still refuses there. Since #1303 U6-5 the
 completion proof and the v5 resume dispatcher run there (see "macOS tenant
-completion proof and resume"), since #1303 U6-7 the replacement
-reservation (see "macOS tenant replacement reservation") and since #1303
-U6-8 the companion step (see "macOS tenant companion step"), and since
-#1303 U6-9 selection and the replacements dispatcher (see "macOS tenant
-select step"), since #1303 U6-10 the v7 proof, `FINALIZE` and the
-selected-cleanup dispatcher (see "macOS tenant v7 proof", "macOS tenant
-FINALIZE step" and "macOS tenant selected-cleanup dispatcher"), and since
-#1303 U6-11 promotion and the v8 terminal proof (see "macOS tenant
-promotion" and "macOS tenant terminal proof"). So a direct caller of the
-steps or of the dispatchers can bring the journal to v7 with every graph's
-replacement selected, its `restore_selected` record carrying the
-replacement evidence, then every graph `FINALIZED`, then the journal
-published at v8 with every record `ACTIVE`, and then the restore
-terminalized with its receipt committed. Bind-all and tenant admission
-still refuse until #1303 U6-12; since #1303 U6-12
-`wyl_fact_offline_restore_tenant_commit_resume_one` runs there, one step
-per call.
+completion proof and resume"), since #1303 U6-7 the replacement reservation
+(see "macOS tenant replacement reservation") and since #1303 U6-8 the companion
+step (see "macOS tenant companion step"), and since #1303 U6-9 selection and
+the replacements dispatcher (see "macOS tenant select step"), since #1303 U6-10
+the v7 proof, `FINALIZE` and the selected-cleanup dispatcher (see "macOS tenant
+v7 proof", "macOS tenant FINALIZE step" and "macOS tenant selected-cleanup
+dispatcher"), and since #1303 U6-11 promotion and the v8 terminal proof (see
+"macOS tenant promotion" and "macOS tenant terminal proof"). So a direct caller
+of the steps or of the dispatchers can bring the journal to v7 with every
+graph's replacement selected, its `restore_selected` record carrying the
+replacement evidence, then every graph `FINALIZED`, then the journal published
+at v8 with every record `ACTIVE`, and then the restore terminalized with its
+receipt committed. Bind-all still refuses there; since #1303 U6-12 tenant
+admission and `wyl_fact_offline_restore_tenant_commit_resume_one` run there,
+the latter one step per call.
 
 The guard pins the step's gate and the form and position of an interim
 refusal, and couples such a refusal to porting: an admitted step may reach
@@ -761,8 +767,8 @@ proof and `FINALIZE` since U6-10, and promotion and the v8 terminal proof since
 U6-11, each also by direct call (see "macOS tenant replacement reservation",
 "macOS tenant companion step", "macOS tenant select step", "macOS tenant v7
 proof", "macOS tenant FINALIZE step", "macOS tenant promotion" and "macOS
-tenant terminal proof"), and bind-all and tenant admission refuse until U6-12
-(see "Commit admission (macOS)").
+tenant terminal proof"), and tenant admission runs there since #1303 U6-12,
+while bind-all refuses (see "Commit admission (macOS)").
 
 The guard pins the proof's gate (E_TENANT_V5_PROVE_GATE); its three
 Darwin arms, the shape's arguments and refusal mapping, its order
@@ -867,16 +873,16 @@ it runs the reservation, then the companion step for one `reserved` row at a
 time and then selection, and since #1303 U6-10 ends with the v7 proof's answer,
 `WYRELOG_E_OK` with the stored v7 journal (see "macOS tenant select step" and
 "macOS tenant v7 proof"). No code outside the tests calls that dispatcher, and
-bind-all and tenant admission are closed (#1303 U6-12), so only a direct
-library caller brings a macOS tenant journal to decision COMMIT. Such a journal
-reaches the reservation through a direct call of the reservation or of the
-dispatcher or, since #1303 U6-12, through
-`wyl_fact_offline_restore_tenant_commit_resume_one`, called directly or by the
-daemon's tenant resume. A direct call of the reservation stops at v6 with every
-row `reserved` and no evidence until the companion step binds each row (see
-"macOS tenant companion step"); U6-7 shipped with U6-8 for that reason. The
-completion proof, the v5 dispatcher and every tenant step refuse a v6 journal
-on its version.
+bind-all is closed there, so only a direct library caller brings a macOS tenant
+journal to decision COMMIT, for example through tenant admission (open since
+#1303 U6-12) after a per-graph bind of every graph. Such a journal reaches the
+reservation through a direct call of the reservation or of the dispatcher or,
+since #1303 U6-12, through `wyl_fact_offline_restore_tenant_commit_resume_one`,
+called directly or by the daemon's tenant resume. A direct call of the
+reservation stops at v6 with every row `reserved` and no evidence until the
+companion step binds each row (see "macOS tenant companion step"); U6-7 shipped
+with U6-8 for that reason. The completion proof, the v5 dispatcher and every
+tenant step refuse a v6 journal on its version.
 
 The guard pins the run's gate (E_TENANT_RESERVE_GATE); that the effect is
 compiled for macOS, its one Darwin arm, the shape's arguments and refusal
@@ -1306,27 +1312,25 @@ to the graph count plus two steps, exactly the reservation, one companion
 step per graph and selection. Every refusal of a step is returned as is,
 with no retry in process.
 
-Since #1303 U6-10 the v7 proof runs on macOS (see "macOS tenant v7
-proof"), so a dispatcher run on macOS that reaches v7 returns the v7
-proof's result, as on Linux: `WYRELOG_E_OK` with the stored v7 journal.
-The proof writes nothing, so a later run at the v7 revision repeats it and
-answers the same, until the first `FINALIZE` of a graph begins. After that
-a run at the v7 revision answers `WYRELOG_E_BUSY` from the reload (#1589),
-and a run at the current revision reaches the proof, which refuses with
-`WYRELOG_E_POLICY`. A run at the v7 revision also resolves a lost selection
-response, until that first `FINALIZE` begins: the caller reloads the
-journal and runs the dispatcher at the v7 revision. Every
-`WYRELOG_E_POLICY` from the dispatcher is now a refusal, of a step or of
-the dispatcher's own checks: a journal that is not a decided tenant
-`COMMIT` with at least one graph, one whose policy generation is published
-or whose lifecycle handoff is complete, a version other than v5, v6 or v7,
-a graph count that changed between rounds, a spent step limit, or a step
-that did not advance. The comment on the dispatcher's declaration does not
-list these refusals. The dispatcher never calls `FINALIZE`. No code
-outside the tests calls the replacements dispatcher, and it is the only
-caller of the v7 proof outside the tests, so on macOS only a direct
-library caller reaches either while bind-all and tenant admission refuse
-there (#1303 U6-12).
+Since #1303 U6-10 the v7 proof runs on macOS (see "macOS tenant v7 proof"), so
+a dispatcher run on macOS that reaches v7 returns the v7 proof's result, as on
+Linux: `WYRELOG_E_OK` with the stored v7 journal. The proof writes nothing, so
+a later run at the v7 revision repeats it and answers the same, until the first
+`FINALIZE` of a graph begins. After that a run at the v7 revision answers
+`WYRELOG_E_BUSY` from the reload (#1589), and a run at the current revision
+reaches the proof, which refuses with `WYRELOG_E_POLICY`. A run at the v7
+revision also resolves a lost selection response, until that first `FINALIZE`
+begins: the caller reloads the journal and runs the dispatcher at the v7
+revision. Every `WYRELOG_E_POLICY` from the dispatcher is now a refusal, of a
+step or of the dispatcher's own checks: a journal that is not a decided tenant
+`COMMIT` with at least one graph, one whose policy generation is published or
+whose lifecycle handoff is complete, a version other than v5, v6 or v7, a graph
+count that changed between rounds, a spent step limit, or a step that did not
+advance. The comment on the dispatcher's declaration does not list these
+refusals. The dispatcher never calls `FINALIZE`. No code outside the tests
+calls the replacements dispatcher, and it is the only caller of the v7 proof
+outside the tests, so on macOS only a direct library caller reaches either
+while bind-all refuses there.
 
 The guard pins the selection's gate, and that no store call precedes it
 (E_TENANT_SELECT_GATE). It pins the effect: compiled for macOS, its one
@@ -1941,12 +1945,11 @@ The only production caller of the dispatcher is the daemon's tenant resume in
 (`http.c:17703-17710`). `resume_one` runs on macOS since #1303 U6-12
 (`offline-restore-resume-private.c:810`), but it needs a tenant journal at
 decision COMMIT, which on macOS only a direct library caller can reach while
-bind-all and tenant admission refuse there; so on macOS the dispatcher runs
-only on a journal a direct library caller brought to decision COMMIT, which the
-daemon's resume can then drive. At #1303 U6-10, E_TENANT_FINALIZE_FENCE pinned
-promotion's gate and no rule pinned the v8 gate; #1303 U6-11 opened both,
-removed that fence and pins both runs by their own rules (E_TENANT_PROMOTE_*
-and E_TENANT_V8_*).
+bind-all refuses there; so on macOS the dispatcher runs only on a journal a
+direct library caller brought to decision COMMIT, which the daemon's resume can
+then drive. At #1303 U6-10, E_TENANT_FINALIZE_FENCE pinned promotion's gate and
+no rule pinned the v8 gate; #1303 U6-11 opened both, removed that fence and
+pins both runs by their own rules (E_TENANT_PROMOTE_* and E_TENANT_V8_*).
 
 The guard moves the dispatcher to the tenant dispatchers open on macOS
 (E_TENANT_RESUME_FENCE) and pins its shared body: no preprocessor directive
@@ -2357,17 +2360,19 @@ cloned main, a volume migration or snapshot rollback, a row diverged from its
 record, or a graph-scoped operation that interloped after promotion. No
 operator path to clear a stuck macOS v8 journal is documented yet.
 
-Daemon reachability: bind-all and tenant commit admission keep the daemon's
-tenant commit refused on macOS, so only an in-process library caller brings a
-macOS tenant journal to decision COMMIT. Bind-all refuses behind `#ifndef
-__linux__` (`offline-restore-commit-authority-private.c:2798`) and tenant
-commit admission behind `#if defined(__APPLE__) || defined(G_OS_WIN32)`
+Daemon reachability: bind-all keeps the daemon's tenant commit refused on
+macOS, so only an in-process library caller brings a macOS tenant journal to
+decision COMMIT, for example through tenant commit admission after a per-graph
+bind of every graph. Bind-all refuses behind `#ifndef __linux__`
+(`offline-restore-commit-authority-private.c:2798`), and the daemon's commit
+handler calls tenant commit admission only after bind-all succeeds; admission's
+gate is `#ifdef G_OS_WIN32` since #1303 U6-12
 (`offline-restore-prepare-private.c:441`). Since #1303 U6-12 `resume_one`
 (`offline-restore-resume-private.c:810`) runs on macOS, so the daemon's tenant
 resume, which calls the selected-cleanup dispatcher only after `resume_one`
 returns a v8 journal (`wyrelog/daemon/http.c:17703-17710`), can then drive such
 a journal one step per request, through promotion, the v8 proof and their
-states. Bind-all and admission stay refused until they open in #1303 U6-12.
+states. Bind-all still refuses on macOS.
 
 The guard (`check_tenant_v8_rules`) pins the refusing gate with nothing
 read before it (E_TENANT_V8_GATE); for every graph, after its runtime

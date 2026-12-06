@@ -406,6 +406,7 @@ jobs:
             fact-offline-restore-macos-tenant-v8 \
             fact-offline-restore-macos-tenant-v8-recovery \
             fact-offline-restore-macos-tenant-resume-one \
+            fact-offline-restore-macos-tenant-admit \
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \
