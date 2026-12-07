@@ -11,6 +11,9 @@
 #include "daemon/options.h"
 
 #include <errno.h>
+#ifdef WYL_HAS_DAEMON_HTTP
+#include <libsoup/soup.h>
+#endif
 #ifdef G_OS_UNIX
 #include <fcntl.h>
 #include <stdlib.h>
@@ -51,6 +54,12 @@ typedef enum
   WYL_DAEMON_STRING_FACT_REPLAY_TENANT_QUEUE_LIMIT_ARG,
   WYL_DAEMON_STRING_FACT_REPLAY_ROW_LIMIT_ARG,
   WYL_DAEMON_STRING_FACT_REPLAY_TIME_LIMIT_MS_ARG,
+  WYL_DAEMON_STRING_REMOTE_HUMAN_MODE,
+  WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN,
+  WYL_DAEMON_STRING_REMOTE_HUMAN_CERT,
+  WYL_DAEMON_STRING_REMOTE_HUMAN_KEY,
+  WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA,
+  WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CERT,
   WYL_DAEMON_STRING_BOOTSTRAP_ADMIN_SUBJECT,
 } WylDaemonStringField;
 
@@ -100,6 +109,18 @@ options_get_string (const WylDaemonOptions *opts, WylDaemonStringField field)
       return opts->fact_replay_row_limit_arg;
     case WYL_DAEMON_STRING_FACT_REPLAY_TIME_LIMIT_MS_ARG:
       return opts->fact_replay_time_limit_ms_arg;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_MODE:
+      return opts->remote_human_mode;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN:
+      return opts->remote_human_listen;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
+      return opts->remote_human_cert;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_KEY:
+      return opts->remote_human_key;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA:
+      return opts->remote_human_proxy_ca;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CERT:
+      return opts->remote_human_proxy_cert;
     case WYL_DAEMON_STRING_BOOTSTRAP_ADMIN_SUBJECT:
       return opts->bootstrap_admin_subject;
   }
@@ -171,6 +192,24 @@ options_set_string (WylDaemonOptions *opts, WylDaemonStringField field,
     case WYL_DAEMON_STRING_FACT_REPLAY_TIME_LIMIT_MS_ARG:
       opts->fact_replay_time_limit_ms_arg = value;
       return;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_MODE:
+      opts->remote_human_mode = value;
+      return;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN:
+      opts->remote_human_listen = value;
+      return;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
+      opts->remote_human_cert = value;
+      return;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_KEY:
+      opts->remote_human_key = value;
+      return;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA:
+      opts->remote_human_proxy_ca = value;
+      return;
+    case WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CERT:
+      opts->remote_human_proxy_cert = value;
+      return;
     case WYL_DAEMON_STRING_BOOTSTRAP_ADMIN_SUBJECT:
       opts->bootstrap_admin_subject = value;
       return;
@@ -212,6 +251,10 @@ wyl_daemon_options_clear (WylDaemonOptions *opts)
     if ((opts->_owned_string_mask & bit) != 0)
       g_free ((gpointer) options_get_string (opts, field));
   }
+  g_clear_object (&opts->remote_human_address);
+  g_clear_object (&opts->remote_human_tls);
+  g_clear_object (&opts->remote_human_tls_database);
+  g_clear_object (&opts->remote_human_proxy_identity);
   wyl_daemon_options_init (opts);
 }
 
@@ -389,6 +432,18 @@ load_config_defaults (WylDaemonOptions *opts, GKeyFile *key_file)
       WYL_DAEMON_STRING_FACT_REPLAY_ROW_LIMIT_ARG);
   keyfile_take_string (opts, key_file, "fact_replay_time_limit_ms",
       WYL_DAEMON_STRING_FACT_REPLAY_TIME_LIMIT_MS_ARG);
+  keyfile_take_string (opts, key_file, "remote_human_mode",
+      WYL_DAEMON_STRING_REMOTE_HUMAN_MODE);
+  keyfile_take_string (opts, key_file, "remote_human_listen",
+      WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN);
+  keyfile_take_string (opts, key_file, "remote_human_cert",
+      WYL_DAEMON_STRING_REMOTE_HUMAN_CERT);
+  keyfile_take_string (opts, key_file, "remote_human_key",
+      WYL_DAEMON_STRING_REMOTE_HUMAN_KEY);
+  keyfile_take_string (opts, key_file, "remote_human_proxy_ca",
+      WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA);
+  keyfile_take_string (opts, key_file, "remote_human_proxy_cert",
+      WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CERT);
   keyfile_take_string (opts, key_file, "bootstrap_admin_subject",
       WYL_DAEMON_STRING_BOOTSTRAP_ADMIN_SUBJECT);
 
@@ -661,6 +716,12 @@ parse_string_option (const gchar *option_name, const gchar *value,
     {"--fact-replay-time-limit-ms",
      WYL_DAEMON_STRING_FACT_REPLAY_TIME_LIMIT_MS_ARG},
     {"--listen-port", WYL_DAEMON_STRING_LISTEN_PORT_ARG},
+    {"--remote-human-mode", WYL_DAEMON_STRING_REMOTE_HUMAN_MODE},
+    {"--remote-human-listen", WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN},
+    {"--remote-human-cert", WYL_DAEMON_STRING_REMOTE_HUMAN_CERT},
+    {"--remote-human-key", WYL_DAEMON_STRING_REMOTE_HUMAN_KEY},
+    {"--remote-human-proxy-ca", WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA},
+    {"--remote-human-proxy-cert", WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CERT},
     {"--bootstrap-admin-subject",
      WYL_DAEMON_STRING_BOOTSTRAP_ADMIN_SUBJECT},
   };
@@ -725,6 +786,18 @@ wyl_daemon_parse_options (gint *argc, gchar ***argv, WylDaemonOptions *opts,
 #ifdef WYL_HAS_DAEMON_HTTP
     {"listen-port", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
      "HTTP listen port", "PORT"},
+    {"remote-human-mode", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "Remote human ingress: tls, proxy-unix, proxy-mtls or dev-http", "MODE"},
+    {"remote-human-listen", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "Remote numeric IP:PORT or absolute proxy socket path", "ENDPOINT"},
+    {"remote-human-cert", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "Remote HTTPS server certificate chain", "FILE"},
+    {"remote-human-key", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "Remote HTTPS server private key", "FILE"},
+    {"remote-human-proxy-ca", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "CA bundle for the upstream proxy client certificate", "FILE"},
+    {"remote-human-proxy-cert", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "Authorized upstream proxy client leaf certificate", "FILE"},
 #endif
     {"check", 0, 0, G_OPTION_ARG_NONE, &opts->check_only,
      "Load policy templates and exit", NULL},
@@ -765,6 +838,185 @@ wyl_daemon_parse_options (gint *argc, gchar ***argv, WylDaemonOptions *opts,
   g_option_context_set_main_group (context, group);
 
   return g_option_context_parse (context, argc, argv, error);
+}
+
+#ifdef WYL_HAS_DAEMON_HTTP
+static GSocketAddress *
+remote_human_parse_address (const gchar *listen, GError **error)
+{
+  g_autoptr (GSocketConnectable) target = g_network_address_parse (listen, 0,
+          error);
+  if (target == NULL)
+    return NULL;
+  const gchar *host = g_network_address_get_hostname (G_NETWORK_ADDRESS (target));
+  guint16 port = g_network_address_get_port (G_NETWORK_ADDRESS (target));
+  g_autoptr (GInetAddress) ip = g_inet_address_new_from_string (host);
+  if (ip != NULL && port != 0 && !g_inet_address_get_is_any (ip)
+      && !g_inet_address_get_is_loopback (ip)
+      && !g_inet_address_get_is_multicast (ip)
+      && !(g_inet_address_get_family (ip) == G_SOCKET_FAMILY_IPV6
+      && memcmp (g_inet_address_to_bytes (ip),
+      "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0))
+    return g_inet_socket_address_new (ip, port);
+  g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+      "remote human listen address must be a specific non-loopback numeric IP and port");
+  return NULL;
+}
+
+static gboolean
+accept_startup_certificate (GTlsConnection *connection, GTlsCertificate *peer,
+    GTlsCertificateFlags flags, GTlsCertificate *configured)
+{
+  (void) connection;
+  /* This handshake runs on a private loopback socket against the exact
+   * configured certificate. Normal clients keep their CA and name checks. */
+  return (flags & ~(G_TLS_CERTIFICATE_UNKNOWN_CA | G_TLS_CERTIFICATE_BAD_IDENTITY)) == 0
+         && g_tls_certificate_is_same (peer, configured);
+}
+
+static gpointer
+check_startup_client_handshake (gpointer data)
+{
+  return GINT_TO_POINTER (g_tls_connection_handshake (data, NULL, NULL));
+}
+
+static gboolean
+validate_remote_tls_key_pair (GTlsCertificate *certificate, GError **error)
+{
+  /* Loading PEM files checks their encoding. Some GIO backends defer proof
+   * that the private key matches the certificate until the handshake. */
+  g_autoptr (GInetAddress) ip = g_inet_address_new_loopback (G_SOCKET_FAMILY_IPV4);
+  g_autoptr (GSocketAddress) ephemeral = g_inet_socket_address_new (ip, 0);
+  g_autoptr (GSocketAddress) address = NULL;
+  g_autoptr (GSocketListener) listener = g_socket_listener_new ();
+  if (!g_socket_listener_add_address (listener, ephemeral, G_SOCKET_TYPE_STREAM,
+      G_SOCKET_PROTOCOL_TCP, NULL, &address, error))
+    return FALSE;
+
+  g_autoptr (GSocketClient) connector = g_socket_client_new ();
+  g_socket_client_set_enable_proxy (connector, FALSE);
+  g_socket_client_set_timeout (connector, 3);
+  g_autoptr (GSocketConnection) client_stream =
+      g_socket_client_connect (connector, G_SOCKET_CONNECTABLE (address), NULL, error);
+  if (client_stream == NULL)
+    return FALSE;
+  g_autoptr (GSocketConnection) server_stream =
+      g_socket_listener_accept (listener, NULL, NULL, error);
+  g_socket_listener_close (listener);
+  if (server_stream == NULL)
+    return FALSE;
+  g_socket_set_timeout (g_socket_connection_get_socket (server_stream), 3);
+  g_autoptr (GIOStream) server =
+      g_tls_server_connection_new (G_IO_STREAM (server_stream), certificate, error);
+  if (server == NULL)
+    return FALSE;
+  g_autoptr (GIOStream) client =
+      g_tls_client_connection_new (G_IO_STREAM (client_stream), NULL, error);
+  if (client == NULL)
+    return FALSE;
+  g_tls_connection_set_database (G_TLS_CONNECTION (client), NULL);
+  g_signal_connect (client, "accept-certificate",
+      G_CALLBACK (accept_startup_certificate), certificate);
+
+  GThread *worker = g_thread_new ("wyrelog-tls-key-check",
+          check_startup_client_handshake, client);
+  gboolean server_ok = g_tls_connection_handshake (G_TLS_CONNECTION (server),
+          NULL, NULL);
+  gboolean client_ok = GPOINTER_TO_INT (g_thread_join (worker));
+  if (server_ok && client_ok)
+    return TRUE;
+  g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+      "remote HTTPS server certificate and key failed a local TLS handshake");
+  return FALSE;
+}
+#endif
+
+static gboolean
+resolve_remote_human (WylDaemonOptions *opts, GError **error)
+{
+  const gchar *mode = opts->remote_human_mode;
+  gboolean tls = g_strcmp0 (mode, "tls") == 0;
+  gboolean proxy_unix = g_strcmp0 (mode, "proxy-unix") == 0;
+  gboolean proxy_mtls = g_strcmp0 (mode, "proxy-mtls") == 0;
+  gboolean dev = g_strcmp0 (mode, "dev-http") == 0;
+  if (dev && opts->production_mode) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote human dev-http is incompatible with production");
+    return FALSE;
+  }
+  gboolean has_options = opts->remote_human_listen != NULL
+      || opts->remote_human_cert != NULL || opts->remote_human_key != NULL
+      || opts->remote_human_proxy_ca != NULL || opts->remote_human_proxy_cert != NULL;
+  if (mode == NULL && !has_options)
+    return TRUE;
+  if ((!tls && !proxy_unix && !proxy_mtls && !dev)
+      || opts->remote_human_listen == NULL
+      || (opts->remote_human_cert != NULL) != (tls || proxy_mtls)
+      || (opts->remote_human_key != NULL) != (tls || proxy_mtls)
+      || (opts->remote_human_proxy_ca != NULL) != proxy_mtls
+      || (opts->remote_human_proxy_cert != NULL) != proxy_mtls) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote human ingress options do not match the selected mode");
+    return FALSE;
+  }
+#ifdef WYL_HAS_DAEMON_HTTP
+  if (proxy_unix) {
+#ifdef G_OS_UNIX
+    const gchar *path = opts->remote_human_listen;
+    g_autofree gchar *canonical = g_canonicalize_filename (path, NULL);
+    if (!g_path_is_absolute (path) || !g_str_equal (path, canonical)
+        || g_str_equal (path, "/")) {
+      g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+          "proxy-unix requires a canonical absolute socket path");
+      return FALSE;
+    }
+    opts->remote_human_mode_resolved = WYL_REMOTE_HUMAN_PROXY_UNIX;
+    return TRUE;
+#endif
+  } else {
+#if !SOUP_CHECK_VERSION(3, 2, 0)
+    if (proxy_mtls) {
+      g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+          "remote human proxy-mtls requires libsoup 3.2 or later");
+      return FALSE;
+    }
+#endif
+    g_autoptr (GSocketAddress) address =
+        remote_human_parse_address (opts->remote_human_listen, error);
+    if (address == NULL)
+      return FALSE;
+    g_autoptr (GTlsCertificate) certificate = NULL;
+    g_autoptr (GTlsDatabase) database = NULL;
+    g_autoptr (GTlsCertificate) proxy_identity = NULL;
+    if (tls || proxy_mtls) {
+      certificate = g_tls_certificate_new_from_files (opts->remote_human_cert,
+              opts->remote_human_key, error);
+      if (certificate == NULL || !validate_remote_tls_key_pair (certificate, error))
+        return FALSE;
+    }
+    if (proxy_mtls) {
+      g_autofree gchar *ca_path =
+          g_canonicalize_filename (opts->remote_human_proxy_ca, NULL);
+      database = g_tls_file_database_new (ca_path, error);
+      if (database == NULL)
+        return FALSE;
+      proxy_identity =
+          g_tls_certificate_new_from_file (opts->remote_human_proxy_cert, error);
+      if (proxy_identity == NULL)
+        return FALSE;
+    }
+    g_set_object (&opts->remote_human_address, address);
+    g_set_object (&opts->remote_human_tls, certificate);
+    g_set_object (&opts->remote_human_tls_database, database);
+    g_set_object (&opts->remote_human_proxy_identity, proxy_identity);
+    opts->remote_human_mode_resolved = dev ? WYL_REMOTE_HUMAN_DEV_HTTP
+        : proxy_mtls ? WYL_REMOTE_HUMAN_PROXY_MTLS : WYL_REMOTE_HUMAN_TLS;
+    return TRUE;
+  }
+#endif
+  g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+      "remote human ingress mode is unavailable on this build");
+  return FALSE;
 }
 
 gboolean
@@ -873,6 +1125,9 @@ wyl_daemon_options_resolve (WylDaemonOptions *opts, GError **error)
     opts->listen_port =
         opts->profile == WYL_DAEMON_PROFILE_SERVICE ? 7780 : 7779;
   }
+
+  if (!resolve_remote_human (opts, error))
+    return FALSE;
 
   if (opts->production_mode || opts->show_profile_info) {
     if (opts->policy_store_path == NULL)

@@ -38,6 +38,9 @@ typedef struct
 {
   gchar *daemon_url;
   gchar *timeout_ms_arg;
+  gchar *ca_file;
+  GTlsDatabase *tls_database;
+  gboolean allow_remote_http;
   gboolean show_version;
   gboolean readiness;
   /* Borrowed pointer to the GSettings handle opened once in main().
@@ -388,6 +391,8 @@ static void
 wyctl_options_clear (WyctlOptions *opts)
 {
   g_clear_pointer (&opts->daemon_url, g_free);
+  g_clear_pointer (&opts->ca_file, g_free);
+  g_clear_object (&opts->tls_database);
   g_clear_pointer (&opts->timeout_ms_arg, g_free);
   /* opts->settings is borrowed from main()'s GSettings owner. */
 }
@@ -1120,6 +1125,20 @@ daemon_url_is_valid (const gchar *daemon_url)
   return g_strcmp0 (scheme, "http") == 0 || g_strcmp0 (scheme, "https") == 0;
 }
 
+static wyrelog_error_t
+wyctl_new_client (const WyctlOptions *opts, const gchar *url, WylClient **client)
+{
+  if (!wyl_client_human_url_is_allowed (url, opts->allow_remote_http)) {
+    g_printerr ("wyctl: daemon URL requires HTTPS or explicit development HTTP\n");
+    return WYRELOG_E_INVALID;
+  }
+  wyrelog_error_t rc = wyl_client_new (url, client);
+  if (rc == WYRELOG_E_OK)
+    wyl_client_configure_transport (*client, opts->allow_remote_http,
+        opts->tls_database);
+  return rc;
+}
+
 /* Do not construct GIO's GNOME resolver until its schemas are reachable:
  * its instance initializer aborts before is_supported() can reject it. */
 static gboolean
@@ -1198,7 +1217,7 @@ wyctl_send_and_read_bounded (SoupSession *session, SoupMessage *msg,
 }
 
 static int
-send_status_probe (const gchar *uri, guint timeout_ms, guint *out_status,
+send_status_probe (const WyctlOptions *global_opts, const gchar *uri, guint timeout_ms, guint *out_status,
     gchar **out_body)
 {
   g_autoptr (SoupMessage) msg = soup_message_new ("GET", uri);
@@ -1210,6 +1229,9 @@ send_status_probe (const gchar *uri, guint timeout_ms, guint *out_status,
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (SoupSession) session = soup_session_new ();
+  wyl_client_apply_transport (session, uri, global_opts->allow_remote_http,
+      global_opts->tls_database);
+  soup_message_add_flags (msg, SOUP_MESSAGE_NO_REDIRECT);
   g_autoptr (GError) io_error = NULL;
   g_autoptr (GBytes) body = wyctl_send_and_read_bounded (session, msg,
           timeout_ms, &io_error);
@@ -1452,7 +1474,7 @@ run_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
       build_healthz_uri (daemon_url);
   guint status = 0;
   g_autofree gchar *body = NULL;
-  int probe_rc = send_status_probe (uri, timeout_ms, &status, &body);
+  int probe_rc = send_status_probe (global_opts, uri, timeout_ms, &status, &body);
   if (probe_rc == 2) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
@@ -1636,7 +1658,7 @@ run_auth_service_token (const WyctlOptions *global_opts, gint argc,
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK) {
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK) {
     wyctl_sensitive_text_clear (&credential_secret);
     g_printerr ("wyctl: service token exchange failed\n");
     return 1;
@@ -1711,7 +1733,7 @@ run_policy_decide_request (const WyctlOptions *global_opts,
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK ||
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK ||
       wyl_client_set_bearer_credentials (client, access_token,
       WYL_TENANT_DEFAULT) != WYRELOG_E_OK) {
     g_printerr ("wyctl: invalid policy credentials\n");
@@ -2103,7 +2125,7 @@ run_policy_permission_mutation_command (const WyctlOptions *global_opts,
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK ||
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK ||
       wyl_client_set_bearer_credentials (client, access_token,
       WYL_TENANT_DEFAULT) != WYRELOG_E_OK) {
     g_printerr ("wyctl: invalid policy credentials\n");
@@ -2230,7 +2252,7 @@ run_policy_role_mutation_command (const WyctlOptions *global_opts,
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK ||
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK ||
       wyl_client_set_bearer_credentials (client, access_token,
       WYL_TENANT_DEFAULT) != WYRELOG_E_OK) {
     g_printerr ("wyctl: invalid policy credentials\n");
@@ -2301,7 +2323,7 @@ parse_guard_options (const gchar *timestamp_arg, const gchar *loc_class,
  * datalog subcommands. All values are already resolved against
  * GSettings by the caller, so this helper does no fallback lookup. */
 static int
-create_fact_client (const gchar *daemon_url, const gchar *timeout_ms_arg,
+create_fact_client (const WyctlOptions *global_opts, const gchar *daemon_url, const gchar *timeout_ms_arg,
     const gchar *tenant, const gchar *access_token_file, WylClient **out_client)
 {
   if (out_client == NULL)
@@ -2333,7 +2355,7 @@ create_fact_client (const gchar *daemon_url, const gchar *timeout_ms_arg,
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK ||
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK ||
       wyl_client_set_bearer_credentials (client, access_token, tenant)
       != WYRELOG_E_OK) {
     g_printerr ("wyctl: invalid fact credentials\n");
@@ -2349,7 +2371,7 @@ create_fact_client (const gchar *daemon_url, const gchar *timeout_ms_arg,
  * route-specific request. Keep the target presence check here so existing CLI
  * diagnostics remain stable without binding authentication to that target. */
 static int
-create_management_client (const gchar *daemon_url,
+create_management_client (const WyctlOptions *global_opts, const gchar *daemon_url,
     const gchar *timeout_ms_arg, const gchar *target_tenant,
     const gchar *access_token_file, WylClient **out_client)
 {
@@ -2357,7 +2379,7 @@ create_management_client (const gchar *daemon_url,
     g_printerr ("wyctl: missing --tenant\n");
     return 2;
   }
-  return create_fact_client (daemon_url, timeout_ms_arg, WYL_TENANT_DEFAULT,
+  return create_fact_client (global_opts, daemon_url, timeout_ms_arg, WYL_TENANT_DEFAULT,
              access_token_file, out_client);
 }
 
@@ -2463,7 +2485,7 @@ run_graph_create (const WyctlOptions *global_opts, gint argc, gchar **argv)
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -2538,7 +2560,7 @@ run_graph_list (const WyctlOptions *global_opts, gint argc, gchar **argv)
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc == 1 ? 2 : client_rc;
@@ -2636,7 +2658,7 @@ run_graph_seal (const WyctlOptions *global_opts, gint argc, gchar **argv)
       wyctl_resolve_string_option (opts.access_token_file,
           global_opts->settings, "access-token-file");
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, opts.tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, opts.tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc == 1 ? 2 : client_rc;
@@ -2807,7 +2829,7 @@ run_fact_schema_register (const WyctlOptions *global_opts, gint argc,
     return 2;
   }
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0) {
     client_fact_columns_clear (columns, n_columns);
@@ -2902,7 +2924,7 @@ run_fact_schema_status (const WyctlOptions *global_opts, gint argc,
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -3090,7 +3112,7 @@ run_fact_mutation (const WyctlOptions *global_opts, gint argc, gchar **argv,
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -3203,7 +3225,7 @@ run_fact_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
       "  1: it is degraded or disabled, or the graph is absent or not\n"
       "     queryable.\n"
       "  2: local arguments, credentials or proxy settings are invalid, or\n"
-      "     the daemon URL is not a loopback address.\n"
+      "     the daemon transport is refused.\n"
       "  3: the daemon's answer was invalid, or it reported a status newer\n"
       "     than this wyctl knows.\n"
       "  4: the daemon denied the request by policy.\n"
@@ -3239,9 +3261,8 @@ run_fact_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
     return 2;
   }
   if (!daemon_url_is_valid (daemon_url)
-      || !wyl_client_secret_url_is_canonical_literal_loopback (daemon_url)) {
-    g_printerr ("wyctl: invalid daemon URL; fact status needs the daemon's "
-        "loopback listener\n");
+      || !wyl_client_human_url_is_allowed (daemon_url, global_opts->allow_remote_http)) {
+    g_printerr ("wyctl: invalid daemon transport for fact status\n");
     return 2;
   }
   guint timeout_ms = 0;
@@ -3270,7 +3291,7 @@ run_fact_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
   if (!wyctl_check_proxy_environment ())
     return 2;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK) {
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
   }
@@ -3387,7 +3408,7 @@ run_fact_verify (const WyctlOptions *global_opts, gint argc, gchar **argv)
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   /* create_fact_client returns 1 only for a proxy setup failure, and exit 1
    * reports a verification mismatch here. */
@@ -3595,7 +3616,7 @@ run_fact_erase (const WyctlOptions *global_opts, gint argc, gchar **argv,
       wyctl_resolve_string_option (opts.access_token_file,
           global_opts->settings, "access-token-file");
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, opts.tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, opts.tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -3743,7 +3764,7 @@ run_fact_rule_pack_register (const WyctlOptions *global_opts, gint argc,
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -3939,7 +3960,7 @@ run_fact_quota (const WyctlOptions *global_opts, gboolean configure,
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -4176,7 +4197,7 @@ run_fact_quota_operation_status (const WyctlOptions *global_opts, gint argc,
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -4247,7 +4268,7 @@ run_fact_physical_recompute (const WyctlOptions *global_opts, gint argc,
   g_autofree gchar *token = wyctl_resolve_string_option (opts.access_token_file,
           global_opts->settings, "access-token-file");
   g_autoptr (WylClient) client = NULL;
-  int exit_rc = create_fact_client (url, timeout, tenant, token, &client);
+  int exit_rc = create_fact_client (global_opts, url, timeout, tenant, token, &client);
   if (exit_rc != 0) return exit_rc;
   WylClientFactPhysicalQuotaRecomputeResult result = { 0 };
   wyrelog_error_t rc = wyl_client_fact_physical_quota_recompute (client, tenant,
@@ -4641,7 +4662,7 @@ run_fact_restore (const WyctlOptions *global_opts, const gchar *operation,
     global_opts->timeout_ms_arg, global_opts->settings, "default-timeout-ms");
   g_autofree gchar *access_token_file = wyctl_resolve_string_option (
     opts.access_token_file, global_opts->settings, "access-token-file");
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg,
           opts.tenant, access_token_file, &client);
   if (client_rc != 0) return client_rc;
   WylClientFactRestoreRequest request = {
@@ -4845,7 +4866,7 @@ run_datalog_query (const WyctlOptions *global_opts, gint argc, gchar **argv)
       opts.guard_risk_arg, &guard_timestamp, &guard_risk))
     return 2;
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_fact_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -4971,7 +4992,7 @@ run_audit_query (const WyctlOptions *global_opts, gint argc, gchar **argv)
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK ||
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK ||
       wyl_client_set_bearer_credentials (client, access_token,
       WYL_TENANT_DEFAULT) != WYRELOG_E_OK) {
     g_printerr ("wyctl: invalid audit credentials\n");
@@ -5302,7 +5323,7 @@ wyctl_mfa_json_string (const gchar *json, const gchar *name)
  * the case where the daemon may have acted without wyctl learning of it.
  */
 static int
-wyctl_mfa_online_post (const gchar *daemon_url, const gchar *path,
+wyctl_mfa_online_post (const WyctlOptions *global_opts, const gchar *daemon_url, const gchar *path,
     const gchar *access_token, const gchar *json, guint timeout_ms,
     gchar **out_body, gboolean *out_unanswered)
 {
@@ -5311,13 +5332,16 @@ wyctl_mfa_online_post (const gchar *daemon_url, const gchar *path,
   g_clear_pointer (out_body, g_free);
   *out_unanswered = FALSE;
   gint64 now = g_get_real_time () / G_USEC_PER_SEC;
-  g_autofree gchar *uri = g_strdup_printf
-        ("%s%s?tenant=%s&guard_timestamp=%" G_GINT64_FORMAT
-          "&guard_loc_class=public&guard_risk=0", daemon_url, path,
-          WYL_TENANT_DEFAULT, now);
+  g_autofree gchar *route = g_strdup_printf
+        ("%s?tenant=%s&guard_timestamp=%" G_GINT64_FORMAT
+          "&guard_loc_class=public&guard_risk=0", path, WYL_TENANT_DEFAULT, now);
+  g_autofree gchar *uri = build_daemon_path_uri (daemon_url, route);
   g_autoptr (SoupMessage) msg = soup_message_new ("POST", uri);
-  if (msg == NULL)
+  if (msg == NULL
+      || !wyl_client_human_url_is_allowed (daemon_url, global_opts->allow_remote_http)
+      || !wyl_client_url_has_same_origin (daemon_url, soup_message_get_uri (msg)))
     return 1;
+  soup_message_add_flags (msg, SOUP_MESSAGE_NO_REDIRECT);
   g_autofree gchar *authorization = g_strdup_printf ("Bearer %s",
           access_token);
   soup_message_headers_replace (soup_message_get_request_headers (msg),
@@ -5327,6 +5351,8 @@ wyctl_mfa_online_post (const gchar *daemon_url, const gchar *path,
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (SoupSession) session = soup_session_new ();
+  wyl_client_apply_transport (session, daemon_url, global_opts->allow_remote_http,
+      global_opts->tls_database);
   g_autoptr (GError) error = NULL;
   g_autoptr (GBytes) response = wyctl_send_and_read_bounded (session, msg,
           timeout_ms, &error);
@@ -5392,7 +5418,7 @@ wyctl_mfa_run_online_enroll (const WyctlOptions *global_opts,
   g_string_append_c (start_json, '}');
   g_autoptr (WyctlSensitiveChar) start_body = NULL;
   gboolean unanswered = FALSE;
-  if (wyctl_mfa_online_post (daemon_url, "/auth/mfa/enroll/start",
+  if (wyctl_mfa_online_post (global_opts, daemon_url, "/auth/mfa/enroll/start",
       access_token, start_json->str, timeout_ms, &start_body,
       &unanswered) != 0) {
     /* At most a pending challenge exists, and the daemon replaces it on
@@ -5430,7 +5456,7 @@ wyctl_mfa_run_online_enroll (const WyctlOptions *global_opts,
   g_string_append_c (confirm_json, '}');
   sodium_memzero (code_text, sizeof code_text);
   g_autoptr (WyctlSensitiveChar) confirm_body = NULL;
-  rc = wyctl_mfa_online_post (daemon_url, "/auth/mfa/enroll/confirm",
+  rc = wyctl_mfa_online_post (global_opts, daemon_url, "/auth/mfa/enroll/confirm",
           access_token, confirm_json->str, timeout_ms, &confirm_body,
           &unanswered);
   sodium_memzero (confirm_json->str, confirm_json->len);
@@ -6199,7 +6225,7 @@ run_auth_login (const WyctlOptions *global_opts, gint argc, gchar **argv)
           "default-timeout-ms");
   guint timeout_ms = 0;
   if (daemon_url == NULL || !daemon_url_is_valid (daemon_url)
-      || !wyl_client_secret_url_is_canonical_literal_loopback (daemon_url)) {
+      || !wyl_client_human_url_is_allowed (daemon_url, global_opts->allow_remote_http)) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
   }
@@ -6210,7 +6236,7 @@ run_auth_login (const WyctlOptions *global_opts, gint argc, gchar **argv)
   if (!wyctl_check_proxy_environment ())
     return 1;
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK)
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK)
     return 1;
   wyl_client_set_timeout_ms (client, timeout_ms);
   wyrelog_error_t rc = opts.skip_mfa
@@ -6297,7 +6323,7 @@ run_auth_refresh (const WyctlOptions *global_opts, gint argc, gchar **argv)
           "default-timeout-ms");
   guint timeout_ms = 0;
   if (daemon_url == NULL || !daemon_url_is_valid (daemon_url)
-      || !wyl_client_secret_url_is_canonical_literal_loopback (daemon_url)
+      || !wyl_client_human_url_is_allowed (daemon_url, global_opts->allow_remote_http)
       || !parse_timeout_ms (timeout_arg, &timeout_ms)) {
     g_printerr ("wyctl: invalid daemon URL or timeout\n");
     return 2;
@@ -6329,7 +6355,7 @@ run_auth_refresh (const WyctlOptions *global_opts, gint argc, gchar **argv)
     return 1;
   }
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK
       || (!access_missing && wyl_client_set_bearer_credentials
         (client, access, opts.tenant) != WYRELOG_E_OK)
       || wyl_client_set_refresh_token (client, refresh) != WYRELOG_E_OK) {
@@ -6434,7 +6460,7 @@ run_auth_logout (const WyctlOptions *global_opts, gint argc, gchar **argv)
   g_autofree gchar *daemon_url = wyctl_resolve_string_option
         (global_opts->daemon_url, global_opts->settings, "daemon-url");
   if (daemon_url == NULL || !daemon_url_is_valid (daemon_url)
-      || !wyl_client_secret_url_is_canonical_literal_loopback (daemon_url)) {
+      || !wyl_client_human_url_is_allowed (daemon_url, global_opts->allow_remote_http)) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
   }
@@ -6465,7 +6491,7 @@ run_auth_logout (const WyctlOptions *global_opts, gint argc, gchar **argv)
     return 1;
   }
   g_autoptr (WylClient) client = NULL;
-  if (wyl_client_new (daemon_url, &client) != WYRELOG_E_OK
+  if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK
       || wyl_client_set_bearer_credentials (client, access, opts.tenant)
       != WYRELOG_E_OK) {
     sodium_memzero (access, strlen (access));
@@ -6677,7 +6703,7 @@ run_service_credential_issue (const WyctlOptions *global_opts, gint argc,
   }
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -6788,7 +6814,7 @@ run_service_credential_rotate (const WyctlOptions *global_opts, gint argc,
   }
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -6889,7 +6915,7 @@ run_service_principal_create (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg,
           WYL_TENANT_DEFAULT, access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -6961,7 +6987,7 @@ run_service_principal_list (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg,
           WYL_TENANT_DEFAULT, access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7036,7 +7062,7 @@ run_service_principal_disable (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg,
           WYL_TENANT_DEFAULT, access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7138,7 +7164,7 @@ run_service_management_arm (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg,
           WYL_TENANT_DEFAULT, access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7254,7 +7280,7 @@ run_service_credential_list (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7339,7 +7365,7 @@ run_service_credential_revoke (const WyctlOptions *global_opts, gint argc,
   }
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7474,7 +7500,7 @@ run_service_credential_recover (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7604,7 +7630,7 @@ run_service_credential_reconcile (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7699,7 +7725,7 @@ run_service_credential_status (const WyctlOptions *global_opts, gint argc,
     return 2;
 
   g_autoptr (WylClient) client = NULL;
-  int client_rc = create_management_client (daemon_url, timeout_ms_arg, tenant,
+  int client_rc = create_management_client (global_opts, daemon_url, timeout_ms_arg, tenant,
           access_token_file, &client);
   if (client_rc != 0)
     return client_rc;
@@ -7972,7 +7998,7 @@ create_tenant_client (const WyctlOptions *global_opts,
   g_autofree gchar *access_token_file =
       wyctl_resolve_string_option (access_token_file_arg,
           global_opts->settings, "access-token-file");
-  int rc = create_fact_client (daemon_url, timeout_ms_arg, WYL_TENANT_DEFAULT,
+  int rc = create_fact_client (global_opts, daemon_url, timeout_ms_arg, WYL_TENANT_DEFAULT,
           access_token_file, out_client);
   return rc == 1 ? 2 : rc;
 }
@@ -9180,7 +9206,7 @@ run_profile_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
           "/profile/status");
   guint status = 0;
   g_autofree gchar *body = NULL;
-  int probe_rc = send_status_probe (uri, timeout_ms, &status, &body);
+  int probe_rc = send_status_probe (global_opts, uri, timeout_ms, &status, &body);
   if (probe_rc == 2) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
@@ -9283,6 +9309,10 @@ main (int argc, char **argv)
      "Daemon URL", "URL"},
     {"timeout-ms", 0, 0, G_OPTION_ARG_STRING, &opts.timeout_ms_arg,
      "Daemon probe timeout in milliseconds", "N"},
+    {"ca-file", 0, 0, G_OPTION_ARG_FILENAME, &opts.ca_file,
+     "Trust this CA bundle for Wyrelog HTTPS", "FILE"},
+    {"allow-remote-http", 0, 0, G_OPTION_ARG_NONE, &opts.allow_remote_http,
+     "Allow plaintext to the supplied development daemon URL", NULL},
     {"version", 0, 0, G_OPTION_ARG_NONE, &opts.show_version,
      "Print version and exit", NULL},
 #if defined (WYL_ENABLE_FAULT_INJECTION) && !defined (G_OS_WIN32)
@@ -9323,6 +9353,19 @@ main (int argc, char **argv)
   if (!g_option_context_parse (context, &argc, &argv, &error)) {
     g_printerr ("wyctl: %s\n", error->message);
     return 2;
+  }
+
+  if (opts.allow_remote_http && opts.daemon_url == NULL) {
+    g_printerr ("wyctl: --allow-remote-http requires an explicit --daemon-url\n");
+    return 2;
+  }
+  if (opts.ca_file != NULL) {
+    g_autofree gchar *ca_path = g_canonicalize_filename (opts.ca_file, NULL);
+    opts.tls_database = g_tls_file_database_new (ca_path, &error);
+    if (opts.tls_database == NULL) {
+      g_printerr ("wyctl: cannot load HTTPS CA: %s\n", error->message);
+      return 2;
+    }
   }
 
   /* Open the GSettings handle once and thread it into every

@@ -16,6 +16,7 @@
 
 #include "daemon/auth-registry-private.h"
 #include "daemon/http-guards-private.h"
+#include "daemon/http-ingress-private.h"
 #include "daemon/http-body-limit-private.h"
 #include "daemon/service-credential-handoff-private.h"
 #include "daemon/delta.h"
@@ -303,6 +304,7 @@ typedef enum
 {
   WYL_DAEMON_BEARER_ADMIT_PRINCIPALS = 0,
   WYL_DAEMON_BEARER_ADMIT_DATA_CREDENTIAL,
+  WYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN,
 } WylDaemonBearerAdmission;
 
 typedef struct _WylHumanRefreshResult
@@ -6789,6 +6791,11 @@ resolve_bearer_session (SoupServer *server, WylDaemonHttpContext *ctx,
   rc = wyl_jwt_parse_access_claims_json (payload, &claims);
   if (rc != WYRELOG_E_OK)
     return WYRELOG_E_POLICY;
+  if (admission == WYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN
+      && claims.auth_method != NULL) {
+    wyl_jwt_access_claims_clear (&claims);
+    return WYRELOG_E_POLICY;
+  }
   if (g_strcmp0 (claims.auth_method, "service_credential") == 0) {
     WylServiceAuthReadLease *lease = NULL;
     WylServiceAuthReservation reservation = { 0 };
@@ -7019,7 +7026,9 @@ resolve_bearer_session (SoupServer *server, WylDaemonHttpContext *ctx,
 
   g_autoptr (WylSession) session =
       wyl_daemon_http_ref_session_by_id (server, claims.session_id);
-  if (session == NULL) {
+  if (session == NULL
+      || (admission == WYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN
+      && !wyl_session_is_mfa_assured_private (session))) {
     wyl_jwt_access_claims_clear (&claims);
     return WYRELOG_E_POLICY;
   }
@@ -20575,6 +20584,11 @@ login_handler (SoupServer *server, SoupServerMessage *msg, const char *path,
       return;
     }
   }
+  if (skip_mfa_requested
+      && !wyl_daemon_http_message_has_actual_loopback_transport (msg)) {
+    set_json_error (msg, 403, "login_denied");
+    return;
+  }
   WylHandle *handle = ctx->handle;
   g_autoptr (wyl_login_req_t) login = wyl_login_req_new ();
   wyl_login_req_set_username (login, username);
@@ -21383,7 +21397,9 @@ refresh_handler (SoupServer *server, SoupServerMessage *msg, const char *path,
 
   g_autoptr (WylSession) session = wyl_daemon_http_ref_session_by_id (server,
           session_id);
-  if (!human_session_matches (ctx, session, session_id, subject, tenant)) {
+  if (!human_session_matches (ctx, session, session_id, subject, tenant)
+      || (!wyl_daemon_http_message_has_actual_loopback_transport (msg)
+      && !wyl_session_is_mfa_assured_private (session))) {
     set_json_error (msg, 401, "refresh_auth_required");
     return;
   }
@@ -22486,6 +22502,129 @@ service_management_authority_arm_handler (SoupServer *server,
   set_json_ok (msg);
 }
 
+typedef enum
+{
+  WYL_REMOTE_ROUTE_DENIED,
+  WYL_REMOTE_ROUTE_PUBLIC,
+  WYL_REMOTE_ROUTE_BEARER,
+} WylRemoteRoute;
+
+static WylRemoteRoute
+remote_human_route (const gchar *method, const gchar *path)
+{
+  static const gchar *public_get[] = { "/healthz", "/readyz", "/profile/status" };
+  static const gchar *public_post[] = {
+    "/auth/login", "/auth/mfa/verify", "/auth/refresh",
+  };
+  static const gchar *bearer_get[] = {
+    "/users", "/tenants", "/tenants/show", "/graphs", "/facts/status",
+    "/facts/schema/status",
+  };
+  static const gchar *bearer_post[] = {
+    "/auth/logout", "/auth/mfa/enroll/start", "/auth/mfa/enroll/confirm",
+    "/users", "/tenants/create", "/tenants/seal",
+    "/graphs/create", "/graphs/seal", "/facts/schema/register",
+    "/facts/rule-pack/register", "/decide", "/policy/permissions/grant",
+    "/policy/permissions/transition", "/policy/permissions/revoke",
+    "/policy/roles/grant", "/policy/roles/revoke",
+  };
+
+  if (path == NULL)
+    return WYL_REMOTE_ROUTE_DENIED;
+  if (g_strcmp0 (method, "GET") == 0) {
+    for (gsize i = 0; i < G_N_ELEMENTS (public_get); i++)
+      if (g_str_equal (path, public_get[i]))
+        return WYL_REMOTE_ROUTE_PUBLIC;
+    for (gsize i = 0; i < G_N_ELEMENTS (bearer_get); i++)
+      if (g_str_equal (path, bearer_get[i]))
+        return WYL_REMOTE_ROUTE_BEARER;
+  }
+  if (g_strcmp0 (method, "POST") != 0)
+    return WYL_REMOTE_ROUTE_DENIED;
+  for (gsize i = 0; i < G_N_ELEMENTS (public_post); i++)
+    if (g_str_equal (path, public_post[i]))
+      return WYL_REMOTE_ROUTE_PUBLIC;
+  for (gsize i = 0; i < G_N_ELEMENTS (bearer_post); i++)
+    if (g_str_equal (path, bearer_post[i]))
+      return WYL_REMOTE_ROUTE_BEARER;
+
+  if (g_str_has_prefix (path, "/users/")) {
+    const gchar *subject = path + strlen ("/users/");
+    const gchar *action = strchr (subject, '/');
+    if (action != NULL && action != subject
+        && (g_str_equal (action, "/delete-preview") || g_str_equal (action, "/delete")))
+      return WYL_REMOTE_ROUTE_BEARER;
+  }
+#ifdef WYL_HAS_FACT_STORE
+  g_autofree gchar *tenant = NULL;
+  g_autofree gchar *graph = NULL;
+  g_autofree gchar *relation = NULL;
+  fact_http_op_t op;
+  if (parse_datalog_query_path (path, &tenant, &graph)
+      && wyl_policy_store_tenant_id_is_valid (tenant)
+      && fact_http_customer_name_is_valid (graph))
+    return WYL_REMOTE_ROUTE_BEARER;
+  g_clear_pointer (&tenant, g_free);
+  g_clear_pointer (&graph, g_free);
+  if (!g_str_has_prefix (path, "/facts/restore/")
+      && parse_fact_op_path (path, &tenant, &graph, &relation, &op)
+      && op == FACT_HTTP_OP_APPEND && wyl_policy_store_tenant_id_is_valid (tenant)
+      && fact_http_customer_name_is_valid (graph)
+      && fact_http_customer_name_is_valid (relation))
+    return WYL_REMOTE_ROUTE_BEARER;
+#endif
+  return WYL_REMOTE_ROUTE_DENIED;
+}
+
+static void
+remote_human_headers (SoupServerMessage *msg, SoupServer *server)
+{
+  if (soup_server_message_get_status (msg) != 0
+      || wyl_daemon_http_message_has_actual_loopback_transport (msg))
+    return;
+  if (!wyl_daemon_http_is_remote_human_transport (server, msg)) {
+    set_json_error (msg, 403, "remote_transport_denied");
+    return;
+  }
+
+  GUri *uri = soup_server_message_get_uri (msg);
+  const gchar *encoded_query = g_uri_get_query (uri);
+  g_autoptr (GHashTable) query = encoded_query != NULL
+      ? soup_form_decode (encoded_query) : NULL;
+  if (query != NULL && (g_hash_table_contains (query, "session_token")
+      || g_hash_table_contains (query, "refresh_token")
+      || g_hash_table_contains (query, "skip_mfa"))) {
+    set_json_error (msg, 403, "remote_auth_parameters_denied");
+    return;
+  }
+
+  WylRemoteRoute route = remote_human_route (soup_server_message_get_method (msg),
+          g_uri_get_path (uri));
+  if (route == WYL_REMOTE_ROUTE_DENIED) {
+    set_json_error (msg, 404, "not_found");
+  } else if (route == WYL_REMOTE_ROUTE_BEARER) {
+    g_auto (WylDaemonAuthContext) auth = { 0 };
+    const gchar *tenant_error = NULL;
+    const gchar *token = lookup_bearer_token (msg);
+    if (resolve_bearer_session (server, wyl_daemon_http_get_context (server),
+        token, &auth, &tenant_error, WYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN,
+        FALSE) != WYRELOG_E_OK) {
+      set_auth_failure_error (msg, tenant_error, "remote_human_auth_required");
+      attach_bearer_challenge (msg, token != NULL ? "invalid_token" : NULL);
+    }
+  }
+}
+
+static void
+remote_human_request_started (SoupServer *server, SoupServerMessage *msg,
+    gpointer unused)
+{
+  (void) unused;
+  wyl_daemon_http_prepare_remote_human_handshake (server, msg);
+  g_signal_connect_object (msg, "got-headers", G_CALLBACK (remote_human_headers),
+      server, 0);
+}
+
 SoupServer *
 wyl_daemon_start_http_server_with_runtime (const WylDaemonOptions *opts,
     WylHandle *handle, WylDaemonRuntime *runtime, GError **error)
@@ -22627,11 +22766,16 @@ wyl_daemon_start_http_server_with_runtime (const WylDaemonOptions *opts,
   wyl_daemon_http_add_exact_handler (server, "/auth/service-token",
       service_token_exchange_http_handler, ctx, NULL);
 #endif
-  if (!soup_server_listen_local (server, (guint) opts->listen_port, 0, error)) {
+  if (!soup_server_listen_local (server, (guint) opts->listen_port, 0, error)
+      || !wyl_daemon_http_listen_remote_human (server, opts, error)) {
+    soup_server_disconnect (server);
     g_object_unref (server);
     return NULL;
   }
 
+  if (opts->remote_human_mode_resolved != WYL_REMOTE_HUMAN_DISABLED)
+    g_signal_connect (server, "request-started",
+        G_CALLBACK (remote_human_request_started), NULL);
   return server;
 }
 

@@ -1,0 +1,255 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#if defined(__unix__) || defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "daemon/http-ingress-private.h"
+
+typedef struct
+{
+  WylRemoteHumanMode mode;
+  GSocketAddress *address;
+  gchar *socket_path;
+  GTlsCertificate *proxy_identity;
+} WylRemoteHumanIngress;
+
+static void
+remote_human_ingress_free (gpointer data)
+{
+  WylRemoteHumanIngress *ingress = data;
+  g_clear_object (&ingress->address);
+  g_clear_object (&ingress->proxy_identity);
+  g_free (ingress->socket_path);
+  g_free (ingress);
+}
+
+#ifdef G_OS_UNIX
+#include <errno.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct
+{
+  gchar *path;
+  dev_t device;
+  ino_t inode;
+} WylProxySocket;
+
+static void
+proxy_socket_free (gpointer data)
+{
+  WylProxySocket *socket = data;
+  struct stat st;
+  if (g_lstat (socket->path, &st) == 0 && S_ISSOCK (st.st_mode)
+      && st.st_dev == socket->device && st.st_ino == socket->inode)
+    g_unlink (socket->path);
+  g_free (socket->path);
+  g_free (socket);
+}
+
+static gboolean
+proxy_socket_ancestors_are_safe (const gchar *directory)
+{
+  g_autofree gchar *path = g_path_get_dirname (directory);
+  for (;;) {
+    struct stat st;
+    if (g_lstat (path, &st) != 0 || !S_ISDIR (st.st_mode)
+        || (st.st_uid != 0 && st.st_uid != geteuid ())
+        || ((st.st_mode & 0022) != 0
+        && !(st.st_uid == 0 && (st.st_mode & 01000) != 0)))
+      return FALSE;
+    if (g_str_equal (path, "/"))
+      return TRUE;
+    gchar *parent = g_path_get_dirname (path);
+    g_free (path);
+    path = parent;
+  }
+}
+
+static gboolean
+listen_proxy_socket (SoupServer *server, const gchar *path, GError **error)
+{
+  g_autofree gchar *directory = g_path_get_dirname (path);
+  struct stat parent;
+  if (g_lstat (directory, &parent) != 0 || !S_ISDIR (parent.st_mode)
+      || parent.st_uid != geteuid () || (parent.st_mode & 0027) != 0
+      || !proxy_socket_ancestors_are_safe (directory)) {
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+        "proxy socket directory must be owned by the daemon and accessible "
+        "only to the daemon and its proxy group (mode 0700 or 0750), "
+        "under trusted directories");
+    return FALSE;
+  }
+
+  g_autoptr (GSocketAddress) address = g_unix_socket_address_new (path);
+  g_autoptr (GSocket) socket = g_socket_new (G_SOCKET_FAMILY_UNIX,
+          G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, error);
+  if (socket == NULL || !g_socket_bind (socket, address, FALSE, error))
+    return FALSE;
+
+  struct stat st;
+  if (g_lstat (path, &st) != 0 || !S_ISSOCK (st.st_mode)
+      || st.st_uid != geteuid ()) {
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+        "could not verify the bound proxy socket");
+    return FALSE;
+  }
+  WylProxySocket *bound = g_new0 (WylProxySocket, 1);
+  bound->path = g_strdup (path);
+  bound->device = st.st_dev;
+  bound->inode = st.st_ino;
+  g_object_set_data_full (G_OBJECT (server), "wyl-remote-proxy-socket",
+      bound, proxy_socket_free);
+
+  if ((st.st_gid != parent.st_gid && chown (path, -1, parent.st_gid) != 0)
+      || g_chmod (path, 0660) != 0) {
+    int saved = errno;
+    g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (saved),
+        "could not set proxy socket permissions: %s", g_strerror (saved));
+    return FALSE;
+  }
+  return g_socket_listen (socket, error)
+         && soup_server_listen_socket (server, socket, 0, error);
+}
+#endif
+
+gboolean
+wyl_daemon_http_listen_remote_human (SoupServer *server,
+    const WylDaemonOptions *opts, GError **error)
+{
+  if (opts->remote_human_mode_resolved == WYL_REMOTE_HUMAN_DISABLED)
+    return TRUE;
+
+  gboolean listening = FALSE;
+  switch (opts->remote_human_mode_resolved) {
+    case WYL_REMOTE_HUMAN_PROXY_UNIX:
+#ifdef G_OS_UNIX
+      listening = listen_proxy_socket (server, opts->remote_human_listen, error);
+#else
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+          "proxy-unix requires Unix-domain socket support");
+#endif
+      break;
+    case WYL_REMOTE_HUMAN_PROXY_MTLS:
+#if SOUP_CHECK_VERSION(3, 2, 0)
+      soup_server_set_tls_database (server, opts->remote_human_tls_database);
+      soup_server_set_tls_auth_mode (server, G_TLS_AUTHENTICATION_REQUIRED);
+#else
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+          "proxy-mtls requires libsoup 3.2 or later");
+      return FALSE;
+#endif
+      G_GNUC_FALLTHROUGH;
+    case WYL_REMOTE_HUMAN_TLS:
+      soup_server_set_tls_certificate (server, opts->remote_human_tls);
+      listening = soup_server_listen (server, opts->remote_human_address,
+              SOUP_SERVER_LISTEN_HTTPS, error);
+      break;
+    case WYL_REMOTE_HUMAN_DEV_HTTP:
+      if (opts->production_mode) {
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+            "remote human dev-http is incompatible with production");
+        return FALSE;
+      }
+      listening = soup_server_listen (server, opts->remote_human_address, 0, error);
+      break;
+    case WYL_REMOTE_HUMAN_DISABLED:
+      g_assert_not_reached ();
+  }
+  if (!listening)
+    return FALSE;
+  WylRemoteHumanIngress *ingress = g_new0 (WylRemoteHumanIngress, 1);
+  ingress->mode = opts->remote_human_mode_resolved;
+  ingress->address = opts->remote_human_address != NULL
+      ? g_object_ref (opts->remote_human_address) : NULL;
+  ingress->socket_path = g_strdup (opts->remote_human_listen);
+  ingress->proxy_identity = opts->remote_human_proxy_identity != NULL
+      ? g_object_ref (opts->remote_human_proxy_identity) : NULL;
+  g_object_set_data_full (G_OBJECT (server), "wyl-remote-human-ingress",
+      ingress, remote_human_ingress_free);
+  return TRUE;
+}
+
+static gboolean
+matches_remote_address (GSocketAddress *local, GSocketAddress *configured)
+{
+  if (!G_IS_INET_SOCKET_ADDRESS (local) || !G_IS_INET_SOCKET_ADDRESS (configured))
+    return FALSE;
+  GInetSocketAddress *local_inet = G_INET_SOCKET_ADDRESS (local);
+  GInetSocketAddress *bind_inet = G_INET_SOCKET_ADDRESS (configured);
+  return g_inet_socket_address_get_port (local_inet)
+         == g_inet_socket_address_get_port (bind_inet)
+         && g_inet_address_equal (g_inet_socket_address_get_address (local_inet),
+             g_inet_socket_address_get_address (bind_inet));
+}
+
+#if SOUP_CHECK_VERSION(3, 2, 0)
+static gboolean
+proxy_accept_certificate (SoupServerMessage *msg, GTlsCertificate *peer,
+    GTlsCertificateFlags errors, GTlsCertificate *identity)
+{
+  (void) msg;
+  /* GIO prompts the server to accept client certificates even with a clean
+   * chain. Require validation by the configured CA and the expected leaf. */
+  return errors == 0 && g_tls_certificate_is_same (peer, identity);
+}
+#endif
+
+void
+wyl_daemon_http_prepare_remote_human_handshake (SoupServer *server,
+    SoupServerMessage *msg)
+{
+#if SOUP_CHECK_VERSION(3, 2, 0)
+  const WylRemoteHumanIngress *ingress =
+      g_object_get_data (G_OBJECT (server), "wyl-remote-human-ingress");
+  if (ingress != NULL && ingress->mode == WYL_REMOTE_HUMAN_PROXY_MTLS)
+    g_signal_connect_object (msg, "accept-certificate",
+        G_CALLBACK (proxy_accept_certificate), ingress->proxy_identity, 0);
+#else
+  (void) server;
+  (void) msg;
+#endif
+}
+
+gboolean
+wyl_daemon_http_is_remote_human_transport (SoupServer *server,
+    SoupServerMessage *msg)
+{
+  const WylRemoteHumanIngress *ingress =
+      g_object_get_data (G_OBJECT (server), "wyl-remote-human-ingress");
+  if (ingress == NULL)
+    return FALSE;
+
+  GSocketAddress *local = soup_server_message_get_local_address (msg);
+  if (ingress->mode == WYL_REMOTE_HUMAN_PROXY_UNIX) {
+#ifdef G_OS_UNIX
+    if (!G_IS_UNIX_SOCKET_ADDRESS (local)
+        || g_strcmp0 (g_unix_socket_address_get_path (G_UNIX_SOCKET_ADDRESS (local)),
+        ingress->socket_path) != 0)
+      return FALSE;
+#else
+    return FALSE;
+#endif
+  } else {
+    if (!matches_remote_address (local, ingress->address))
+      return FALSE;
+    if (ingress->mode == WYL_REMOTE_HUMAN_DEV_HTTP
+        || ingress->mode == WYL_REMOTE_HUMAN_TLS)
+      return TRUE;
+    if (ingress->mode != WYL_REMOTE_HUMAN_PROXY_MTLS)
+      return FALSE;
+#if SOUP_CHECK_VERSION(3, 2, 0)
+    GTlsCertificate *peer = soup_server_message_get_tls_peer_certificate (msg);
+    if (peer == NULL || soup_server_message_get_tls_peer_certificate_errors (msg) != 0
+        || !g_tls_certificate_is_same (peer, ingress->proxy_identity))
+      return FALSE;
+#else
+    return FALSE;
+#endif
+  }
+
+  /* get_list joins duplicate headers, so only one exact assertion can pass. */
+  SoupMessageHeaders *headers = soup_server_message_get_request_headers (msg);
+  return g_strcmp0 (soup_message_headers_get_list (headers,
+             "X-Forwarded-Proto"), "https") == 0;
+}

@@ -916,6 +916,118 @@ displayed URI directly. If stdout must be captured for tooling, treat
 the captured file as a sealed secret with the same handling as the
 KeyProvider key file.
 
+### Remote human login with wyctl
+
+The packaged daemon serves the loopback listener by default. To connect from
+another machine, opt in to one remote human ingress mode on the target
+instance. Human sessions on that ingress require verified MFA and use the
+existing tenant and role policy. Enroll the bootstrap administrator locally
+before the first remote login. The local listener continues to handle
+bootstrap, service credentials and internal profile events.
+
+**Direct HTTPS.** Add these settings to the daemon's `[daemon]` section. Use a
+specific non-loopback address and a certificate whose SAN matches the name or
+IP users pass to `wyctl`. Give the daemon read access to the TLS files and keep
+the private key readable only by its owner or designated group.
+
+```ini
+[daemon]
+production = true
+remote_human_mode = tls
+remote_human_listen = 10.20.30.40:8443
+remote_human_cert = /etc/wyrelog/tls/server.pem
+remote_human_key = /etc/wyrelog/tls/server-key.pem
+```
+
+**Reverse proxy on the same host.** Use `remote_human_mode = proxy-unix` and
+`remote_human_listen = /run/wyrelog-proxy/human.sock`. Create the socket's
+parent directory owned by the daemon user with mode `0750` and a group
+dedicated to the proxy. Use a path under daemon- or root-owned directories
+with no symlink components. The daemon creates the socket with mode `0660`.
+With the packaged systemd unit, provision the directory at boot and add it to
+the unit's writable paths. For example, create a dedicated `wyrelog-proxy`
+group, grant the NGINX worker user membership, and install the following entry
+in `/etc/tmpfiles.d/wyrelog-proxy.conf`:
+
+```text
+d /run/wyrelog-proxy 0750 wyrelog wyrelog-proxy -
+```
+
+Create the directory with `systemd-tmpfiles --create` and add this service
+drop-in to the target Wyrelog instance before restarting it.
+
+```ini
+[Service]
+ReadWritePaths=/run/wyrelog-proxy
+SupplementaryGroups=wyrelog-proxy
+```
+
+Keep the socket path dedicated to this instance. If a crash leaves a stale
+socket, verify the daemon is stopped before removing it.
+
+This example NGINX virtual host serves the Wyrelog API on HTTPS. Keep the API
+out of any plaintext virtual host. The proxy sets the HTTPS assertion on
+requests from this virtual host and replaces any copy supplied by the client.
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name wyrelog.example;
+    ssl_certificate /etc/nginx/tls/wyrelog.pem;
+    ssl_certificate_key /etc/nginx/tls/wyrelog-key.pem;
+
+    location / {
+        proxy_pass http://unix:/run/wyrelog-proxy/human.sock:;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+```
+
+**Reverse proxy on another host.** Use `remote_human_mode = proxy-mtls`,
+`remote_human_listen` set to the backend's private IP and port, and the same
+server certificate and key fields as for direct HTTPS. Set
+`remote_human_proxy_ca` to the CA bundle for the proxy's client certificate and
+`remote_human_proxy_cert` to that proxy's authorized leaf certificate. The
+daemon checks both the chain and the exact leaf. This mode requires libsoup
+3.2 or later. In the HTTPS virtual host above, use this location block. The
+backend certificate SAN must include `wyrelog-backend.example`.
+
+```nginx
+location / {
+    proxy_pass https://10.20.30.40:8443;
+    proxy_ssl_server_name on;
+    proxy_ssl_name wyrelog-backend.example;
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/nginx/tls/backend-ca.pem;
+    proxy_ssl_certificate /etc/nginx/tls/proxy-client.pem;
+    proxy_ssl_certificate_key /etc/nginx/tls/proxy-client-key.pem;
+    proxy_set_header X-Forwarded-Proto https;
+}
+```
+
+For either HTTPS topology, use the public endpoint URL from the client host.
+Where the CA is already trusted by the operating system, omit `--ca-file`.
+The command prompts for the subject's TOTP code.
+
+```sh
+wyctl --daemon-url https://wyrelog.example --ca-file /path/to/ca.pem \
+  auth login --subject admin --tenant __wr_default \
+  --token-output admin.access --refresh-token-output admin.refresh
+wyctl --daemon-url https://wyrelog.example --ca-file /path/to/ca.pem \
+  user list --access-token-file admin.access \
+  --guard-timestamp "$(date +%s)" --guard-loc-class trusted --guard-risk 0
+wyctl --daemon-url https://wyrelog.example --ca-file /path/to/ca.pem \
+  auth logout --tenant __wr_default --token-file admin.access \
+  --refresh-token-file admin.refresh
+```
+
+**Isolated HTTP development.** Configure `remote_human_mode = dev-http` and
+`remote_human_listen` on a private test interface reachable only by the test
+client. Use disposable accounts, MFA seeds and tokens. Every authenticated
+`wyctl` invocation must specify both `--daemon-url http://HOST:PORT` and
+`--allow-remote-http`. The daemon refuses to start in this mode when production
+is enabled.
+
 ### otpauth URI Compatibility
 
 The emitted URI follows the Google Authenticator key-URI format:
@@ -4098,6 +4210,12 @@ bootstrap_admin_allow_skip_mfa = false
 | `event_spool_dir` | string | `--event-spool-dir` | Service-profile disk spool directory. |
 | `system_url` | string | `--system-url` | System-profile daemon URL the service-profile daemon forwards events to. |
 | `listen_port` | int | `--listen-port` | HTTP listen port. `0` selects an ephemeral port (used by integration tests). |
+| `remote_human_mode` | string | `--remote-human-mode` | Optional remote human ingress. Values are `tls`, `proxy-unix`, `proxy-mtls`, and `dev-http`. |
+| `remote_human_listen` | string | `--remote-human-listen` | A numeric non-loopback IP and port (bracket IPv6 addresses) or the absolute pathname for `proxy-unix`. |
+| `remote_human_cert` | path | `--remote-human-cert` | HTTPS server certificate chain for `tls` or `proxy-mtls`. |
+| `remote_human_key` | path | `--remote-human-key` | HTTPS server private key for `tls` or `proxy-mtls`. |
+| `remote_human_proxy_ca` | path | `--remote-human-proxy-ca` | CA bundle used to verify the proxy in `proxy-mtls` mode. |
+| `remote_human_proxy_cert` | path | `--remote-human-proxy-cert` | The authorized proxy's leaf certificate in `proxy-mtls` mode. |
 | `event_queue_limit` | int | `--event-queue-limit` | Maximum pending service-profile spool files. |
 | `production` | bool | `--production` | Enables the fail-closed production startup gates. CLI and conf are OR-combined; see "Production Mode Precedence". |
 | `bootstrap_admin_subject` | string | `--bootstrap-admin-subject` | Grants the `wr.system_admin` role to this subject on a fresh policy store. One-shot bootstrap aid. |
