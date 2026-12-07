@@ -15,7 +15,7 @@ template_dir=/usr/share/wyrelog/access
 policy_db=/var/lib/wyrelog/system/policy.sqlite
 policy_keyprovider=systemd-creds:wyrelog-system-policy-key
 audit_db=/var/log/wyrelog/system/audit.duckdb
-listen_port=8765
+listen_port=7779
 
 # DELETE AFTER FIRST SUCCESSFUL BOOT.
 # wyrelogd will WARN on every --profile-info while either of these

@@ -15,10 +15,10 @@ template_dir=/usr/share/wyrelog/access
 policy_db=/var/lib/wyrelog/service/policy.sqlite
 policy_keyprovider=systemd-creds:wyrelog-service-policy-key
 audit_db=/var/log/wyrelog/service/audit.duckdb
-system_url=http://127.0.0.1:8765
+system_url=http://127.0.0.1:7779
 event_spool_dir=/var/lib/wyrelog/service/event-spool
 event_queue_limit=1024
-listen_port=8766
+listen_port=7780
 
 # DELETE AFTER FIRST SUCCESSFUL BOOT.
 # wyrelogd will WARN on every --profile-info while either of these

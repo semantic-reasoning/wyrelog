@@ -43,7 +43,8 @@ early HTTP response should use `Expect: 100-continue` and wait before uploading.
 - Service audit store: `/var/log/wyrelog/service/audit.duckdb`
 - Service Datalog fact root: `/var/lib/wyrelog/service/facts`
 - Runtime directory: `/run/wyrelog`
-- HTTP listen port: `127.0.0.1:8765` unless overridden by the service file
+- HTTP listeners: system on `127.0.0.1:7779` and service on
+  `127.0.0.1:7780` by default
 - Production log policy: compile release builds with
   `-Dwyrelog_log_max_level=warn`; packaged runtime defaults set
   `WYL_LOG=warn`
@@ -138,8 +139,12 @@ use [Migration Recipe](#migration-recipe) and preserve existing keys and setting
 
    If either destination already exists, stop and follow the migration recipe.
    Review both files before starting either unit. Keep their profiles, stores,
-   credentials, and listener ports separate: system uses port 8765 and service
-   uses port 8766.
+   credentials, and listener ports separate: system uses port 7779 and service
+   uses port 7780.
+
+   Existing configurations keep their explicit `listen_port` values.
+   To adopt the defaults, update both listener ports and set the service
+   profile's `system_url` to `http://127.0.0.1:7779`.
 
 3. Create a distinct production KeyProvider root for each profile. This
    refuses to replace an existing key. The units pass the files through
@@ -182,10 +187,10 @@ PY_KEYS
    systemctl daemon-reload
    systemctl disable --now wyrelog.service
    systemctl enable --now wyrelog-system.service wyrelog-service.service
-   wyctl --daemon-url http://127.0.0.1:8765 status
-   wyctl --daemon-url http://127.0.0.1:8765 status --readiness
-   wyctl --daemon-url http://127.0.0.1:8766 status
-   wyctl --daemon-url http://127.0.0.1:8766 status --readiness
+   wyctl --daemon-url http://127.0.0.1:7779 status
+   wyctl --daemon-url http://127.0.0.1:7779 status --readiness
+   wyctl --daemon-url http://127.0.0.1:7780 status
+   wyctl --daemon-url http://127.0.0.1:7780 status --readiness
    ```
 
 ## First-run Administrator Bootstrap
@@ -238,7 +243,7 @@ Apply and verify:
 systemctl daemon-reload
 systemctl restart wyrelog-system.service
 journalctl -u wyrelog-system.service -n 50
-wyctl --daemon-url http://127.0.0.1:8765 audit query \
+wyctl --daemon-url http://127.0.0.1:7779 audit query \
   --filter 'action=bootstrap_admin_apply' \
   --access-token-file /run/wyrelog/auditor.token \
   --guard-timestamp "$(date +%s)" \
@@ -273,7 +278,7 @@ import sys
 import urllib.request
 
 token_path = sys.argv[1]
-url = ("http://127.0.0.1:8765/auth/login?username=alice"
+url = ("http://127.0.0.1:7779/auth/login?username=alice"
        "&tenant=__wr_default&skip_mfa=true")
 request = urllib.request.Request(url, method="POST")
 with urllib.request.urlopen(request) as response:
@@ -309,7 +314,7 @@ After the daemon starts, obtain the temporary bootstrap token and protect its
 file before writing the secret:
 
 ```powershell
-$loginUrl = "http://127.0.0.1:8765/auth/login?username=alice&tenant=__wr_default&skip_mfa=true"
+$loginUrl = "http://127.0.0.1:7779/auth/login?username=alice&tenant=__wr_default&skip_mfa=true"
 $login = Invoke-RestMethod -Method Post -Uri $loginUrl
 $tokenPath = "C:\ProgramData\Wyrelog\bootstrap.token"
 New-Item -ItemType File -Path $tokenPath | Out-Null
@@ -332,7 +337,7 @@ described under [Day-2 Operations](#day-2-operations),
 verify through `wyctl.exe` with the auditor's token (not the system operator's):
 
 ```powershell
-wyctl.exe --daemon-url http://127.0.0.1:8765 audit query `
+wyctl.exe --daemon-url http://127.0.0.1:7779 audit query `
   --filter "action=bootstrap_admin_apply" `
   --access-token-file "C:\ProgramData\Wyrelog\auditor.token" `
   --guard-timestamp "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" `
@@ -382,7 +387,7 @@ itself lives at `login`. The bypass cannot be granted again after bootstrap; a
 grant at `login` is refused with `policy_denied`.
 
 ```sh
-wyctl --daemon-url http://127.0.0.1:8765 policy permission-revoke \
+wyctl --daemon-url http://127.0.0.1:7779 policy permission-revoke \
     --subject <bootstrap-subject> \
     --perm wr.login.skip_mfa \
     --scope login \
@@ -396,7 +401,7 @@ Verify the revoke landed by inspecting the audit trail or the
 decision-trace tool:
 
 ```sh
-wyctl --daemon-url http://127.0.0.1:8765 audit query \
+wyctl --daemon-url http://127.0.0.1:7779 audit query \
   --filter 'action=permission_revoke' --limit 10 \
   --access-token-file /run/wyrelog/auditor.token \
   --guard-timestamp "$(date +%s)" \
@@ -510,7 +515,7 @@ bootstrap auto-revoke branch is skipped silently for subjects that do not
 hold `wr.login.skip_mfa`:
 
 ```sh
-wyctl --daemon-url http://127.0.0.1:8765 mfa enroll \
+wyctl --daemon-url http://127.0.0.1:7779 mfa enroll \
   --subject bob \
   --access-token-file /run/wyrelog/admin.token
 ```
@@ -544,7 +549,7 @@ away. Run every step with an MFA-assured administrator token.
    means a later re-grant stays dormant until it is armed again:
 
    ```sh
-   wyctl --daemon-url http://127.0.0.1:8765 policy permission-transition \
+   wyctl --daemon-url http://127.0.0.1:7779 policy permission-transition \
      --subject bob --perm wr.datalog.query --scope acme --event revoke \
      --access-token-file /run/wyrelog/admin.token \
      --guard-timestamp "$(date +%s)" \
@@ -563,12 +568,12 @@ away. Run every step with an MFA-assured administrator token.
    MFA bypass"):
 
    ```sh
-   wyctl --daemon-url http://127.0.0.1:8765 policy role-revoke \
+   wyctl --daemon-url http://127.0.0.1:7779 policy role-revoke \
      --subject bob --role wr.viewer --scope acme \
      --access-token-file /run/wyrelog/admin.token \
      --guard-timestamp "$(date +%s)" \
      --guard-loc-class trusted --guard-risk 29
-   wyctl --daemon-url http://127.0.0.1:8765 policy permission-revoke \
+   wyctl --daemon-url http://127.0.0.1:7779 policy permission-revoke \
      --subject bob --perm wr.datalog.query --scope acme \
      --access-token-file /run/wyrelog/admin.token \
      --guard-timestamp "$(date +%s)" \
@@ -1578,7 +1583,7 @@ The commands below show a complete local product flow on the default tenant.
 Replace `alice` and the paths for your deployment.
 
 ```sh
-BASE_URL=http://127.0.0.1:8765
+BASE_URL=http://127.0.0.1:7779
 TOKEN=/run/wyrelog/operator.token
 REFRESH_TOKEN=/run/wyrelog/operator.refresh
 TENANT=__wr_default
@@ -1593,7 +1598,7 @@ wyrelogd --production \
   --fact-root /var/lib/wyrelog/system/facts \
   --bootstrap-admin-subject alice \
   --bootstrap-admin-allow-skip-mfa \
-  --listen-port 8765
+  --listen-port 7779
 ```
 
 Use the bootstrap bypass only to enroll the administrator's TOTP factor. A
@@ -3502,17 +3507,17 @@ The daemon's error code is printed on stderr for every remote failure.
   must be an existing tenant, created as described in "Tenants":
 
   ```sh
-  wyctl --daemon-url http://127.0.0.1:8765 policy permission-grant \
+  wyctl --daemon-url http://127.0.0.1:7779 policy permission-grant \
     --subject alice --perm wr.datalog.query --scope tenant-a \
     --access-token-file /run/wyrelog/operator.token \
     --guard-timestamp "$(date +%s)" \
     --guard-loc-class trusted --guard-risk 10
-  wyctl --daemon-url http://127.0.0.1:8765 policy permission-transition \
+  wyctl --daemon-url http://127.0.0.1:7779 policy permission-transition \
     --subject alice --perm wr.datalog.query --scope tenant-a --event grant \
     --access-token-file /run/wyrelog/operator.token \
     --guard-timestamp "$(date +%s)" \
     --guard-loc-class trusted --guard-risk 10
-  wyctl --daemon-url http://127.0.0.1:8765 policy permission-revoke \
+  wyctl --daemon-url http://127.0.0.1:7779 policy permission-revoke \
     --subject alice --perm wr.datalog.query --scope tenant-a \
     --access-token-file /run/wyrelog/operator.token \
     --guard-timestamp "$(date +%s)" \
@@ -3523,12 +3528,12 @@ The daemon's error code is printed on stderr for every remote failure.
   MFA-assured operator token and guard context:
 
   ```sh
-  wyctl --daemon-url http://127.0.0.1:8765 policy role-grant \
+  wyctl --daemon-url http://127.0.0.1:7779 policy role-grant \
     --subject alice --role wr.system_admin --scope __wr_default \
     --access-token-file /run/wyrelog/operator.token \
     --guard-timestamp "$(date +%s)" \
     --guard-loc-class trusted --guard-risk 10
-  wyctl --daemon-url http://127.0.0.1:8765 service-principal list \
+  wyctl --daemon-url http://127.0.0.1:7779 service-principal list \
     --tenant __wr_default \
     --access-token-file /run/wyrelog/operator.token \
     --guard-timestamp "$(date +%s)" \
@@ -3563,7 +3568,7 @@ The daemon's error code is printed on stderr for every remote failure.
   example, an existing MFA-authenticated operator can grant the role with:
 
   ```sh
-  wyctl --daemon-url http://127.0.0.1:8765 policy role-grant \
+  wyctl --daemon-url http://127.0.0.1:7779 policy role-grant \
     --subject auditor --role wr.auditor --scope __wr_default \
     --access-token-file /run/wyrelog/operator.token \
     --guard-timestamp "$(date +%s)" \
@@ -3578,7 +3583,7 @@ The daemon's error code is printed on stderr for every remote failure.
   reports `reason=guard_unsatisfied` rather than the real outcome:
 
   ```sh
-  wyctl --daemon-url http://127.0.0.1:8765 policy explain \
+  wyctl --daemon-url http://127.0.0.1:7779 policy explain \
     --user auditor --permission wr.audit.read --resource __wr_default \
     --access-token-file /run/wyrelog/auditor.token \
     --guard-timestamp "$(date +%s)" \
@@ -3588,7 +3593,7 @@ The daemon's error code is printed on stderr for every remote failure.
   Then use the auditor's MFA-issued token, not the operator token:
 
   ```sh
-  wyctl --daemon-url http://127.0.0.1:8765 audit query \
+  wyctl --daemon-url http://127.0.0.1:7779 audit query \
     --filter 'decision=deny' --limit 50 \
     --access-token-file /run/wyrelog/auditor.token \
     --guard-timestamp "$(date +%s)" \
@@ -3600,8 +3605,8 @@ The daemon's error code is printed on stderr for every remote failure.
   ```sh
   systemctl restart wyrelog-system.service
   systemctl restart wyrelog-service.service
-  wyctl --daemon-url http://127.0.0.1:8765 status --readiness
-  wyctl --daemon-url http://127.0.0.1:8766 status --readiness
+  wyctl --daemon-url http://127.0.0.1:7779 status --readiness
+  wyctl --daemon-url http://127.0.0.1:7780 status --readiness
   ```
 
   Access and refresh tokens are invalidated by daemon restart. Operators
@@ -3610,8 +3615,8 @@ The daemon's error code is printed on stderr for every remote failure.
 - Profile status:
 
   ```sh
-  wyctl --daemon-url http://127.0.0.1:8765 profile status
-  wyctl --daemon-url http://127.0.0.1:8766 profile status
+  wyctl --daemon-url http://127.0.0.1:7779 profile status
+  wyctl --daemon-url http://127.0.0.1:7780 profile status
   ```
 
   Each prints `profile=<system|service> system_url=<url|none>
@@ -3621,7 +3626,7 @@ The daemon's error code is printed on stderr for every remote failure.
   is not a valid profile status.
 
   Service-profile event forwarding targets
-  `http://127.0.0.1:8765/profile/events`. If the system profile is not
+  `http://127.0.0.1:7779/profile/events`. If the system profile is not
   reachable, the service profile keeps its local decision path isolated
   and uses the configured event spool directory as the bounded recovery
   surface.
@@ -4069,8 +4074,8 @@ audit_db = /var/log/wyrelog/system/audit.duckdb
 fact_root = /var/lib/wyrelog/system/facts
 fact_store_mode = per-tenant-graph
 event_spool_dir = /var/lib/wyrelog/system/event-spool
-system_url = http://127.0.0.1:8765
-listen_port = 8765
+system_url = http://127.0.0.1:7779
+listen_port = 7779
 event_queue_limit = 1024
 production = true
 bootstrap_admin_subject = wr.admin
@@ -4081,7 +4086,7 @@ bootstrap_admin_allow_skip_mfa = false
 
 | Key | Type | Equivalent CLI flag | Purpose |
 |-----|------|---------------------|---------|
-| `profile` | string | `--profile` | `system` or `service`. Selects the profile defaults and the listen-port default (8765 vs 8766). |
+| `profile` | string | `--profile` | `system` or `service`. Selects the profile defaults and the listen-port default (7779 vs 7780). |
 | `template_dir` | string | `--template-dir` | Access policy template directory. |
 | `policy_db` | string | `--policy-db` | Path to the encrypted policy authority database. |
 | `policy_keyprovider` | string | `--policy-keyprovider` | KeyProvider spec for `policy_db`. `systemd-creds:NAME` or `file:PATH`. |
@@ -4194,7 +4199,7 @@ restarting upgraded units. Run the following commands as root.
 
    Merge the saved settings into the matching destination manually, preserving
    any existing destination customizations. Review both files: `profile=system`
-   and port 8765 belong in `system.conf`; `profile=service` and port 8766 belong
+   and port 7779 belong in `system.conf`; `profile=service` and port 7780 belong
    in `service.conf`. Keep policy, audit, fact, key, and spool paths separate.
    If adding a previously unused profile, provision its own key and directories
    using the corresponding steps in [First Install](#first-install).
@@ -4642,7 +4647,7 @@ in that same account and settings-backend environment pick up the defaults.
 These per-user values are not automatically inherited by `sudo wyctl`.
 
 ```sh
-gsettings set org.wyrelog.wyctl daemon-url 'http://127.0.0.1:8765'
+gsettings set org.wyrelog.wyctl daemon-url 'http://127.0.0.1:7779'
 gsettings set org.wyrelog.wyctl default-tenant 'system'
 gsettings set org.wyrelog.wyctl default-graph 'production'
 gsettings set org.wyrelog.wyctl access-token-file "$HOME/.config/wyrelog/access-token"
