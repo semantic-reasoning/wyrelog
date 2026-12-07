@@ -66,7 +66,7 @@ def unit_words(name, key):
     return set(" ".join(unit_values(name, key)).split())
 
 configs = []
-for profile, port in (("system", "8765"), ("service", "8766")):
+for profile, port in (("system", "7779"), ("service", "7780")):
     unit = f"wyrelog-{profile}.service"
     config = f"/etc/wyrelog/{profile}.conf"
     commands = unit_values(unit, "ExecStart")
@@ -93,7 +93,7 @@ for profile, port in (("system", "8765"), ("service", "8766")):
         "audit_db": f"/var/log/wyrelog/{profile}/audit.duckdb",
     }
     if profile == "service":
-        expected.update(system_url="http://127.0.0.1:8765",
+        expected.update(system_url="http://127.0.0.1:7779",
                         event_spool_dir="/var/lib/wyrelog/service/event-spool")
     for key, value in expected.items():
         assert values.get(key) == value, f"{example}: wrong {key}"

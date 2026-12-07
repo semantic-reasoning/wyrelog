@@ -871,7 +871,7 @@ wyl_daemon_options_resolve (WylDaemonOptions *opts, GError **error)
     opts->listen_port = (gint) listen_port;
   } else if (opts->listen_port < 0) {
     opts->listen_port =
-        opts->profile == WYL_DAEMON_PROFILE_SERVICE ? 8766 : 8765;
+        opts->profile == WYL_DAEMON_PROFILE_SERVICE ? 7780 : 7779;
   }
 
   if (opts->production_mode || opts->show_profile_info) {

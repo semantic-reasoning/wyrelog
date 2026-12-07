@@ -24,6 +24,16 @@ PY
 FACT_ARGS=
 FACT_SYSTEM_ARGS=
 FACT_SERVICE_ARGS=
+for profile in system service; do
+  case "$profile" in
+    system) port=7779 ;;
+    service) port=7780 ;;
+  esac
+  "$WYRELOGD" --profile="$profile" --profile-info \
+    >"$PROFILE_TMPDIR/$profile-defaults.out"
+  grep -qx "listen_port=$port" "$PROFILE_TMPDIR/$profile-defaults.out"
+done
+
 if "$WYRELOGD" --profile=system --production --profile-info \
     | grep -q '^fact_root=/var/lib/wyrelog/system/facts$'; then
   FACT_ARGS=1
@@ -298,7 +308,7 @@ policy_keyprovider=$PROFILE_TMPDIR/service.key
 audit_db=$PROFILE_TMPDIR/config/audit.duckdb
 fact_root=$PROFILE_TMPDIR/config/facts
 fact_store_mode=per-tenant-graph
-system_url=http://127.0.0.1:8765
+system_url=http://127.0.0.1:7779
 event_spool_dir=$PROFILE_TMPDIR/config/event-spool
 event_queue_limit=9
 listen_port=9876
