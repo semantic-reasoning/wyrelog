@@ -859,6 +859,15 @@ check_secret_url_preflight (void)
       || wyl_client_secret_redirect_is_same_authority
         ("http://127.0.0.1:8080/api", "/relative"))
     return FALSE;
+  g_assert_true (wyl_client_human_url_is_allowed ("https://node.example", FALSE));
+  g_assert_true (wyl_client_human_url_is_allowed ("http://127.0.0.1/", FALSE));
+  g_assert_true (wyl_client_human_url_is_allowed ("http://192.0.2.1:7780", TRUE));
+  g_assert_false (wyl_client_human_url_is_allowed ("http://192.0.2.1:7780", FALSE));
+  g_assert_false (wyl_client_human_url_is_allowed ("https://user@node.example", TRUE));
+  g_assert_false (wyl_client_human_url_is_allowed ("https://node.example/api", FALSE));
+  g_assert_false (wyl_client_human_url_is_allowed ("https://node.example/?token=x", FALSE));
+  g_assert_false (wyl_client_human_url_is_allowed ("https://node.example/#x", FALSE));
+  g_assert_false (wyl_client_human_url_is_allowed ("https://node.example:0", FALSE));
   return TRUE;
 }
 

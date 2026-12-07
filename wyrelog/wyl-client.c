@@ -33,6 +33,7 @@ struct _WylClient
   gboolean last_response_complete;
   SoupSession *session;
   guint timeout_ms;
+  gboolean allow_remote_http;
 };
 
 #define WYL_CLIENT_LAST_ERROR_CODE_MAX_LEN 127
@@ -188,8 +189,41 @@ wyl_client_new (const gchar *base_url, WylClient **out_client)
   WylClient *client = g_object_new (WYL_TYPE_CLIENT, NULL);
   client->base_url = g_strdup (base_url);
   client->session = soup_session_new ();
+  wyl_client_apply_transport (client->session, base_url, FALSE, NULL);
   *out_client = client;
   return WYRELOG_E_OK;
+}
+
+void
+wyl_client_apply_transport (SoupSession *session, const gchar *url,
+    gboolean allow_remote_http, GTlsDatabase *tls_database)
+{
+  if (tls_database != NULL)
+    soup_session_set_tls_database (session, tls_database);
+  if (allow_remote_http
+      || wyl_client_secret_url_is_canonical_literal_loopback (url))
+    soup_session_set_proxy_resolver (session, NULL);
+}
+
+void
+wyl_client_configure_transport (WylClient *client, gboolean allow_remote_http,
+    GTlsDatabase *tls_database)
+{
+  client->allow_remote_http = allow_remote_http;
+  wyl_client_apply_transport (client->session, client->base_url,
+      allow_remote_http, tls_database);
+}
+
+static gboolean
+client_prepare_transport (WylClient *client, SoupMessage *message)
+{
+  if (!wyl_client_human_url_is_allowed (client->base_url,
+      client->allow_remote_http)
+      || !wyl_client_url_has_same_origin (client->base_url,
+      soup_message_get_uri (message)))
+    return FALSE;
+  soup_message_add_flags (message, SOUP_MESSAGE_NO_REDIRECT);
+  return TRUE;
 }
 
 gchar *
@@ -350,6 +384,8 @@ static GBytes *
 client_session_send_and_read (WylClient *client, SoupMessage *message,
     GError **error)
 {
+  if (!client_prepare_transport (client, message))
+    return NULL;
   WylClientTimeout timeout;
   client_timeout_begin (client, &timeout);
   GBytes *body = soup_session_send_and_read (client->session, message,
@@ -399,6 +435,8 @@ client_send_message_collect_bounded (WylClient *client, SoupMessage *message,
     *out_status = 0;
 
   g_autoptr (GError) error = NULL;
+  if (!client_prepare_transport (client, message))
+    return WYRELOG_E_INVALID;
   WylClientTimeout timeout;
   client_timeout_begin (client, &timeout);
   GCancellable *cancellable = timeout.cancellable;
@@ -509,7 +547,7 @@ client_login_internal (WylClient *client, const gchar *username,
   g_autofree gchar *base_url = wyl_client_dup_base_url (client);
   if (base_url == NULL)
     return WYRELOG_E_INVALID;
-  if (!wyl_client_secret_url_is_canonical_literal_loopback (base_url))
+  if (!wyl_client_human_url_is_allowed (base_url, client->allow_remote_http))
     return WYRELOG_E_INVALID;
   while (base_url[0] != '\0' && g_str_has_suffix (base_url, "/"))
     base_url[strlen (base_url) - 1] = '\0';
@@ -659,9 +697,7 @@ wyl_client_token_refresh (WylClient *client)
 
   g_autofree gchar *base_url = wyl_client_dup_base_url (client);
   if (base_url == NULL
-      || !wyl_client_secret_url_is_canonical_literal_loopback (base_url))
-    return WYRELOG_E_INVALID;
-  if (!wyl_client_secret_url_is_canonical_literal_loopback (base_url))
+      || !wyl_client_human_url_is_allowed (base_url, client->allow_remote_http))
     return WYRELOG_E_INVALID;
   while (base_url[0] != '\0' && g_str_has_suffix (base_url, "/"))
     base_url[strlen (base_url) - 1] = '\0';
@@ -759,7 +795,7 @@ wyl_client_mfa_verify (WylClient *client, const gchar *otp)
     return WYRELOG_E_INVALID;
   g_autofree gchar *base_url = wyl_client_dup_base_url (client);
   if (base_url == NULL
-      || !wyl_client_secret_url_is_canonical_literal_loopback (base_url))
+      || !wyl_client_human_url_is_allowed (base_url, client->allow_remote_http))
     return WYRELOG_E_INVALID;
   while (base_url[0] != '\0' && g_str_has_suffix (base_url, "/"))
     base_url[strlen (base_url) - 1] = '\0';
@@ -834,7 +870,7 @@ wyl_client_logout (WylClient *client)
     return WYRELOG_E_INVALID;
   g_autofree gchar *base_url = wyl_client_dup_base_url (client);
   if (base_url == NULL
-      || !wyl_client_secret_url_is_canonical_literal_loopback (base_url))
+      || !wyl_client_human_url_is_allowed (base_url, client->allow_remote_http))
     return WYRELOG_E_INVALID;
   while (base_url[0] != '\0' && g_str_has_suffix (base_url, "/"))
     base_url[strlen (base_url) - 1] = '\0';
@@ -3227,7 +3263,7 @@ client_fact_status_fetch (WylClient *client, const gchar *access_token,
 
   g_autofree gchar *base_url = wyl_client_dup_base_url (client);
   if (base_url == NULL
-      || !wyl_client_secret_url_is_canonical_literal_loopback (base_url))
+      || !wyl_client_human_url_is_allowed (base_url, client->allow_remote_http))
     return WYRELOG_E_INVALID;
   while (base_url[0] != '\0' && g_str_has_suffix (base_url, "/"))
     base_url[strlen (base_url) - 1] = '\0';
@@ -3908,6 +3944,8 @@ static wyrelog_error_t
 client_data_credential_send (WylClient *client, SoupMessage *message,
     gsize max_body, gchar **out_data, gsize *out_len)
 {
+  if (!client_prepare_transport (client, message))
+    return WYRELOG_E_INVALID;
   g_autoptr (GError) error = NULL;
   WylClientTimeout timeout;
   wyrelog_error_t rc = WYRELOG_E_IO;

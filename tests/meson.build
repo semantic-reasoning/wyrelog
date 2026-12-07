@@ -2116,6 +2116,19 @@ if host_machine.system() != 'windows' and build_client
           is_parallel : false,
           timeout : 600,
         )
+        remote_human_modes = ['tls', 'proxy-unix', 'dev-http']
+        if libsoup_dep.version().version_compare('>=3.2')
+          remote_human_modes += ['proxy-mtls']
+        endif
+        test('remote-human-ingress-e2e', python3,
+          args : [meson.current_source_dir() / 'check-remote-human-ingress-e2e.py',
+            wyrelogd_exe.full_path(), wyctl_exe.full_path(),
+            meson.project_source_root() / 'templates' / 'access'] + remote_human_modes,
+          depends : [wyrelogd_exe, wyctl_exe],
+          env : ['WYCTL_DISABLE_GSETTINGS=1', 'GIO_USE_PROXY_RESOLVER=dummy'],
+          is_parallel : false,
+          timeout : 450,
+        )
         # #1477: the owner issues, lists, rotates and revokes data
         # credentials with wyctl; a program exchanges the 0600 file.
         test('tenant-data-credential-e2e', python3,

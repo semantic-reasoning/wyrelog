@@ -86,7 +86,7 @@ COMMAND_PATHS = {
     ("service-permission-closure", "dry-run"): 2,
     ("service-permission-closure", "apply"): 2,
 }
-GLOBAL_OPTIONS_WITH_VALUES = {"--daemon-url", "--timeout-ms"}
+GLOBAL_OPTIONS_WITH_VALUES = {"--ca-file", "--daemon-url", "--timeout-ms"}
 HELP_OPTIONS = re.compile(r"--[a-z][a-z0-9-]*")
 REQUIRED_GUARDS = {
     ("policy", "permission-grant"),
@@ -274,9 +274,9 @@ def check(wyctl: Path, runbook: Path, source_root: Path) -> list[str]:
     invocations = runbook_invocations(runbook)
     if not invocations:
         return [f"{runbook}: found no wyctl commands in command blocks"]
-    if len(invocations) != 94:
+    if len(invocations) != 97:
         errors.append(
-            f"{runbook}: expected 94 reviewed wyctl invocations, found "
+            f"{runbook}: expected 97 reviewed wyctl invocations, found "
             f"{len(invocations)}")
     if sum(arguments == ["status"] for _, arguments in invocations) != 2:
         errors.append(

@@ -7,6 +7,10 @@
 #include "wyrelog/client.h"
 
 SoupSession *wyl_client_get_soup_session (WylClient * client);
+void wyl_client_configure_transport (WylClient *client,
+    gboolean allow_remote_http, GTlsDatabase *tls_database);
+void wyl_client_apply_transport (SoupSession *session, const gchar *url,
+    gboolean allow_remote_http, GTlsDatabase *tls_database);
 /* Bound every request this client sends -- connecting, sending the request
  * body and reading the response -- to |timeout_ms| from the start of that
  * request; 0 (the default) sets no budget, leaving only libsoup's own 60 s

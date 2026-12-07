@@ -5678,8 +5678,7 @@ test_fact_status_refusals (void)
       "http://wyrelog.example:8080", anonymous, FALSE, &remote);
   assert_fact_forget_exit (&remote, 2);
   g_assert_null (remote.request);
-  g_assert_cmpstr (remote.err, ==, "wyctl: invalid daemon URL; fact status "
-      "needs the daemon's loopback listener\n");
+  g_assert_cmpstr (remote.err, ==, "wyctl: invalid daemon transport for fact status\n");
 }
 
 static void

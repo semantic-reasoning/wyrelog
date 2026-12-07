@@ -618,6 +618,8 @@ def check(path: Path) -> list[str]:
           # no lease of its own, so it has nothing to hand a retained lease
           # to; FALSE releases it terminally inside the resolver.
           "facts_status_handler": "FALSE",
+          # Remote admission validates the human session before dispatch.
+          "remote_human_headers": "FALSE",
           "decide_handler": "TRUE",
       }
       retain_pattern = re.compile(
@@ -633,7 +635,13 @@ def check(path: Path) -> list[str]:
           except ValueError as exc:
               errors.append(str(exc))
               continue
-          modes = retain_pattern.findall(source[owner_start:owner_end])
+          owner_source = source[owner_start:owner_end]
+          if owner == "remote_human_headers" and not re.search(
+                  r"\bresolve_bearer_session\s*\([^;]*?"
+                  r"\bWYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN\s*,\s*FALSE\s*\)",
+                  owner_source, re.S):
+              errors.append("remote ingress must resolve only MFA-assured human bearers")
+          modes = retain_pattern.findall(owner_source)
           if modes != [expected_mode]:
               errors.append(
                   f"{owner} must call resolve_bearer_session exactly once "

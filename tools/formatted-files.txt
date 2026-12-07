@@ -242,6 +242,8 @@ wyrelog/daemon/fact-status.h
 wyrelog/daemon/http-body-limit-private.c
 wyrelog/daemon/http-body-limit-private.h
 wyrelog/daemon/http-guards-private.c
+wyrelog/daemon/http-ingress-private.c
+wyrelog/daemon/http-ingress-private.h
 wyrelog/daemon/http.c
 wyrelog/daemon/http.h
 wyrelog/daemon/options.c
@@ -402,6 +404,8 @@ wyrelog/wyl-boot.c
 wyrelog/wyl-client-codec-private.c
 wyrelog/wyl-client-codec-private.h
 wyrelog/wyl-client-private.h
+wyrelog/wyl-client-url-private.c
+wyrelog/wyl-client-url-private.h
 wyrelog/wyl-client.c
 wyrelog/wyl-common-private.h
 wyrelog/wyl-decide-private.h

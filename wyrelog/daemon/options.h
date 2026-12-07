@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
-#include <glib.h>
+#include <gio/gio.h>
 
 #include "fact/replay-scheduler-private.h"
 
@@ -10,6 +10,15 @@ typedef enum
   WYL_DAEMON_PROFILE_SYSTEM = 0,
   WYL_DAEMON_PROFILE_SERVICE = 1,
 } WylDaemonProfile;
+
+typedef enum
+{
+  WYL_REMOTE_HUMAN_DISABLED,
+  WYL_REMOTE_HUMAN_TLS,
+  WYL_REMOTE_HUMAN_PROXY_UNIX,
+  WYL_REMOTE_HUMAN_PROXY_MTLS,
+  WYL_REMOTE_HUMAN_DEV_HTTP,
+} WylRemoteHumanMode;
 
 /* Initialize with wyl_daemon_options_init() or a zero/designated initializer.
  * Any string present before parsing is borrowed. Parsing and resolution own
@@ -52,6 +61,17 @@ typedef struct
   guint event_queue_limit;
   WylFactReplaySchedulerConfig fact_replay_scheduler;
   gint listen_port;
+  const gchar *remote_human_mode;
+  const gchar *remote_human_listen;
+  const gchar *remote_human_cert;
+  const gchar *remote_human_key;
+  const gchar *remote_human_proxy_ca;
+  const gchar *remote_human_proxy_cert;
+  WylRemoteHumanMode remote_human_mode_resolved;
+  GSocketAddress *remote_human_address;
+  GTlsCertificate *remote_human_tls;
+  GTlsDatabase *remote_human_tls_database;
+  GTlsCertificate *remote_human_proxy_identity;
   gboolean check_only;
   gboolean production_mode;
 #ifdef WYL_ENABLE_FAULT_INJECTION

@@ -9,7 +9,7 @@ import tempfile
 
 
 EXPECTED_FIELDS = {
-    "WyctlOptions": ("daemon_url", "timeout_ms_arg"),
+    "WyctlOptions": ("daemon_url", "timeout_ms_arg", "ca_file"),
     "WyctlHumanAuthOptions":
         ("subject", "tenant", "token_output", "refresh_token_output",
          "access_token_file", "refresh_token_file"),
@@ -160,11 +160,12 @@ EXPECTED_ARRAY_FIELDS = {
     "WyctlTenantDataCredentialOptions": ("graphs",),
 }
 
-EXPECTED_STRING_DESTINATIONS = 296
+EXPECTED_STRING_DESTINATIONS = 297
 EXPECTED_REASSIGNMENTS = Counter({
     ("store_path", "g_steal_pointer (&store_path)"): 2,
     ("keyprovider_path", "g_steal_pointer (&keyprovider_path)"): 2,
     ("settings", "settings"): 1,
+    ("tls_database", "g_tls_file_database_new (ca_path, &error)"): 1,
 })
 
 STRUCT_RE = re.compile(
@@ -172,12 +173,12 @@ STRUCT_RE = re.compile(
     re.DOTALL)
 STRING_FIELD_RE = re.compile(r"\bgchar\s+\*(\w+)\s*;")
 ARRAY_FIELD_RE = re.compile(r"\bgchar\s+\*\*(\w+)\s*;")
-STRING_ENTRY_RE = re.compile(r"\bG_OPTION_ARG_STRING\b(?!_)")
+STRING_ENTRY_RE = re.compile(r"\bG_OPTION_ARG_(?:STRING|FILENAME)\b")
 ARRAY_ENTRY_RE = re.compile(r"\bG_OPTION_ARG_STRING_ARRAY\b")
 ARRAY_DESTINATION_RE = re.compile(
     r"G_OPTION_ARG_STRING_ARRAY,\s*&opts\.(\w+)", re.DOTALL)
 STRING_DESTINATION_RE = re.compile(
-    r"G_OPTION_ARG_STRING,\s*&opts\.(\w+)", re.DOTALL)
+    r"G_OPTION_ARG_(?:STRING|FILENAME),\s*&opts\.(\w+)", re.DOTALL)
 ASSIGNMENT_RE = re.compile(
     r"^\s*opts\.(\w+)\s*=\s*([^;]+);", re.MULTILINE)
 
@@ -253,6 +254,9 @@ def check_text(text: str, expected_fields=EXPECTED_FIELDS,
             if body.count(statement) != 1:
                 violations.append(
                     f"{holder}.{field}: expected one g_strfreev cleanup")
+        if holder == "WyctlOptions" and body.count(
+                "g_clear_object (&opts->tls_database);") != 1:
+            violations.append("WyctlOptions.tls_database: expected one object cleanup")
         auto_pattern = (
             rf"G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC \({holder},\s*{clear_name}\);")
         if re.search(auto_pattern, text, re.DOTALL) is None:
