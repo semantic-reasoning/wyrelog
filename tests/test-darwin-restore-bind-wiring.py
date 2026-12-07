@@ -1203,6 +1203,7 @@ arm's cast pass in every gated dispatcher.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 import sys
 from dataclasses import dataclass
@@ -1507,18 +1508,40 @@ def strip_comments(source: str) -> str:
         source)
 
 
+@functools.lru_cache(maxsize=1024)
 def function_definition(source: str, name: str) -> tuple[int, int]:
     """Where the definition of ``name`` starts, and its opening brace.
 
     The return type sits on the line before the name, or on the same line
     as it.  A match whose parameter list reaches a ``;`` before the next
-    ``{`` is a declaration and is skipped."""
+    ``{`` is a declaration and is skipped.
+
+    A match starts at the start of the line naming ``name`` or of the line
+    before it, so only those starts are tried, in order and never inside
+    a match already taken: the matches ``finditer`` would give, without a
+    scan of every line.  The rules look the same names up in the same
+    source many times over, so the answer is cached as well."""
     pattern = re.compile(
         r"^(?:[A-Za-z_][\w \t*]*\n|[A-Za-z_][\w \t*]*[ \t*])"
         + re.escape(name) + r"\s*\(",
         re.M,
     )
-    for match in pattern.finditer(source):
+    starts: set[int] = set()
+    index = source.find(name)
+    while index >= 0:
+        line = source.rfind("\n", 0, index) + 1
+        starts.add(line)
+        if line > 0:
+            starts.add(source.rfind("\n", 0, line - 1) + 1)
+        index = source.find(name, index + 1)
+    taken = 0
+    for start in sorted(starts):
+        if start < taken:
+            continue
+        match = pattern.match(source, start)
+        if match is None:
+            continue
+        taken = match.end()
         brace = source.find("{", match.end())
         semicolon = source.find(";", match.end())
         if brace >= 0 and (semicolon < 0 or brace < semicolon):
@@ -3971,6 +3994,8 @@ def enclosing_conditionals(source: str, name: str) -> list[tuple[str, bool]]:
     start, _ = function_definition(source, name)
     stack: list[tuple[str, bool]] = []
     for line in source[:start].splitlines():
+        if "#" not in line:
+            continue
         if re.match(r"^\s*#\s*if", line):
             stack.append((line.strip(), False))
         elif re.match(r"^\s*#\s*el", line) and stack:

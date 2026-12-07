@@ -286,6 +286,9 @@ test('darwin-restore-bind-wiring', python3,
 # resume_one opened: 117.6 seconds alone and 127.2 inside the full run
 # there; with tenant admission's rules too, 117.1 and 126.8; with
 # bind-all's and the daemon's tenant resume rules too, 120.0 and 131.3.
+# That ran past 300 on the Windows runners, where one check takes about
+# 3.8 times as long; with function definitions found only from the lines
+# naming them: 39.4 seconds alone on the Apple M2 Max.
 test('darwin-restore-bind-wiring-self', python3,
   args : [
     darwin_restore_bind_wiring_checker,
