@@ -272,9 +272,12 @@ causes clear on retry once they are gone:
   until the tenant's other fact requests release their opens, or raise the
   limit with `wyctl fact quota configure` for the tenant with
   `--dimension concurrent_opens` and a higher `--limit`, then run `resume`
-  again. The fold also refuses a graph that is DEGRADED in policy, and no
-  daemon request returns a graph from DEGRADED to ACTIVE; if the quota is not
-  full, treat the refusal as one that persists (below).
+  again. Both quota commands need the `wr.sys.admin` permission,
+  `--access-token-file` and the three `--guard-*` options
+  (`docs/operator-runbook.md`, "Tenant Resource Quotas"). The fold also refuses
+  a graph that is DEGRADED in policy, and no daemon request returns a graph
+  from DEGRADED to ACTIVE; if the quota is not full, treat the refusal as one
+  that persists (below).
 
 Never move or delete `facts.duckdb` or a WAL-family file
 (`facts.duckdb.wal`, `facts.duckdb.wal.checkpoint` or
