@@ -2367,8 +2367,9 @@ graph or a full concurrent-open quota
 (`offline-restore-commit-authority-private.c:5184-5220`), and a
 `.wal.checkpoint` left by an interrupted checkpoint carries committed rows, as
 `.wal` and `.wal.recovery` can (`docs/duckdb-fixed-wal-lifecycle-evidence.md`).
-Deleting one can lose those rows with no error; retry once the graph or the
-quota allows the absorb, and leave in place, neither deleted nor moved, a
+Deleting one can lose those rows with no error; retry once the quota allows the
+absorb, escalate a `DEGRADED` graph (no request clears it; see the limits of
+the macOS tenant commit path), and leave in place, neither deleted nor moved, a
 WAL-family name that survives a clean absorb (`step/wal-left`). No retry
 finishes after a substituted or cloned main, a volume migration or snapshot
 rollback, a row diverged from its record, or a graph-scoped operation that
@@ -2704,6 +2705,10 @@ Current limits of the macOS tenant commit path:
   degrades a promoted graph (see "Restore replacement evidence"), but a v8
   proof refused because the absorb's opener found the graph `DEGRADED` would
   persist, and the restore runbook escalates it (C3-crit-2).
+- The Linux admission case runs two checkpoint modes that the macOS admission
+  case does not: generation drift and callback failure
+  (`tests/test-fact-offline-backup-source.c:2117-2170`, which the macOS branch
+  skips with `continue` at :2059). They exercise shared code.
 
 ## Restore replacement evidence
 
@@ -3208,8 +3213,10 @@ answers `POLICY` if any WAL name survives. A `DEGRADED` graph with a WAL
 and a full concurrent-open quota each leave the WAL and answer `POLICY`,
 as a leftover WAL did before #1569; a checkpoint write that fails leaves
 it too and answers the close's own error, `IO` for a failed write, where
-it answered `POLICY` before. Either way `resume` stays blocked until the
-operator clears the cause. Fencing the graph
+it answered `POLICY` before. Either way `resume` stays blocked until the cause
+is gone. A full quota clears when the tenant's other opens release or its limit
+is raised; no daemon or `wyctl` request clears a `DEGRADED` graph, and the
+restore runbook escalates it. Fencing the graph
 seal while a tenant restore is pending was rejected: it would block an
 incident seal behind a resume that cannot finish. Tenant seal and graph
 creation in the tenant already answer `BUSY` until `resume` completes.
