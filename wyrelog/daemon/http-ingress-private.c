@@ -9,6 +9,8 @@ typedef struct
   WylRemoteHumanMode mode;
   GSocketAddress *address;
   gchar *socket_path;
+  GSocketAddress *data_address;
+  gchar *data_socket_path;
   GTlsCertificate *proxy_identity;
 } WylRemoteHumanIngress;
 
@@ -17,8 +19,10 @@ remote_human_ingress_free (gpointer data)
 {
   WylRemoteHumanIngress *ingress = data;
   g_clear_object (&ingress->address);
+  g_clear_object (&ingress->data_address);
   g_clear_object (&ingress->proxy_identity);
   g_free (ingress->socket_path);
+  g_free (ingress->data_socket_path);
   g_free (ingress);
 }
 
@@ -67,7 +71,8 @@ proxy_socket_ancestors_are_safe (const gchar *directory)
 }
 
 static gboolean
-listen_proxy_socket (SoupServer *server, const gchar *path, GError **error)
+listen_proxy_socket (SoupServer *server, const gchar *path, const gchar *key,
+    GError **error)
 {
   g_autofree gchar *directory = g_path_get_dirname (path);
   struct stat parent;
@@ -98,8 +103,7 @@ listen_proxy_socket (SoupServer *server, const gchar *path, GError **error)
   bound->path = g_strdup (path);
   bound->device = st.st_dev;
   bound->inode = st.st_ino;
-  g_object_set_data_full (G_OBJECT (server), "wyl-remote-proxy-socket",
-      bound, proxy_socket_free);
+  g_object_set_data_full (G_OBJECT (server), key, bound, proxy_socket_free);
 
   if ((st.st_gid != parent.st_gid && chown (path, -1, parent.st_gid) != 0)
       || g_chmod (path, 0660) != 0) {
@@ -114,7 +118,7 @@ listen_proxy_socket (SoupServer *server, const gchar *path, GError **error)
 #endif
 
 gboolean
-wyl_daemon_http_listen_remote_human (SoupServer *server,
+wyl_daemon_http_listen_remote (SoupServer *server,
     const WylDaemonOptions *opts, GError **error)
 {
   if (opts->remote_human_mode_resolved == WYL_REMOTE_HUMAN_DISABLED)
@@ -124,7 +128,12 @@ wyl_daemon_http_listen_remote_human (SoupServer *server,
   switch (opts->remote_human_mode_resolved) {
     case WYL_REMOTE_HUMAN_PROXY_UNIX:
 #ifdef G_OS_UNIX
-      listening = listen_proxy_socket (server, opts->remote_human_listen, error);
+      listening = (opts->remote_human_listen == NULL
+          || listen_proxy_socket (server, opts->remote_human_listen,
+          "wyl-remote-human-proxy-socket", error))
+          && (opts->remote_data_listen == NULL
+          || listen_proxy_socket (server, opts->remote_data_listen,
+          "wyl-remote-data-proxy-socket", error));
 #else
       g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
           "proxy-unix requires Unix-domain socket support");
@@ -142,8 +151,12 @@ wyl_daemon_http_listen_remote_human (SoupServer *server,
       G_GNUC_FALLTHROUGH;
     case WYL_REMOTE_HUMAN_TLS:
       soup_server_set_tls_certificate (server, opts->remote_human_tls);
-      listening = soup_server_listen (server, opts->remote_human_address,
-              SOUP_SERVER_LISTEN_HTTPS, error);
+      listening = (opts->remote_human_address == NULL
+          || soup_server_listen (server, opts->remote_human_address,
+          SOUP_SERVER_LISTEN_HTTPS, error))
+          && (opts->remote_data_address == NULL
+          || soup_server_listen (server, opts->remote_data_address,
+          SOUP_SERVER_LISTEN_HTTPS, error));
       break;
     case WYL_REMOTE_HUMAN_DEV_HTTP:
       if (opts->production_mode) {
@@ -163,6 +176,9 @@ wyl_daemon_http_listen_remote_human (SoupServer *server,
   ingress->address = opts->remote_human_address != NULL
       ? g_object_ref (opts->remote_human_address) : NULL;
   ingress->socket_path = g_strdup (opts->remote_human_listen);
+  ingress->data_address = opts->remote_data_address != NULL
+      ? g_object_ref (opts->remote_data_address) : NULL;
+  ingress->data_socket_path = g_strdup (opts->remote_data_listen);
   ingress->proxy_identity = opts->remote_human_proxy_identity != NULL
       ? g_object_ref (opts->remote_human_proxy_identity) : NULL;
   g_object_set_data_full (G_OBJECT (server), "wyl-remote-human-ingress",
@@ -211,45 +227,51 @@ wyl_daemon_http_prepare_remote_human_handshake (SoupServer *server,
 #endif
 }
 
-gboolean
-wyl_daemon_http_is_remote_human_transport (SoupServer *server,
+WylRemoteIngress
+wyl_daemon_http_remote_transport (SoupServer *server,
     SoupServerMessage *msg)
 {
   const WylRemoteHumanIngress *ingress =
       g_object_get_data (G_OBJECT (server), "wyl-remote-human-ingress");
   if (ingress == NULL)
-    return FALSE;
+    return WYL_REMOTE_INGRESS_NONE;
 
   GSocketAddress *local = soup_server_message_get_local_address (msg);
+  WylRemoteIngress kind = WYL_REMOTE_INGRESS_NONE;
   if (ingress->mode == WYL_REMOTE_HUMAN_PROXY_UNIX) {
 #ifdef G_OS_UNIX
-    if (!G_IS_UNIX_SOCKET_ADDRESS (local)
-        || g_strcmp0 (g_unix_socket_address_get_path (G_UNIX_SOCKET_ADDRESS (local)),
-        ingress->socket_path) != 0)
-      return FALSE;
+    if (G_IS_UNIX_SOCKET_ADDRESS (local)) {
+      const gchar *path = g_unix_socket_address_get_path (G_UNIX_SOCKET_ADDRESS (local));
+      if (g_strcmp0 (path, ingress->data_socket_path) == 0)
+        kind = WYL_REMOTE_INGRESS_DATA;
+      else if (g_strcmp0 (path, ingress->socket_path) == 0)
+        kind = WYL_REMOTE_INGRESS_HUMAN;
+    }
 #else
-    return FALSE;
+    return WYL_REMOTE_INGRESS_NONE;
 #endif
   } else {
-    if (!matches_remote_address (local, ingress->address))
-      return FALSE;
+    if (matches_remote_address (local, ingress->data_address))
+      kind = WYL_REMOTE_INGRESS_DATA;
+    else if (matches_remote_address (local, ingress->address))
+      kind = WYL_REMOTE_INGRESS_HUMAN;
     if (ingress->mode == WYL_REMOTE_HUMAN_DEV_HTTP
         || ingress->mode == WYL_REMOTE_HUMAN_TLS)
-      return TRUE;
-    if (ingress->mode != WYL_REMOTE_HUMAN_PROXY_MTLS)
-      return FALSE;
+      return kind;
+    if (kind == WYL_REMOTE_INGRESS_NONE || ingress->mode != WYL_REMOTE_HUMAN_PROXY_MTLS)
+      return WYL_REMOTE_INGRESS_NONE;
 #if SOUP_CHECK_VERSION(3, 2, 0)
     GTlsCertificate *peer = soup_server_message_get_tls_peer_certificate (msg);
     if (peer == NULL || soup_server_message_get_tls_peer_certificate_errors (msg) != 0
         || !g_tls_certificate_is_same (peer, ingress->proxy_identity))
-      return FALSE;
+      return WYL_REMOTE_INGRESS_NONE;
 #else
-    return FALSE;
+    return WYL_REMOTE_INGRESS_NONE;
 #endif
   }
 
   /* get_list joins duplicate headers, so only one exact assertion can pass. */
   SoupMessageHeaders *headers = soup_server_message_get_request_headers (msg);
   return g_strcmp0 (soup_message_headers_get_list (headers,
-             "X-Forwarded-Proto"), "https") == 0;
+             "X-Forwarded-Proto"), "https") == 0 ? kind : WYL_REMOTE_INGRESS_NONE;
 }

@@ -98,6 +98,7 @@ typedef enum
 typedef struct
 {
   gboolean transport_ok;
+  gboolean data_only;
   gboolean body_oversize;
   const gchar *body_json;
   gsize body_len;

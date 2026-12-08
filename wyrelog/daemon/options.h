@@ -63,12 +63,14 @@ typedef struct
   gint listen_port;
   const gchar *remote_human_mode;
   const gchar *remote_human_listen;
+  const gchar *remote_data_listen;
   const gchar *remote_human_cert;
   const gchar *remote_human_key;
   const gchar *remote_human_proxy_ca;
   const gchar *remote_human_proxy_cert;
   WylRemoteHumanMode remote_human_mode_resolved;
   GSocketAddress *remote_human_address;
+  GSocketAddress *remote_data_address;
   GTlsCertificate *remote_human_tls;
   GTlsDatabase *remote_human_tls_database;
   GTlsCertificate *remote_human_proxy_identity;
