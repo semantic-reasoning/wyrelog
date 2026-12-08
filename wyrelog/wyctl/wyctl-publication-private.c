@@ -13,7 +13,7 @@ static gboolean
 string_is_present (const gchar *value)
 {
   return value != NULL && value[0] != '\0' && memchr (value, '\0',
-      strlen (value)) == NULL;
+             strlen (value)) == NULL;
 }
 
 static gboolean
@@ -72,11 +72,11 @@ wyctl_publication_expected_credential_is_valid (const gchar *credential_id,
     const WyctlSensitiveText *credential_secret)
 {
   return string_is_present (credential_id)
-      && wyl_service_credential_id_is_canonical (credential_id,
-      strlen (credential_id))
-      && credential_secret != NULL && credential_secret->text != NULL
-      && credential_secret_text_is_valid (credential_secret->text,
-      credential_secret->len);
+         && wyl_service_credential_id_is_canonical (credential_id,
+             strlen (credential_id))
+         && credential_secret != NULL && credential_secret->text != NULL
+         && credential_secret_text_is_valid (credential_secret->text,
+             credential_secret->len);
 }
 
 gboolean
@@ -86,13 +86,13 @@ wyctl_publication_credential_document_matches (const gchar *credential_id,
     const WyctlSensitiveText *expected_credential_secret)
 {
   return wyctl_publication_expected_credential_is_valid (credential_id,
-      credential_secret)
-      && wyctl_publication_expected_credential_is_valid
-      (expected_credential_id, expected_credential_secret)
-      && g_strcmp0 (credential_id, expected_credential_id) == 0
-      && sodium_memcmp (credential_secret->text,
-      expected_credential_secret->text,
-      WYL_SERVICE_CREDENTIAL_SECRET_TEXT_LEN) == 0;
+             credential_secret)
+         && wyctl_publication_expected_credential_is_valid
+           (expected_credential_id, expected_credential_secret)
+         && g_strcmp0 (credential_id, expected_credential_id) == 0
+         && sodium_memcmp (credential_secret->text,
+             expected_credential_secret->text,
+             WYL_SERVICE_CREDENTIAL_SECRET_TEXT_LEN) == 0;
 }
 
 static gchar *
@@ -101,11 +101,11 @@ publication_stage_basename (const gchar *destination,
 {
   gchar *basename = NULL;
   g_autofree gchar *seed = g_strconcat (reservation_id, "\n", destination,
-      NULL);
+          NULL);
   if (seed == NULL)
     return NULL;
   g_autofree gchar *digest = g_compute_checksum_for_string (G_CHECKSUM_SHA256,
-      seed, -1);
+          seed, -1);
   if (digest == NULL)
     return NULL;
   basename = g_strdup_printf ("wypub-%.*s", 16, digest);
@@ -174,15 +174,15 @@ wyctl_publication_plan_is_valid (const WyctlPublicationPlan *plan)
   g_autofree gchar *expected = NULL;
 
   return plan != NULL
-      && plan->version == WYCTL_PUBLICATION_PLAN_VERSION
-      && wyl_service_credential_operation_destination_is_valid
-      (plan->destination)
-      && reservation_id_is_valid (plan->reservation_id)
-      && string_is_present (plan->parent_identity)
-      && stage_basename_is_valid (plan->stage_basename)
-      && (expected = publication_stage_basename (plan->destination,
-          plan->reservation_id)) != NULL
-      && g_strcmp0 (plan->stage_basename, expected) == 0;
+         && plan->version == WYCTL_PUBLICATION_PLAN_VERSION
+         && wyl_service_credential_operation_destination_is_valid
+           (plan->destination)
+         && reservation_id_is_valid (plan->reservation_id)
+         && string_is_present (plan->parent_identity)
+         && stage_basename_is_valid (plan->stage_basename)
+         && (expected = publication_stage_basename (plan->destination,
+         plan->reservation_id)) != NULL
+         && g_strcmp0 (plan->stage_basename, expected) == 0;
 }
 
 gboolean
@@ -191,16 +191,16 @@ wyctl_publication_receipt_is_valid (const WyctlPublicationReceipt *receipt)
   g_autofree gchar *expected = NULL;
 
   return receipt != NULL
-      && receipt->version == WYCTL_PUBLICATION_RECEIPT_VERSION
-      && wyl_service_credential_operation_destination_is_valid
-      (receipt->destination)
-      && reservation_id_is_valid (receipt->reservation_id)
-      && string_is_present (receipt->parent_identity)
-      && stage_basename_is_valid (receipt->stage_basename)
-      && (expected = publication_stage_basename (receipt->destination,
-          receipt->reservation_id)) != NULL
-      && g_strcmp0 (receipt->stage_basename, expected) == 0
-      && string_is_present (receipt->stage_identity);
+         && receipt->version == WYCTL_PUBLICATION_RECEIPT_VERSION
+         && wyl_service_credential_operation_destination_is_valid
+           (receipt->destination)
+         && reservation_id_is_valid (receipt->reservation_id)
+         && string_is_present (receipt->parent_identity)
+         && stage_basename_is_valid (receipt->stage_basename)
+         && (expected = publication_stage_basename (receipt->destination,
+         receipt->reservation_id)) != NULL
+         && g_strcmp0 (receipt->stage_basename, expected) == 0
+         && string_is_present (receipt->stage_identity);
 }
 
 gboolean
@@ -225,11 +225,12 @@ copy_plan_from (const WyctlPublicationPlan *src, WyctlPublicationPlan *dst)
   if (src == NULL || dst == NULL || !wyctl_publication_plan_is_valid (src))
     return WYRELOG_E_INVALID;
   *dst = (WyctlPublicationPlan) {
-  .version = src->version,.destination =
+    .version = src->version,.destination =
         g_strdup (src->destination),.reservation_id =
         g_strdup (src->reservation_id),.parent_identity =
         g_strdup (src->parent_identity),.stage_basename =
-        g_strdup (src->stage_basename),};
+        g_strdup (src->stage_basename),
+  };
   if (dst->destination == NULL || dst->reservation_id == NULL
       || dst->parent_identity == NULL || dst->stage_basename == NULL) {
     wyctl_publication_plan_clear (dst);
@@ -245,12 +246,13 @@ copy_receipt_from (const WyctlPublicationReceipt *src,
   if (src == NULL || dst == NULL || !wyctl_publication_receipt_is_valid (src))
     return WYRELOG_E_INVALID;
   *dst = (WyctlPublicationReceipt) {
-  .version = src->version,.destination =
+    .version = src->version,.destination =
         g_strdup (src->destination),.reservation_id =
         g_strdup (src->reservation_id),.parent_identity =
         g_strdup (src->parent_identity),.stage_basename =
         g_strdup (src->stage_basename),.stage_identity =
-        g_strdup (src->stage_identity),};
+        g_strdup (src->stage_identity),
+  };
   if (dst->destination == NULL || dst->reservation_id == NULL
       || dst->parent_identity == NULL || dst->stage_basename == NULL
       || dst->stage_identity == NULL) {
@@ -276,7 +278,7 @@ wyctl_publication_plan_create (const gchar *destination,
   if (wyl_id_new (&reservation_id) != WYRELOG_E_OK)
     return WYRELOG_E_CRYPTO;
   if (wyl_id_format (&reservation_id, reservation_buf,
-          sizeof reservation_buf) != WYRELOG_E_OK)
+      sizeof reservation_buf) != WYRELOG_E_OK)
     return WYRELOG_E_INTERNAL;
 
   stage_basename = publication_stage_basename (destination, reservation_buf);
@@ -285,10 +287,11 @@ wyctl_publication_plan_create (const gchar *destination,
 
   publication_plan_reset (out_plan);
   *out_plan = (WyctlPublicationPlan) {
-  .version = WYCTL_PUBLICATION_PLAN_VERSION,.destination =
+    .version = WYCTL_PUBLICATION_PLAN_VERSION,.destination =
         g_strdup (destination),.reservation_id =
         g_strdup (reservation_buf),.parent_identity =
-        g_strdup (parent_identity),.stage_basename = stage_basename,};
+        g_strdup (parent_identity),.stage_basename = stage_basename,
+  };
   if (out_plan->destination == NULL || out_plan->reservation_id == NULL
       || out_plan->parent_identity == NULL
       || out_plan->stage_basename == NULL) {
@@ -315,12 +318,13 @@ wyctl_publication_receipt_create (const WyctlPublicationPlan *plan,
 
   publication_receipt_reset (out_receipt);
   *out_receipt = (WyctlPublicationReceipt) {
-  .version = WYCTL_PUBLICATION_RECEIPT_VERSION,.destination =
+    .version = WYCTL_PUBLICATION_RECEIPT_VERSION,.destination =
         g_strdup (plan->destination),.reservation_id =
         g_strdup (plan->reservation_id),.parent_identity =
         g_strdup (plan->parent_identity),.stage_basename =
         g_strdup (plan->stage_basename),.stage_identity =
-        g_strdup (stage_identity),};
+        g_strdup (stage_identity),
+  };
   if (out_receipt->destination == NULL || out_receipt->reservation_id == NULL
       || out_receipt->parent_identity == NULL
       || out_receipt->stage_basename == NULL
@@ -356,11 +360,11 @@ wyctl_publication_backend_stage_exact (const WyctlPublicationBackendVTable
   if (vtable == NULL || vtable->stage_exact == NULL
       || !wyctl_publication_plan_is_valid (plan)
       || !wyctl_publication_expected_credential_is_valid (credential_id,
-          credential_secret))
+      credential_secret))
     return WYRELOG_E_INVALID;
 
   rc = vtable->stage_exact (self, plan, credential_id, credential_secret,
-      out_receipt, out_result, out_replayed);
+          out_receipt, out_result, out_replayed);
   if (rc != WYRELOG_E_OK)
     return rc;
   if (!wyctl_publication_result_is_valid (out_result))
@@ -407,7 +411,7 @@ wyctl_publication_backend_receipt_target_acquire (const
     return WYRELOG_E_INVALID;
 
   rc = vtable->receipt_target_acquire (self, plan, receipt,
-      require_destination, out_lease, out_kind);
+          require_destination, out_lease, out_kind);
   if (rc != WYRELOG_E_OK) {
     if (*out_lease != NULL)
       vtable->receipt_target_release (self, *out_lease);
@@ -416,11 +420,11 @@ wyctl_publication_backend_receipt_target_acquire (const
     return rc;
   }
   if ((*out_kind == WYCTL_PUBLICATION_RECEIPT_TARGET_DESTINATION
-          && *out_lease == NULL)
+      && *out_lease == NULL)
       || (*out_kind == WYCTL_PUBLICATION_RECEIPT_TARGET_STAGE
-          && (require_destination || *out_lease == NULL))
+      && (require_destination || *out_lease == NULL))
       || (*out_kind == WYCTL_PUBLICATION_RECEIPT_TARGET_FOREIGN_OR_UNCERTAIN
-          && *out_lease != NULL)
+      && *out_lease != NULL)
       || *out_kind < WYCTL_PUBLICATION_RECEIPT_TARGET_STAGE
       || *out_kind > WYCTL_PUBLICATION_RECEIPT_TARGET_FOREIGN_OR_UNCERTAIN) {
     if (*out_lease != NULL)
@@ -445,10 +449,10 @@ wyctl_publication_backend_receipt_target_inspect (const
   wyctl_publication_result_clear (out_result);
   if (vtable == NULL || vtable->receipt_target_inspect == NULL
       || lease == NULL || !wyctl_publication_expected_credential_is_valid
-      (expected_credential_id, expected_credential_secret))
+        (expected_credential_id, expected_credential_secret))
     return WYRELOG_E_INVALID;
   wyrelog_error_t rc = vtable->receipt_target_inspect (self, lease,
-      expected_credential_id, expected_credential_secret, out_result);
+          expected_credential_id, expected_credential_secret, out_result);
   return rc == WYRELOG_E_OK && !wyctl_publication_result_is_valid (out_result)
       ? WYRELOG_E_INVALID : rc;
 }
@@ -466,10 +470,10 @@ wyctl_publication_backend_receipt_target_commit (const
   wyctl_publication_result_clear (out_result);
   if (vtable == NULL || vtable->receipt_target_commit == NULL || lease == NULL
       || !wyctl_publication_expected_credential_is_valid
-      (expected_credential_id, expected_credential_secret))
+        (expected_credential_id, expected_credential_secret))
     return WYRELOG_E_INVALID;
   wyrelog_error_t rc = vtable->receipt_target_commit (self, lease,
-      expected_credential_id, expected_credential_secret, out_result);
+          expected_credential_id, expected_credential_secret, out_result);
   return rc == WYRELOG_E_OK && !wyctl_publication_result_is_valid (out_result)
       ? WYRELOG_E_INVALID : rc;
 }
@@ -497,7 +501,7 @@ wyctl_publication_credential_document_encode (const gchar *credential_id,
   *out_document = NULL;
   if (!string_is_present (credential_id)
       || !wyl_service_credential_id_is_canonical (credential_id,
-          strlen (credential_id))
+      strlen (credential_id))
       || !credential_secret_is_valid (credential_secret))
     return WYRELOG_E_INVALID;
 
@@ -510,9 +514,9 @@ wyctl_publication_credential_document_encode (const gchar *credential_id,
   return WYRELOG_E_OK;
 }
 
-wyrelog_error_t
-wyctl_publication_credential_document_decode (const gchar *document,
-    gsize document_len, gchar **out_credential_id,
+static wyrelog_error_t
+credential_document_decode (const gchar *document,
+    gsize document_len, gboolean data_credential, gchar **out_credential_id,
     WyctlSensitiveText *out_credential_secret)
 {
   const gchar *p;
@@ -537,22 +541,25 @@ wyctl_publication_credential_document_decode (const gchar *document,
     return WYRELOG_E_INVALID;
   if (*p++ != '{')
     return WYRELOG_E_INVALID;
-  if (g_str_has_prefix (p, "\"version\":1,\"credential_id\":\"") == FALSE)
+  const gchar *prefix = data_credential ? "\"credential_id\":\""
+      : "\"version\":1,\"credential_id\":\"";
+  if ((gsize) (end - p) < strlen (prefix) || !g_str_has_prefix (p, prefix))
     return WYRELOG_E_INVALID;
-  p += strlen ("\"version\":1,\"credential_id\":\"");
+  p += strlen (prefix);
   id_start = p;
   if ((gsize) (end - p) < WYL_SERVICE_CREDENTIAL_ID_LEN + 24)
     return WYRELOG_E_INVALID;
   if (p[WYL_SERVICE_CREDENTIAL_ID_LEN] != '"'
       || p[WYL_SERVICE_CREDENTIAL_ID_LEN + 1] != ','
       || g_str_has_prefix (p + WYL_SERVICE_CREDENTIAL_ID_LEN + 2,
-          "\"credential_secret\":\"") == FALSE)
+      "\"credential_secret\":\"") == FALSE)
     return WYRELOG_E_INVALID;
   credential_id = g_strndup (id_start, WYL_SERVICE_CREDENTIAL_ID_LEN);
   if (credential_id == NULL)
     return WYRELOG_E_NOMEM;
-  if (!wyl_service_credential_id_is_canonical (credential_id,
-          WYL_SERVICE_CREDENTIAL_ID_LEN)) {
+  if (!(data_credential ? wyl_data_credential_id_is_canonical (credential_id,
+      WYL_SERVICE_CREDENTIAL_ID_LEN)
+      : wyl_service_credential_id_is_canonical (credential_id, WYL_SERVICE_CREDENTIAL_ID_LEN))) {
     g_free (credential_id);
     return WYRELOG_E_INVALID;
   }
@@ -560,6 +567,7 @@ wyctl_publication_credential_document_decode (const gchar *document,
   secret_start = p + WYL_SERVICE_CREDENTIAL_ID_LEN + 2
       + strlen ("\"credential_secret\":\"");
   if ((gsize) (end - secret_start) < WYL_SERVICE_CREDENTIAL_SECRET_TEXT_LEN + 2
+      || (data_credential && (gsize) (end - secret_start) != WYL_SERVICE_CREDENTIAL_SECRET_TEXT_LEN + 2)
       || secret_start[WYL_SERVICE_CREDENTIAL_SECRET_TEXT_LEN] != '"'
       || secret_start[WYL_SERVICE_CREDENTIAL_SECRET_TEXT_LEN + 1] != '}') {
     g_free (credential_id);
@@ -584,8 +592,24 @@ wyctl_publication_credential_document_decode (const gchar *document,
 }
 
 wyrelog_error_t
-    wyctl_publication_backend_conformance_run
-    (const WyctlPublicationBackendVTable * vtable, gpointer self,
+wyctl_publication_credential_document_decode (const gchar *document,
+    gsize document_len, gchar **out_credential_id, WyctlSensitiveText *out_credential_secret)
+{
+  return credential_document_decode (document, document_len, FALSE,
+             out_credential_id, out_credential_secret);
+}
+
+wyrelog_error_t
+wyctl_data_credential_document_decode (const gchar *document,
+    gsize document_len, gchar **out_credential_id, WyctlSensitiveText *out_credential_secret)
+{
+  return credential_document_decode (document, document_len, TRUE,
+             out_credential_id, out_credential_secret);
+}
+
+wyrelog_error_t
+wyctl_publication_backend_conformance_run
+  (const WyctlPublicationBackendVTable * vtable, gpointer self,
     const gchar * destination, const gchar * parent_identity,
     const gchar * credential_id, const gchar * credential_secret,
     WyctlPublicationResult * out_result)
@@ -600,7 +624,7 @@ wyrelog_error_t
     return WYRELOG_E_INVALID;
   if (!string_is_present (credential_id)
       || !wyl_service_credential_id_is_canonical (credential_id,
-          strlen (credential_id))
+      strlen (credential_id))
       || !credential_secret_is_valid (credential_secret))
     return WYRELOG_E_INVALID;
   wyctl_publication_result_clear (out_result);
@@ -681,7 +705,7 @@ wyrelog_error_t
   if (vtable->inspect != NULL) {
     WyctlPublicationResult inspect_result = { 0 };
     rc = vtable->inspect (self, &receipt, credential_id, sensitive,
-        &inspect_result);
+            &inspect_result);
     if (rc != WYRELOG_E_OK
         || !wyctl_publication_result_is_valid (&inspect_result)) {
       wyctl_publication_plan_clear (&plan);
@@ -694,7 +718,7 @@ wyrelog_error_t
   if (vtable->resync != NULL) {
     WyctlPublicationResult resync_result = { 0 };
     rc = vtable->resync (self, &receipt, credential_id, sensitive,
-        &resync_result);
+            &resync_result);
     if (rc != WYRELOG_E_OK
         || !wyctl_publication_result_is_valid (&resync_result)) {
       wyctl_publication_plan_clear (&plan);
@@ -707,7 +731,7 @@ wyrelog_error_t
   if (vtable->cleanup != NULL) {
     WyctlPublicationResult cleanup_result = { 0 };
     rc = vtable->cleanup (self, &receipt, credential_id, sensitive,
-        &cleanup_result);
+            &cleanup_result);
     if (rc != WYRELOG_E_OK
         || !wyctl_publication_result_is_valid (&cleanup_result)) {
       wyctl_publication_plan_clear (&plan);
@@ -721,9 +745,10 @@ wyrelog_error_t
 
   if (result.version == 0) {
     result = (WyctlPublicationResult) {
-    .version = WYCTL_PUBLICATION_RESULT_VERSION,.kind =
+      .version = WYCTL_PUBLICATION_RESULT_VERSION,.kind =
           WYCTL_PUBLICATION_RESULT_PRECOMMIT_FAILED,.exact_identity =
-          FALSE,.cleanup_required = FALSE,};
+          FALSE,.cleanup_required = FALSE,
+    };
   }
 
   *out_result = result;

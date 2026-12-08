@@ -39,6 +39,9 @@ typedef struct
   gchar *daemon_url;
   gchar *timeout_ms_arg;
   gchar *ca_file;
+  gchar *remote_tls;
+  gchar *remote_tls_verify;
+  gboolean data_client;
   GTlsDatabase *tls_database;
   gboolean allow_remote_http;
   gboolean show_version;
@@ -392,6 +395,8 @@ wyctl_options_clear (WyctlOptions *opts)
 {
   g_clear_pointer (&opts->daemon_url, g_free);
   g_clear_pointer (&opts->ca_file, g_free);
+  g_clear_pointer (&opts->remote_tls, g_free);
+  g_clear_pointer (&opts->remote_tls_verify, g_free);
   g_clear_object (&opts->tls_database);
   g_clear_pointer (&opts->timeout_ms_arg, g_free);
   /* opts->settings is borrowed from main()'s GSettings owner. */
@@ -1128,15 +1133,44 @@ daemon_url_is_valid (const gchar *daemon_url)
 static wyrelog_error_t
 wyctl_new_client (const WyctlOptions *opts, const gchar *url, WylClient **client)
 {
-  if (!wyl_client_human_url_is_allowed (url, opts->allow_remote_http)) {
+  gboolean verify_off = g_strcmp0 (opts->remote_tls_verify, "off") == 0;
+  gboolean allow_http = opts->allow_remote_http || g_strcmp0 (opts->remote_tls, "off") == 0;
+  if (!wyl_client_human_url_is_allowed (url, allow_http)) {
     g_printerr ("wyctl: daemon URL requires HTTPS or explicit development HTTP\n");
     return WYRELOG_E_INVALID;
   }
-  wyrelog_error_t rc = wyl_client_new (url, client);
-  if (rc == WYRELOG_E_OK)
-    wyl_client_configure_transport (*client, opts->allow_remote_http,
-        opts->tls_database);
-  return rc;
+  g_autoptr (GUri) uri = g_uri_parse (url, G_URI_FLAGS_NONE, NULL);
+  gboolean plaintext = g_str_equal (g_uri_get_scheme (uri), "http")
+      && !wyl_client_secret_url_is_canonical_literal_loopback (url);
+  if (opts->data_client && (verify_off || plaintext) && g_strcmp0 (url, opts->daemon_url) != 0) {
+    g_printerr ("wyctl: insecure transport options require the exact explicit daemon URL\n");
+    return WYRELOG_E_INVALID;
+  }
+  wyrelog_error_t rc;
+  if (opts->data_client) {
+    WylClientDataTransport transport = WYL_CLIENT_DATA_TRANSPORT_DEFAULT;
+    if (allow_http)
+      transport |= WYL_CLIENT_DATA_TRANSPORT_ALLOW_HTTP;
+    if (verify_off)
+      transport |= WYL_CLIENT_DATA_TRANSPORT_SKIP_TLS_VERIFY;
+    rc = wyl_client_new_for_data (url, transport, NULL, client);
+  } else {
+    rc = wyl_client_new (url, client);
+  }
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  wyl_client_configure_transport (*client, allow_http, opts->tls_database);
+  if (plaintext || verify_off) {
+    g_autofree gchar *origin = g_uri_join (G_URI_FLAGS_NONE, g_uri_get_scheme (uri),
+            NULL, g_uri_get_host (uri), g_uri_get_port (uri), "", NULL, NULL);
+    g_autofree gchar *safe_origin = g_strescape (origin, NULL);
+    if (plaintext)
+      g_printerr ("wyctl: warning: credential or token travels unencrypted to %s\n",
+          safe_origin);
+    if (verify_off)
+      g_printerr ("wyctl: warning: server identity is not verified for %s\n", safe_origin);
+  }
+  return WYRELOG_E_OK;
 }
 
 /* Do not construct GIO's GNOME resolver until its schemas are reachable:
@@ -1593,18 +1627,19 @@ static int fact_remote_exit (WylClient *client, const gchar *command,
     wyrelog_error_t rc, const gchar *fallback_code);
 
 static int
-run_auth_service_token (const WyctlOptions *global_opts, gint argc,
-    gchar **argv)
+run_auth_credential_token (const WyctlOptions *global_opts, gint argc,
+    gchar **argv, gboolean data_credential)
 {
+  const gchar *command = data_credential ? "auth data-token" : "auth service-token";
   g_auto (WyctlServiceTokenOptions) opts = { 0 };
   GOptionEntry entries[] = {
     {"credential-file", 0, 0, G_OPTION_ARG_STRING, &opts.credential_file,
-     "Protected service credential file", "PATH"},
+     "Protected credential file", "PATH"},
     {"token-output", 0, 0, G_OPTION_ARG_STRING, &opts.token_output,
      "Protected access-token output path", "PATH"},
     {NULL}
   };
-  g_autoptr (GOptionContext) context = g_option_context_new ("service-token");
+  g_autoptr (GOptionContext) context = g_option_context_new (command);
   g_autoptr (GError) error = NULL;
   g_option_context_add_main_entries (context, entries, NULL);
   g_option_context_set_description (context,
@@ -1633,7 +1668,9 @@ run_auth_service_token (const WyctlOptions *global_opts, gint argc,
   g_autofree gchar *daemon_url = wyctl_resolve_string_option
         (global_opts->daemon_url, global_opts->settings, "daemon-url");
   if (daemon_url == NULL || !daemon_url_is_valid (daemon_url)
-      || !wyl_client_secret_url_is_canonical_literal_loopback (daemon_url)) {
+      || !(data_credential ? wyl_client_human_url_is_allowed (daemon_url,
+      global_opts->allow_remote_http || g_strcmp0 (global_opts->remote_tls, "off") == 0)
+      : wyl_client_secret_url_is_canonical_literal_loopback (daemon_url))) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
   }
@@ -1641,16 +1678,18 @@ run_auth_service_token (const WyctlOptions *global_opts, gint argc,
   WyctlTokenFileStatus file_status = wyctl_token_file_read
         (opts.credential_file, &raw);
   if (file_status != WYCTL_TOKEN_FILE_OK) {
-    g_printerr ("wyctl: unable to read service credential file: %s\n",
-        opts.credential_file);
+    g_printerr ("wyctl: unable to read %s credential file: %s\n",
+        data_credential ? "data" : "service", opts.credential_file);
     return 2;
   }
   g_auto (WyctlSensitiveText) credential_secret = { 0 };
   g_autofree gchar *credential_id = NULL;
-  if (wyctl_publication_credential_document_decode (raw, strlen (raw),
-      &credential_id, &credential_secret) != WYRELOG_E_OK) {
+  wyrelog_error_t decode_rc = data_credential
+      ? wyctl_data_credential_document_decode (raw, strlen (raw), &credential_id, &credential_secret)
+      : wyctl_publication_credential_document_decode (raw, strlen (raw), &credential_id, &credential_secret);
+  if (decode_rc != WYRELOG_E_OK) {
     wyctl_token_file_free_sensitive (g_steal_pointer (&raw), 0);
-    g_printerr ("wyctl: invalid service credential file\n");
+    g_printerr ("wyctl: invalid %s credential file\n", data_credential ? "data" : "service");
     return 2;
   }
   wyctl_token_file_free_sensitive (g_steal_pointer (&raw), 0);
@@ -1667,7 +1706,7 @@ run_auth_service_token (const WyctlOptions *global_opts, gint argc,
   g_autoptr (WylClient) client = NULL;
   if (wyctl_new_client (global_opts, daemon_url, &client) != WYRELOG_E_OK) {
     wyctl_sensitive_text_clear (&credential_secret);
-    g_printerr ("wyctl: service token exchange failed\n");
+    g_printerr ("wyctl: %s failed\n", command);
     return 1;
   }
   guint timeout_ms = 0;
@@ -1681,11 +1720,11 @@ run_auth_service_token (const WyctlOptions *global_opts, gint argc,
   }
   wyl_client_set_timeout_ms (client, timeout_ms);
   g_auto (WylClientServiceTokenResult) result = { 0 };
-  wyrelog_error_t rc = wyl_client_service_token_exchange (client, &request,
-          &result);
+  wyrelog_error_t rc = data_credential ? wyl_client_data_token_exchange (client, &request, &result)
+      : wyl_client_service_token_exchange (client, &request, &result);
   wyctl_sensitive_text_clear (&credential_secret);
   if (rc != WYRELOG_E_OK)
-    return fact_remote_exit (client, "auth service-token", rc,
+    return fact_remote_exit (client, command, rc,
                "service_token_exchange_failed");
   WyctlTokenFileStatus output_status = wyctl_token_file_write_protected
         (opts.token_output, result.access_token.text, result.access_token.len);
@@ -2412,6 +2451,8 @@ fact_remote_exit (WylClient *client, const gchar *command,
   if (shown == NULL)
     shown = "failed";
   g_printerr ("wyctl: %s failed: %s\n", command, shown);
+  if (g_strcmp0 (shown, "tls_certificate_verification_failed") == 0)
+    g_printerr ("wyctl: for a private CA or self-signed server, use --remote-ca-file with its trust anchor\n");
   guint status = client != NULL ? wyl_client_get_last_http_status (client) : 0;
   /* The generic decision/audit sender preserves its IO return contract.
    * Use its HTTP status while retaining explicit mappings from other APIs. */
@@ -6547,7 +6588,9 @@ run_auth (const WyctlOptions *global_opts, gint argc, gchar **argv)
     return 2;
   }
   if (g_strcmp0 (argv[1], "service-token") == 0)
-    return run_auth_service_token (global_opts, argc - 1, argv + 1);
+    return run_auth_credential_token (global_opts, argc - 1, argv + 1, FALSE);
+  if (g_strcmp0 (argv[1], "data-token") == 0)
+    return run_auth_credential_token (global_opts, argc - 1, argv + 1, TRUE);
   if (g_strcmp0 (argv[1], "login") == 0)
     return run_auth_login (global_opts, argc - 1, argv + 1);
   if (g_strcmp0 (argv[1], "refresh") == 0)
@@ -9322,6 +9365,12 @@ main (int argc, char **argv)
      "Daemon probe timeout in milliseconds", "N"},
     {"ca-file", 0, 0, G_OPTION_ARG_FILENAME, &opts.ca_file,
      "Trust this CA bundle for Wyrelog HTTPS", "FILE"},
+    {"remote-ca-file", 0, 0, G_OPTION_ARG_FILENAME, &opts.ca_file,
+     "Trust this CA bundle for Wyrelog HTTPS", "FILE"},
+    {"remote-tls", 0, 0, G_OPTION_ARG_STRING, &opts.remote_tls,
+     "Data transport: on (default) or off to allow plaintext HTTP", "MODE"},
+    {"remote-tls-verify", 0, 0, G_OPTION_ARG_STRING, &opts.remote_tls_verify,
+     "Data HTTPS verification: on (default) or off", "MODE"},
     {"allow-remote-http", 0, 0, G_OPTION_ARG_NONE, &opts.allow_remote_http,
      "Allow plaintext to the supplied development daemon URL", NULL},
     {"version", 0, 0, G_OPTION_ARG_NONE, &opts.show_version,
@@ -9353,7 +9402,7 @@ main (int argc, char **argv)
       "  audit                      Query the audit trail\n"
       "  key                        Inspect and rotate policy keys\n"
       "  mfa                        Enroll or reset TOTP factors\n"
-      "  auth                       Exchange service credentials for tokens\n"
+      "  auth                       Exchange credentials and manage human sessions\n"
       "  service-management         Arm the service-management authority\n"
       "  user                       Manage human users\n"
       "  service-principal          Manage service principals\n"
@@ -9366,6 +9415,51 @@ main (int argc, char **argv)
     return 2;
   }
 
+  /* Open the GSettings handle once and thread it into every
+   * subcommand via WyctlOptions so the resolver can supply defaults
+   * for unset CLI flags. NULL when the schema is missing or the
+   * operator set WYCTL_DISABLE_GSETTINGS=1; the resolver tolerates
+   * that and degrades to CLI-only. */
+  wyctl_enable_settings_diagnostics ();
+  g_autoptr (GSettings) settings = wyctl_open_settings ();
+  opts.settings = settings;
+
+  gboolean data_exchange = argc > 2 && g_str_equal (argv[1], "auth")
+      && g_str_equal (argv[2], "data-token");
+  gboolean data_operation = data_exchange || (argc > 2
+      && ((g_str_equal (argv[1], "datalog") && g_str_equal (argv[2], "query"))
+      || (g_str_equal (argv[1], "fact") && (g_str_equal (argv[2], "put")
+      || g_str_equal (argv[2], "retract") || g_str_equal (argv[2], "update")))));
+  if (data_operation && opts.daemon_url == NULL && !opts.allow_remote_http
+      && opts.remote_tls == NULL && opts.remote_tls_verify == NULL) {
+    g_autofree gchar *saved_url = wyctl_resolve_string_option (NULL, settings, "daemon-url");
+    if (saved_url != NULL) {
+      opts.remote_tls = wyctl_resolve_string_option (NULL, settings, "remote-tls");
+      opts.remote_tls_verify = wyctl_resolve_string_option (NULL, settings, "remote-tls-verify");
+      if (opts.ca_file == NULL)
+        opts.ca_file = wyctl_resolve_string_option (NULL, settings, "remote-ca-file");
+      if (opts.remote_tls != NULL || opts.remote_tls_verify != NULL || opts.ca_file != NULL)
+        opts.daemon_url = g_steal_pointer (&saved_url);
+    }
+  }
+  gboolean configured_transport = opts.remote_tls != NULL || opts.remote_tls_verify != NULL;
+  opts.data_client = data_exchange || (data_operation && (configured_transport || opts.allow_remote_http));
+  if (configured_transport && (!data_operation || opts.daemon_url == NULL
+      || !wyl_client_human_url_is_allowed (opts.daemon_url, TRUE))) {
+    g_printerr ("wyctl: remote TLS options require a configured daemon URL and a data command\n");
+    return 2;
+  }
+  if ((opts.remote_tls != NULL && !g_str_equal (opts.remote_tls, "on") && !g_str_equal (opts.remote_tls, "off"))
+      || (opts.remote_tls_verify != NULL && !g_str_equal (opts.remote_tls_verify, "on")
+      && !g_str_equal (opts.remote_tls_verify, "off"))) {
+    g_printerr ("wyctl: remote TLS option values must be on or off\n");
+    return 2;
+  }
+  if (g_strcmp0 (opts.remote_tls_verify, "off") == 0
+      && (opts.ca_file != NULL || !g_str_has_prefix (opts.daemon_url, "https://"))) {
+    g_printerr ("wyctl: verification off requires an HTTPS URL and no CA override\n");
+    return 2;
+  }
   if (opts.allow_remote_http && opts.daemon_url == NULL) {
     g_printerr ("wyctl: --allow-remote-http requires an explicit --daemon-url\n");
     return 2;
@@ -9378,15 +9472,6 @@ main (int argc, char **argv)
       return 2;
     }
   }
-
-  /* Open the GSettings handle once and thread it into every
-   * subcommand via WyctlOptions so the resolver can supply defaults
-   * for unset CLI flags. NULL when the schema is missing or the
-   * operator set WYCTL_DISABLE_GSETTINGS=1; the resolver tolerates
-   * that and degrades to CLI-only. */
-  wyctl_enable_settings_diagnostics ();
-  g_autoptr (GSettings) settings = wyctl_open_settings ();
-  opts.settings = settings;
 
   if (opts.show_version) {
     g_print ("%s\n", wyrelog_version_string ());

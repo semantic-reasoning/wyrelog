@@ -9,7 +9,7 @@ import tempfile
 
 
 EXPECTED_FIELDS = {
-    "WyctlOptions": ("daemon_url", "timeout_ms_arg", "ca_file"),
+    "WyctlOptions": ("daemon_url", "timeout_ms_arg", "ca_file", "remote_tls", "remote_tls_verify"),
     "WyctlHumanAuthOptions":
         ("subject", "tenant", "token_output", "refresh_token_output",
          "access_token_file", "refresh_token_file"),
@@ -104,7 +104,7 @@ EXPECTED_PARSE_SITES = {
     "run_fact_physical_recompute": "WyctlFactPhysicalRecomputeOptions",
     "run_status": "WyctlOptions",
     "run_profile_status": "WyctlOptions",
-    "run_auth_service_token": "WyctlServiceTokenOptions",
+    "run_auth_credential_token": "WyctlServiceTokenOptions",
     "run_auth_login": "WyctlHumanAuthOptions",
     "run_auth_refresh": "WyctlHumanAuthOptions",
     "run_auth_logout": "WyctlHumanAuthOptions",
@@ -160,11 +160,16 @@ EXPECTED_ARRAY_FIELDS = {
     "WyctlTenantDataCredentialOptions": ("graphs",),
 }
 
-EXPECTED_STRING_DESTINATIONS = 297
+EXPECTED_STRING_DESTINATIONS = 300
 EXPECTED_REASSIGNMENTS = Counter({
     ("store_path", "g_steal_pointer (&store_path)"): 2,
     ("keyprovider_path", "g_steal_pointer (&keyprovider_path)"): 2,
     ("settings", "settings"): 1,
+    ("remote_tls", 'wyctl_resolve_string_option (NULL, settings, "remote-tls")'): 1,
+    ("remote_tls_verify", 'wyctl_resolve_string_option (NULL, settings, "remote-tls-verify")'): 1,
+    ("ca_file", 'wyctl_resolve_string_option (NULL, settings, "remote-ca-file")'): 1,
+    ("daemon_url", "g_steal_pointer (&saved_url)"): 1,
+    ("data_client", "data_exchange || (data_operation && (configured_transport || opts.allow_remote_http))"): 1,
     ("tls_database", "g_tls_file_database_new (ca_path, &error)"): 1,
 })
 

@@ -31,6 +31,8 @@ REQUIRED = {
     "wyl_client_service_credential_operation_status_list_for_tenant",
     "wyl_client_service_credential_operation_recover_for_tenant",
     "wyl_client_service_token_exchange",
+    "wyl_client_new_for_data",
+    "wyl_client_data_token_exchange",
     "wyl_client_service_token_result_clear",
     "wyl_client_service_principal_clear",
     "wyl_client_service_principal_create",
