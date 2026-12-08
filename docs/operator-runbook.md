@@ -3176,8 +3176,7 @@ whenever the issuer no longer holds a permission its operations need.
 #### Using a data credential from a program
 
 A program posts the file's bytes, unchanged, to the exchange route on the
-daemon host. Until remote transport (#1342) lands, the exchange and the data
-routes are served on the loopback address only:
+daemon host when it uses the loopback listener:
 
 ```sh
 curl --fail -H 'Content-Type: application/json' \
@@ -3228,6 +3227,50 @@ these codes:
 
 `wyctl auth service-token` reads service-credential files only. It refuses a
 data-credential file locally, so a program must make the exchange itself.
+
+#### Remote queries from an application backend
+
+Set `remote_data_listen` in the daemon configuration or pass
+`--remote-data-listen ENDPOINT` to enable a data endpoint. For direct HTTPS:
+
+```ini
+[daemon]
+production = true
+remote_human_mode = tls
+remote_human_cert = /etc/wyrelog/tls/server.pem
+remote_human_key = /etc/wyrelog/tls/server-key.pem
+remote_data_listen = 10.20.30.40:8444
+```
+
+The data endpoint shares the configured TLS or proxy trust settings.
+Set `remote_human_listen` to a distinct endpoint to also enable human access.
+For `proxy-unix`, configure a separate absolute socket path under a protected
+directory and route the data HTTPS virtual host to that socket. For
+`proxy-mtls`, use a separate upstream address and port with the authorized
+proxy identity. Have the proxy replace `X-Forwarded-Proto` with `https` and
+preserve the bearer header. Use the certificate and proxy configuration in
+[Remote human login with wyctl](#remote-human-login-with-wyctl).
+The data listener requires an audit and fact-store build and accepts
+`tls`, `proxy-unix`, or `proxy-mtls`. To disable it, remove the data endpoint
+setting and restart. If the data endpoint was the only remote endpoint,
+remove its TLS or proxy settings too.
+
+Issue the credential on the daemon host using the owner workflow above. Keep
+the credential file in the backend's secret store. From server-side code, POST
+the file bytes as JSON to `/auth/service-token` on the data HTTPS URL.
+Pass the returned token as a bearer to
+`POST /datalog/<tenant>/<graph>/query` on the same URL, using the query JSON
+and guard parameters shown in the loopback example. Use a client that
+verifies the certificate chain and hostname and refuses redirects on both
+calls. Re-exchange when the token expires or after rotating the credential.
+Keep credentials and tokens out of browser code and request logs. Configure
+the proxy to skip caching and body and authorization-header logging.
+
+The remote data listener accepts only owner-issued data credentials and their
+bearers. Its two POST routes support graph-scoped queries (`query`) and
+inference (`query,infer`). The exchange rate limiter has a separate budget
+from loopback. Restrict access to the application network or apply proxy
+edge limits when the listener faces untrusted traffic.
 
 #### Unknown outcomes and `--request-id`
 
@@ -4210,8 +4253,9 @@ bootstrap_admin_allow_skip_mfa = false
 | `event_spool_dir` | string | `--event-spool-dir` | Service-profile disk spool directory. |
 | `system_url` | string | `--system-url` | System-profile daemon URL the service-profile daemon forwards events to. |
 | `listen_port` | int | `--listen-port` | HTTP listen port. `0` selects an ephemeral port (used by integration tests). |
-| `remote_human_mode` | string | `--remote-human-mode` | Optional remote human ingress. Values are `tls`, `proxy-unix`, `proxy-mtls`, and `dev-http`. |
+| `remote_human_mode` | string | `--remote-human-mode` | Shared remote transport. Values are `tls`, `proxy-unix`, `proxy-mtls`, and `dev-http` (human endpoint only). |
 | `remote_human_listen` | string | `--remote-human-listen` | A numeric non-loopback IP and port (bracket IPv6 addresses) or the absolute pathname for `proxy-unix`. |
+| `remote_data_listen` | string | `--remote-data-listen` | Optional separate endpoint for data credential exchange and Datalog queries. Uses the same address format as the human endpoint. |
 | `remote_human_cert` | path | `--remote-human-cert` | HTTPS server certificate chain for `tls` or `proxy-mtls`. |
 | `remote_human_key` | path | `--remote-human-key` | HTTPS server private key for `tls` or `proxy-mtls`. |
 | `remote_human_proxy_ca` | path | `--remote-human-proxy-ca` | CA bundle used to verify the proxy in `proxy-mtls` mode. |
