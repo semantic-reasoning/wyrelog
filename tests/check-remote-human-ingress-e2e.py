@@ -118,7 +118,7 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
 
 
 def frontend(address, certs, upstream):
-    """HTTPS-only proxy fixture, with protected Unix or verified TLS upstream."""
+    """HTTPS-only proxy fixture, with a Unix, HTTPS or HTTP upstream."""
     class Proxy(QuietHandler):
         def forward(self):
             headers = {key: value for key, value in self.headers.items()
@@ -138,7 +138,7 @@ def frontend(address, certs, upstream):
             self.end_headers()
             self.wfile.write(response)
 
-        do_GET = do_POST = forward
+        do_GET = do_POST = do_DELETE = forward
 
     return serve(address, Proxy, certs)
 
@@ -572,7 +572,9 @@ def disposable_daemon(daemon, templates, root, mode, mode_args, port):
             '--operation-root', str(root / 'operations'),
             '--credential-publication-root', str(root / 'publication'),
             '--bootstrap-admin-subject', 'admin', '--bootstrap-admin-allow-skip-mfa',
-            '--remote-human-mode', mode, *mode_args]
+            *mode_args]
+    if mode is not None:
+        args += ['--remote-human-mode', mode]
     log = root / 'daemon.log'
     if mode == 'dev-http':
         conf = root / 'production.conf'
@@ -612,7 +614,7 @@ def disposable_daemon(daemon, templates, root, mode, mode_args, port):
             stop_daemon(process, primary_error=sys.exc_info()[1])
 
 
-def exercise(mode, daemon, cli, templates, root, certs, address, writes):
+def exercise(mode, daemon, cli, templates, root, certs, address, writes, plaintext_data=False):
     local_port = free_port('127.0.0.1')
     backend_port = free_port(address)
     backend_socket = root / 'upstream.sock'
@@ -633,7 +635,9 @@ def exercise(mode, daemon, cli, templates, root, certs, address, writes):
     if mode == 'tls':
         config = root / 'data.conf'
         config.write_text(f'[daemon]\nremote_data_listen={data_endpoint}\n'
-                          f'remote_data_writes={str(writes).lower()}\n', encoding='ascii')
+                          f'remote_data_writes={str(writes).lower()}\n'
+                          + ('remote_data_tls=off\n' if plaintext_data else ''),
+                          encoding='ascii')
         args += ['--config', str(config)]
         duplicate = subprocess.run([daemon, '--remote-human-mode', mode, *args,
                                     '--remote-data-listen', endpoint, '--check'],
@@ -719,7 +723,19 @@ def exercise(mode, daemon, cli, templates, root, certs, address, writes):
         remote.verify_lifecycle(admin_totp, data_check)
 
     with disposable_daemon(daemon, templates, root, mode, args, local_port), ExitStack() as stack:
-        if mode == 'proxy-unix':
+        if plaintext_data:
+            raw = partial(connect, data_port, tls=False)
+            assert request(raw(), '/auth/login', 'POST',
+                           headers={'X-Forwarded-Proto': 'https'})[0] == 404
+            assert request(raw(), '/profile/status')[0] == 404
+            assert request(raw(), '/auth/service-token', 'POST', body=b'{}')[0] == 400
+            assert 'uses plaintext HTTP and expects a TLS-terminating proxy' in (
+                root / 'daemon.log').read_text(encoding='utf-8')
+            local = Workflow(root, cli, f'http://127.0.0.1:{local_port}', [])
+            assert 'remote_data_transport=plaintext' in local.run('profile', 'status').stdout
+            data = stack.enter_context(frontend(address, certs, raw))
+            sequence(backend_port, data)
+        elif mode == 'proxy-unix':
             for path in (backend_socket, data_socket):
                 assert path.stat().st_mode & 0o777 == 0o660
             assert request(UnixHTTP(backend_socket), '/healthz')[0] == 403
@@ -754,9 +770,23 @@ def exercise(mode, daemon, cli, templates, root, certs, address, writes):
     if mode == 'tls':
         data_only = root / 'data-only'
         data_only.mkdir(mode=0o700)
-        with disposable_daemon(daemon, templates, data_only, mode, args[2:], local_port):
-            assert request(connect(data_port), '/auth/service-token', 'POST', body=b'{}')[0] == 400
-            assert request(connect(data_port), '/auth/login', 'POST')[0] == 404
+        data_only_args = ['--remote-data-listen', data_endpoint, '--remote-data-tls=off'] if (
+            plaintext_data) else args[2:]
+        with disposable_daemon(daemon, templates, data_only, None if plaintext_data else mode,
+                               data_only_args, local_port):
+            assert request(connect(data_port, tls=not plaintext_data), '/auth/service-token',
+                           'POST', body=b'{}')[0] == 400
+            assert request(connect(data_port, tls=not plaintext_data), '/auth/login', 'POST')[0] == 404
+        if plaintext_data:
+            for bad_args, error in (
+                (['--remote-data-tls=off'], b'requires a remote data endpoint'),
+                (['--remote-data-listen', data_endpoint, '--remote-data-tls=maybe'],
+                 b'remote_data_tls must be on or off'),
+                (['--remote-data-listen', '0.0.0.0:9999', '--remote-data-tls=off'],
+                 b'specific non-loopback numeric IP and port'),
+            ):
+                bad = subprocess.run([daemon, *bad_args, '--check'], capture_output=True, timeout=10)
+                assert bad.returncode and error in bad.stderr, bad.stderr
 
 
 def main():
@@ -765,7 +795,7 @@ def main():
     if address is None or shutil.which('openssl') is None:
         print('requires a non-loopback private IPv4 address and openssl')
         return 77
-    modes = only_modes or ['tls', 'tls-readonly', 'proxy-unix', 'proxy-mtls', 'dev-http']
+    modes = only_modes or ['tls', 'tls-readonly', 'data-plaintext', 'proxy-unix', 'proxy-mtls', 'dev-http']
     with tempfile.TemporaryDirectory(prefix='wyrelog-human-') as directory:
         root = Path(directory)
         certificates(root, address)
@@ -773,9 +803,10 @@ def main():
         for mode in modes:
             state = root / mode
             state.mkdir(mode=0o700)
-            transport = 'tls' if mode == 'tls-readonly' else mode
+            transport = 'tls' if mode in ('tls-readonly', 'data-plaintext') else mode
             exercise(transport, daemon, cli, templates, state, root, address,
-                     writes=mode not in ('dev-http', 'tls-readonly'))
+                     writes=mode not in ('dev-http', 'tls-readonly'),
+                     plaintext_data=mode == 'data-plaintext')
             print(f'{mode}: remote MFA and human lifecycle passed', flush=True)
     return 0
 

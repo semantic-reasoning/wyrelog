@@ -3228,7 +3228,7 @@ these codes:
 `wyctl auth service-token` reads service-credential files only. It refuses a
 data-credential file locally, so a program must make the exchange itself.
 
-#### Remote queries from an application backend
+#### Remote data access from an application backend
 
 Set `remote_data_listen` in the daemon configuration or pass
 `--remote-data-listen ENDPOINT` to enable a data endpoint. For direct HTTPS:
@@ -3254,6 +3254,17 @@ The data listener requires an audit and fact-store build and accepts
 `tls`, `proxy-unix`, or `proxy-mtls`. To disable it, remove the data endpoint
 setting and restart. If the data endpoint was the only remote endpoint,
 remove its TLS or proxy settings too.
+
+To terminate TLS at a reverse proxy and forward over TCP, explicitly set
+`remote_data_tls = off` (or `--remote-data-tls=off`) and set
+`remote_data_listen` to a specific backend IP and port reachable only by the
+proxy. Leave the client-facing proxy URL on HTTPS. The daemon logs a startup
+warning and reports `remote_data_transport=plaintext` in local
+`wyctl profile status` and `wyrelogd --profile-info`. It does not enforce
+proxy-only reachability or infer TLS off from a missing certificate. The
+setting applies to the data endpoint, including when a separate human
+endpoint uses TLS. For a data-only plaintext configuration, omit all
+`remote_human_*` settings.
 
 Issue the credential on the daemon host using the owner workflow above. Keep
 the credential file in the backend's secret store. From server-side code, POST
@@ -4265,6 +4276,7 @@ bootstrap_admin_allow_skip_mfa = false
 | `remote_human_mode` | string | `--remote-human-mode` | Shared remote transport. Values are `tls`, `proxy-unix`, `proxy-mtls`, and `dev-http` (human endpoint only). |
 | `remote_human_listen` | string | `--remote-human-listen` | A numeric non-loopback IP and port (bracket IPv6 addresses) or the absolute pathname for `proxy-unix`. |
 | `remote_data_listen` | string | `--remote-data-listen` | Optional separate endpoint for data credential exchange and Datalog queries. Uses the same address format as the human endpoint. |
+| `remote_data_tls` | string | `--remote-data-tls` | Defaults to `on`. Set to `off` to bind a plaintext TCP data endpoint behind a TLS-terminating proxy. |
 | `remote_data_writes` | bool | `--remote-data-writes` | Enable credential-scoped fact append, retract and update on a configured data endpoint. Defaults to false. |
 | `remote_human_cert` | path | `--remote-human-cert` | HTTPS server certificate chain for `tls` or `proxy-mtls`. |
 | `remote_human_key` | path | `--remote-human-key` | HTTPS server private key for `tls` or `proxy-mtls`. |

@@ -503,6 +503,7 @@ typedef struct _WylDaemonHttpContext
   gchar *system_url;
   gchar *event_spool_dir;
   guint event_queue_limit;
+  const gchar *remote_data_transport;
   GHashTable *sessions_by_id;
   /* SHA-256(client secret) -> owned human session. Never keyed by identity. */
   GHashTable *sessions_by_digest;
@@ -2406,6 +2407,7 @@ wyl_daemon_http_context_new (const WylDaemonOptions *opts, WylHandle *handle,
   ctx->system_url = g_strdup (opts->system_url);
   ctx->event_spool_dir = g_strdup (opts->event_spool_dir);
   ctx->event_queue_limit = opts->event_queue_limit;
+  ctx->remote_data_transport = wyl_daemon_remote_data_transport_name (opts);
   ctx->dispatch_context = g_main_context_ref_thread_default ();
   ctx->sessions_by_digest =
       g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_object_unref);
@@ -8707,6 +8709,8 @@ profile_status_handler (SoupServer *server, SoupServerMessage *msg,
   g_string_append_printf (body, ",\"event_queue_limit\":%u}",
       ctx->event_queue_limit);
 
+  soup_message_headers_replace (soup_server_message_get_response_headers (msg),
+      "Wyrelog-Remote-Data-Transport", ctx->remote_data_transport);
   attach_request_id_header (msg);
   soup_server_message_set_status (msg, 200, NULL);
   soup_server_message_set_response (msg, "application/json",
@@ -22834,7 +22838,8 @@ wyl_daemon_start_http_server_with_runtime (const WylDaemonOptions *opts,
     return NULL;
   }
 
-  if (opts->remote_human_mode_resolved != WYL_REMOTE_HUMAN_DISABLED)
+  if (opts->remote_human_mode_resolved != WYL_REMOTE_HUMAN_DISABLED
+      || opts->remote_data_plaintext)
     g_signal_connect (server, "request-started",
         G_CALLBACK (remote_human_request_started), NULL);
   return server;

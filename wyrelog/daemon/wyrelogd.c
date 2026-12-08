@@ -327,6 +327,7 @@ main (int argc, char **argv)
         (opts.fact_root != NULL && opts.fact_root[0] != '\0' &&
         opts.fact_store_mode != NULL) ? opts.fact_store_mode : "");
     g_print ("listen_port=%d\n", opts.listen_port);
+    g_print ("remote_data_transport=%s\n", wyl_daemon_remote_data_transport_name (&opts));
     g_print ("system_url=%s\n", opts.system_url != NULL ? opts.system_url : "");
     g_print ("event_spool_dir=%s\n",
         opts.event_spool_dir != NULL ? opts.event_spool_dir : "");
