@@ -12,6 +12,7 @@ typedef struct
   gchar *socket_path;
   GSocketAddress *data_address;
   gboolean data_plaintext;
+  gboolean data_mtls;
   gchar *data_socket_path;
   GTlsCertificate *proxy_identity;
 } WylRemoteHumanIngress;
@@ -127,6 +128,18 @@ wyl_daemon_http_listen_remote (SoupServer *server,
       && !opts->remote_data_plaintext)
     return TRUE;
 
+  gboolean mutual_tls = opts->remote_human_mode_resolved == WYL_REMOTE_HUMAN_PROXY_MTLS
+      || opts->remote_data_client_ca != NULL;
+  if (mutual_tls) {
+#if SOUP_CHECK_VERSION(3, 2, 0)
+    soup_server_set_tls_database (server, opts->remote_human_tls_database);
+    soup_server_set_tls_auth_mode (server, G_TLS_AUTHENTICATION_REQUIRED);
+#else
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+        "remote mutual TLS requires libsoup 3.2 or later");
+    return FALSE;
+#endif
+  }
   gboolean listening = FALSE;
   switch (opts->remote_human_mode_resolved) {
     case WYL_REMOTE_HUMAN_PROXY_UNIX:
@@ -143,15 +156,6 @@ wyl_daemon_http_listen_remote (SoupServer *server,
 #endif
       break;
     case WYL_REMOTE_HUMAN_PROXY_MTLS:
-#if SOUP_CHECK_VERSION(3, 2, 0)
-      soup_server_set_tls_database (server, opts->remote_human_tls_database);
-      soup_server_set_tls_auth_mode (server, G_TLS_AUTHENTICATION_REQUIRED);
-#else
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-          "proxy-mtls requires libsoup 3.2 or later");
-      return FALSE;
-#endif
-      G_GNUC_FALLTHROUGH;
     case WYL_REMOTE_HUMAN_TLS:
       soup_server_set_tls_certificate (server, opts->remote_human_tls);
       listening = (opts->remote_human_address == NULL
@@ -190,6 +194,7 @@ wyl_daemon_http_listen_remote (SoupServer *server,
   ingress->data_address = opts->remote_data_address != NULL
       ? g_object_ref (opts->remote_data_address) : NULL;
   ingress->data_plaintext = opts->remote_data_plaintext;
+  ingress->data_mtls = opts->remote_data_client_ca != NULL;
   if (!ingress->data_plaintext)
     ingress->data_socket_path = g_strdup (opts->remote_data_listen);
   ingress->proxy_identity = opts->remote_human_proxy_identity != NULL
@@ -214,6 +219,15 @@ matches_remote_address (GSocketAddress *local, GSocketAddress *configured)
 
 #if SOUP_CHECK_VERSION(3, 2, 0)
 static gboolean
+data_accept_certificate (SoupServerMessage *msg, GTlsCertificate *peer,
+    GTlsCertificateFlags errors, gpointer unused)
+{
+  (void) msg;
+  (void) unused;
+  return peer != NULL && errors == 0;
+}
+
+static gboolean
 proxy_accept_certificate (SoupServerMessage *msg, GTlsCertificate *peer,
     GTlsCertificateFlags errors, GTlsCertificate *identity)
 {
@@ -234,6 +248,8 @@ wyl_daemon_http_prepare_remote_human_handshake (SoupServer *server,
   if (ingress != NULL && ingress->mode == WYL_REMOTE_HUMAN_PROXY_MTLS)
     g_signal_connect_object (msg, "accept-certificate",
         G_CALLBACK (proxy_accept_certificate), ingress->proxy_identity, 0);
+  else if (ingress != NULL && ingress->data_mtls)
+    g_signal_connect (msg, "accept-certificate", G_CALLBACK (data_accept_certificate), NULL);
 #else
   (void) server;
   (void) msg;
@@ -271,14 +287,18 @@ wyl_daemon_http_remote_transport (SoupServer *server,
       kind = WYL_REMOTE_INGRESS_DATA;
     else if (matches_remote_address (local, ingress->address))
       kind = WYL_REMOTE_INGRESS_HUMAN;
-    if (ingress->mode == WYL_REMOTE_HUMAN_DEV_HTTP
-        || ingress->mode == WYL_REMOTE_HUMAN_TLS)
+    if (!ingress->data_mtls && (ingress->mode == WYL_REMOTE_HUMAN_DEV_HTTP
+        || ingress->mode == WYL_REMOTE_HUMAN_TLS))
       return kind;
-    if (kind == WYL_REMOTE_INGRESS_NONE || ingress->mode != WYL_REMOTE_HUMAN_PROXY_MTLS)
+    if (kind == WYL_REMOTE_INGRESS_NONE)
       return WYL_REMOTE_INGRESS_NONE;
 #if SOUP_CHECK_VERSION(3, 2, 0)
     GTlsCertificate *peer = soup_server_message_get_tls_peer_certificate (msg);
-    if (peer == NULL || soup_server_message_get_tls_peer_certificate_errors (msg) != 0
+    if (peer == NULL || soup_server_message_get_tls_peer_certificate_errors (msg) != 0)
+      return WYL_REMOTE_INGRESS_NONE;
+    if (ingress->data_mtls)
+      return kind;
+    if (ingress->mode != WYL_REMOTE_HUMAN_PROXY_MTLS
         || !g_tls_certificate_is_same (peer, ingress->proxy_identity))
       return WYL_REMOTE_INGRESS_NONE;
 #else

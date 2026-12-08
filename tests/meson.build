@@ -2118,7 +2118,7 @@ if host_machine.system() != 'windows' and build_client
         )
         remote_human_modes = ['tls', 'tls-readonly', 'data-plaintext', 'proxy-unix', 'dev-http']
         if libsoup_dep.version().version_compare('>=3.2')
-          remote_human_modes += ['proxy-mtls']
+          remote_human_modes += ['proxy-mtls', 'data-mtls']
         endif
         test('remote-human-ingress-e2e', python3,
           args : [meson.current_source_dir() / 'check-remote-human-ingress-e2e.py',
@@ -2127,7 +2127,7 @@ if host_machine.system() != 'windows' and build_client
           depends : [wyrelogd_exe, wyctl_exe],
           env : ['WYCTL_DISABLE_GSETTINGS=1', 'GIO_USE_PROXY_RESOLVER=dummy'],
           is_parallel : false,
-          timeout : 450,
+          timeout : 540,
         )
         # #1477: the owner issues, lists, rotates and revokes data
         # credentials with wyctl; a program exchanges the 0600 file.
@@ -3506,7 +3506,7 @@ test_daemon_options = executable('test-daemon-options',
     '-DWYL_OPTIONS_TEST_INTERNAL=',
   ],
   include_directories : [wyrelog_inc, include_directories('../wyrelog')],
-  dependencies : [wyrelog_dep, glib_dep],
+  dependencies : [wyrelog_dep, glib_dep, sodium_dep],
 )
 
 test('daemon-options', test_daemon_options)

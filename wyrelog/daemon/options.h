@@ -65,6 +65,7 @@ typedef struct
   const gchar *remote_human_listen;
   const gchar *remote_data_listen;
   const gchar *remote_data_tls;
+  const gchar *remote_data_client_ca;
   gboolean remote_data_plaintext;
   gboolean remote_data_writes;
   const gchar *remote_human_cert;
@@ -107,7 +108,7 @@ wyl_daemon_remote_data_transport_name (const WylDaemonOptions *opts)
     return "plaintext";
   switch (opts->remote_human_mode_resolved) {
     case WYL_REMOTE_HUMAN_TLS:
-      return "tls";
+      return opts->remote_data_client_ca != NULL ? "mtls" : "tls";
     case WYL_REMOTE_HUMAN_PROXY_UNIX:
       return "proxy-unix";
     case WYL_REMOTE_HUMAN_PROXY_MTLS:
