@@ -22568,7 +22568,8 @@ remote_human_route (const gchar *method, const gchar *path)
   g_clear_pointer (&graph, g_free);
   if (!g_str_has_prefix (path, "/facts/restore/")
       && parse_fact_op_path (path, &tenant, &graph, &relation, &op)
-      && op == FACT_HTTP_OP_APPEND && wyl_policy_store_tenant_id_is_valid (tenant)
+      && (op == FACT_HTTP_OP_APPEND || op == FACT_HTTP_OP_RETRACT)
+      && wyl_policy_store_tenant_id_is_valid (tenant)
       && fact_http_customer_name_is_valid (graph)
       && fact_http_customer_name_is_valid (relation))
     return WYL_REMOTE_ROUTE_BEARER;
