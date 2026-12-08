@@ -390,12 +390,15 @@ the tenant, as the owner's own permissions are.
 Operators may opt in to a dedicated remote listener for data credential
 exchange and Datalog queries. The listener uses the configured TLS or trusted
 TLS-terminating proxy transport. The bound endpoint selects the policy.
-The exchange rejects service credentials and the query endpoint accepts only
+The exchange rejects service credentials and the fact routes accept only
 verified data-credential bearers. Existing per-use tenant, graph, issuer,
 credential generation, expiry, operation and seal checks apply.
-Human authentication, administration and data mutations use their existing
-listeners. The remote exchange has a separate limiter budget from loopback.
-Source-based remote limits and other remote data operations remain in scope
+Human authentication and administration use their existing listeners.
+An additional opt-in on the data listener permits append, retract and
+relation or graph update, each subject to the credential's corresponding
+operation and graph scope. Irreversible forget, repair and restore remain
+on the existing operator paths. The remote exchange has a separate limiter
+budget from loopback. Source-based remote limits remain in scope
 of #1342. See the [remote query runbook](operator-runbook.md#remote-queries-from-an-application-backend).
 
 ## Accepted disclosures
