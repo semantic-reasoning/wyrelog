@@ -45,25 +45,35 @@ typedef struct
 typedef struct _WylServiceExchangeLimiter WylServiceExchangeLimiter;
 
 G_GNUC_INTERNAL wyrelog_error_t wyl_service_exchange_limiter_new
-    (const guint8 * key, gsize key_len, guint max_credential_buckets,
+  (const guint8 * key, gsize key_len, guint max_credential_buckets,
     gint64 (*now_us) (gpointer data), gpointer now_data,
     WylServiceExchangeLimiter ** out_limiter);
+typedef enum
+{
+  WYL_REMOTE_DATA_LIMIT_EXCHANGE_SOURCE,
+  WYL_REMOTE_DATA_LIMIT_OPERATION_SOURCE,
+  WYL_REMOTE_DATA_LIMIT_OPERATION_CREDENTIAL,
+} WylRemoteDataLimit;
+
+G_GNUC_INTERNAL wyrelog_error_t wyl_service_exchange_limiter_new_remote_data
+  (WylRemoteDataLimit limit, gint64 (*now_us) (gpointer data), gpointer now_data,
+    WylServiceExchangeLimiter **out_limiter);
 G_GNUC_INTERNAL wyrelog_error_t wyl_service_exchange_limiter_reseed
-    (WylServiceExchangeLimiter * limiter, const guint8 * key, gsize key_len,
+  (WylServiceExchangeLimiter * limiter, const guint8 * key, gsize key_len,
     guint max_credential_buckets, gint64 (*now_us) (gpointer data),
     gpointer now_data);
 G_GNUC_INTERNAL wyrelog_error_t wyl_service_exchange_limiter_decide
-    (WylServiceExchangeLimiter * limiter,
+  (WylServiceExchangeLimiter * limiter,
     WylServiceExchangeLimiterRequestKind request_kind,
     const gchar * credential_id, WylServiceExchangeLimiterDecision * out);
 G_GNUC_INTERNAL void wyl_service_exchange_limiter_free
-    (WylServiceExchangeLimiter * limiter);
+  (WylServiceExchangeLimiter * limiter);
 
 G_GNUC_INTERNAL void wyl_service_exchange_limiter_snapshot_for_test
-    (WylServiceExchangeLimiter * limiter,
+  (WylServiceExchangeLimiter * limiter,
     WylServiceExchangeLimiterSnapshot * out_snapshot);
 G_GNUC_INTERNAL wyrelog_error_t wyl_service_exchange_limiter_bucket_snapshot
-    (WylServiceExchangeLimiter * limiter, const gchar * credential_id,
+  (WylServiceExchangeLimiter * limiter, const gchar * credential_id,
     WylServiceExchangeLimiterBucketSnapshot * out_snapshot);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (WylServiceExchangeLimiter,

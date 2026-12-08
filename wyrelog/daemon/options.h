@@ -2,6 +2,7 @@
 #pragma once
 
 #include <gio/gio.h>
+#include <string.h>
 
 #include "fact/replay-scheduler-private.h"
 
@@ -66,6 +67,8 @@ typedef struct
   const gchar *remote_data_listen;
   const gchar *remote_data_tls;
   const gchar *remote_data_client_ca;
+  const gchar *remote_data_trusted_proxies;
+  GHashTable *remote_data_proxy_addresses;
   gboolean remote_data_plaintext;
   gboolean remote_data_writes;
   const gchar *remote_human_cert;
@@ -99,6 +102,20 @@ void wyl_daemon_options_init (WylDaemonOptions * opts);
 void wyl_daemon_options_clear (WylDaemonOptions * opts);
 gboolean wyl_daemon_parse_options (gint * argc, gchar *** argv,
     WylDaemonOptions * opts, GError ** error);
+static inline gchar *
+wyl_daemon_remote_data_canonical_ip (GInetAddress *address)
+{
+  const guint8 *bytes = g_inet_address_to_bytes (address);
+  static const guint8 mapped_prefix[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 };
+  if (g_inet_address_get_family (address) == G_SOCKET_FAMILY_IPV6
+      && memcmp (bytes, mapped_prefix, sizeof mapped_prefix) == 0) {
+    g_autoptr (GInetAddress) ipv4 = g_inet_address_new_from_bytes (bytes + sizeof mapped_prefix,
+            G_SOCKET_FAMILY_IPV4);
+    return g_inet_address_to_string (ipv4);
+  }
+  return g_inet_address_to_string (address);
+}
+
 static inline const gchar *
 wyl_daemon_remote_data_transport_name (const WylDaemonOptions *opts)
 {

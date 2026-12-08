@@ -14,6 +14,7 @@ typedef struct
   gboolean data_plaintext;
   gboolean data_mtls;
   gchar *data_socket_path;
+  GHashTable *data_proxy_addresses;
   GTlsCertificate *proxy_identity;
 } WylRemoteHumanIngress;
 
@@ -24,6 +25,7 @@ remote_human_ingress_free (gpointer data)
   g_clear_object (&ingress->address);
   g_clear_object (&ingress->data_address);
   g_clear_object (&ingress->proxy_identity);
+  g_clear_pointer (&ingress->data_proxy_addresses, g_hash_table_unref);
   g_free (ingress->socket_path);
   g_free (ingress->data_socket_path);
   g_free (ingress);
@@ -195,6 +197,8 @@ wyl_daemon_http_listen_remote (SoupServer *server,
       ? g_object_ref (opts->remote_data_address) : NULL;
   ingress->data_plaintext = opts->remote_data_plaintext;
   ingress->data_mtls = opts->remote_data_client_ca != NULL;
+  if (opts->remote_data_proxy_addresses != NULL)
+    ingress->data_proxy_addresses = g_hash_table_ref (opts->remote_data_proxy_addresses);
   if (!ingress->data_plaintext)
     ingress->data_socket_path = g_strdup (opts->remote_data_listen);
   ingress->proxy_identity = opts->remote_human_proxy_identity != NULL
@@ -310,4 +314,33 @@ wyl_daemon_http_remote_transport (SoupServer *server,
   SoupMessageHeaders *headers = soup_server_message_get_request_headers (msg);
   return g_strcmp0 (soup_message_headers_get_list (headers,
              "X-Forwarded-Proto"), "https") == 0 ? kind : WYL_REMOTE_INGRESS_NONE;
+}
+
+void
+wyl_daemon_http_capture_remote_data_source (SoupServer *server, SoupServerMessage *msg)
+{
+  const WylRemoteHumanIngress *ingress =
+      g_object_get_data (G_OBJECT (server), "wyl-remote-human-ingress");
+  GSocketAddress *peer_address = soup_server_message_get_remote_address (msg);
+  g_autofree gchar *peer = G_IS_INET_SOCKET_ADDRESS (peer_address)
+      ? wyl_daemon_remote_data_canonical_ip (
+    g_inet_socket_address_get_address (G_INET_SOCKET_ADDRESS (peer_address)))
+      : g_strdup ("unix");
+  g_autofree gchar *source = NULL;
+  if (ingress != NULL && ingress->data_proxy_addresses != NULL
+      && g_hash_table_contains (ingress->data_proxy_addresses, peer)) {
+    SoupMessageHeaders *headers = soup_server_message_get_request_headers (msg);
+    const gchar *forwarded = soup_message_headers_get_list (headers, "X-Forwarded-For");
+    if (forwarded != NULL) {
+      g_autoptr (GInetAddress) address = g_inet_address_new_from_string (forwarded);
+      if (address != NULL && !g_inet_address_get_is_any (address)
+          && !g_inet_address_get_is_multicast (address))
+        source = wyl_daemon_remote_data_canonical_ip (address);
+    }
+  }
+
+  g_object_set_data_full (G_OBJECT (msg), "wyl-remote-data-source",
+      source != NULL ? g_steal_pointer (&source) : g_strdup (peer), g_free);
+  g_object_set_data_full (G_OBJECT (msg), "wyl-remote-data-peer",
+      g_steal_pointer (&peer), g_free);
 }

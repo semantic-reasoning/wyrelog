@@ -3255,6 +3255,41 @@ The data listener requires an audit and fact-store build and accepts
 setting and restart. If the data endpoint was the only remote endpoint,
 remove its TLS or proxy settings too.
 
+TCP data listeners attribute requests to the connected peer by default.
+To use the original client IP, set `remote_data_trusted_proxies` or
+`--remote-data-trusted-proxies` to a comma-separated list of proxy IP
+addresses. Configure each listed proxy to replace `X-Forwarded-For`
+with one validated client IP. Requests from other peers, duplicate
+headers and lists fall back to the connected peer. Unix-socket requests
+use the shared Unix peer label. The audit stream records both peer and
+effective source for successful credential exchanges and for data uses that
+reach authorization auditing.
+
+Remote exchanges have an independent source budget in addition to the
+existing per-credential budget. Query and mutation requests have separate
+per-source and per-credential budgets. Initial bursts are 20 exchanges
+per source, 100 data operations per source and 60 data operations per
+credential. These refill at one exchange per second, five operations per
+second per source and three operations per second per credential. The
+shared remote listener budgets count attempts, including those the keyed
+budgets throttle. Throttled requests receive HTTP 429 and a `Retry-After`
+header.
+
+
+Direct TLS uses the daemon's GIO TLS backend. Configure the backend policy
+to allow TLS 1.2 and 1.3 with AEAD cipher suites. For a GnuTLS-backed
+deployment, set this environment variable on the daemon service before
+startup:
+
+```ini
+[Service]
+Environment="G_TLS_GNUTLS_PRIORITY=NORMAL:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-CIPHER-ALL:+AES-128-GCM:+AES-256-GCM:+CHACHA20-POLY1305"
+```
+
+The setting applies to TLS in that daemon process. On a TLS-terminating
+proxy, configure the public TLS policy on the proxy.
+
+
 For direct mutual TLS, specify `remote_data_client_ca` (or
 `--remote-data-client-ca FILE`) with an operator-managed client CA bundle.
 Use `remote_human_mode=tls`, a dedicated data endpoint and server certificate
@@ -4324,6 +4359,7 @@ bootstrap_admin_allow_skip_mfa = false
 | `remote_data_listen` | string | `--remote-data-listen` | Optional separate endpoint for data credential exchange and Datalog queries. Uses the same address format as the human endpoint. |
 | `remote_data_tls` | string | `--remote-data-tls` | Defaults to `on`. Set to `off` to bind a plaintext TCP data endpoint behind a TLS-terminating proxy. |
 | `remote_data_client_ca` | string | `--remote-data-client-ca` | Optional client CA for a data-only direct mutual TLS listener. |
+| `remote_data_trusted_proxies` | string | `--remote-data-trusted-proxies` | Comma-separated TCP peer IPs authorized to set one `X-Forwarded-For` client IP. |
 | `remote_data_writes` | bool | `--remote-data-writes` | Enable credential-scoped fact append, retract and update on a configured data endpoint. Defaults to false. |
 | `remote_human_cert` | path | `--remote-human-cert` | HTTPS server certificate chain for `tls` or `proxy-mtls`. |
 | `remote_human_key` | path | `--remote-human-key` | HTTPS server private key for `tls` or `proxy-mtls`. |

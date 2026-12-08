@@ -26,13 +26,29 @@ typedef struct
   gint64 last_full_us;
 } WylServiceExchangeLimiterBucket;
 
+typedef struct
+{
+  guint global_capacity;
+  guint global_refill;
+  guint secondary_capacity;
+  guint secondary_refill;
+} WylExchangeLimiterLimits;
+
+static const WylExchangeLimiterLimits service_limits = {
+  WYL_SERVICE_EXCHANGE_LIMITER_GLOBAL_CAPACITY,
+  WYL_SERVICE_EXCHANGE_LIMITER_GLOBAL_REFILL_NUM,
+  WYL_SERVICE_EXCHANGE_LIMITER_SECONDARY_CAPACITY,
+  WYL_SERVICE_EXCHANGE_LIMITER_SECONDARY_REFILL_NUM,
+};
+
 struct _WylServiceExchangeLimiter
 {
   GMutex mutex;
+  WylExchangeLimiterLimits limits;
   guint8 key[crypto_generichash_KEYBYTES];
   gboolean key_initialized;
   guint max_credential_buckets;
-    gint64 (*now_us) (gpointer data);
+  gint64 (*now_us) (gpointer data);
   gpointer now_data;
   GHashTable *credential_buckets;
   WylServiceExchangeLimiterBucket global;
@@ -44,7 +60,7 @@ static gint64
 limiter_now_us (WylServiceExchangeLimiter *limiter)
 {
   return limiter != NULL && limiter->now_us != NULL ?
-      limiter->now_us (limiter->now_data) : g_get_monotonic_time ();
+         limiter->now_us (limiter->now_data) : g_get_monotonic_time ();
 }
 
 static gboolean
@@ -167,8 +183,8 @@ limiter_bucket_refill_locked (WylServiceExchangeLimiterBucket *bucket,
 }
 
 static guint
-    limiter_bucket_retry_after_seconds_locked
-    (const WylServiceExchangeLimiterBucket * bucket)
+limiter_bucket_retry_after_seconds_locked
+  (const WylServiceExchangeLimiterBucket * bucket)
 {
   if (bucket == NULL || bucket->tokens > 0)
     return 0;
@@ -215,8 +231,8 @@ limiter_digest_credential_id (const WylServiceExchangeLimiter *limiter,
 
   guint8 digest[crypto_generichash_BYTES];
   if (crypto_generichash (digest, sizeof digest,
-          (const guint8 *) credential_id, strlen (credential_id),
-          limiter->key, sizeof limiter->key) != 0)
+      (const guint8 *) credential_id, strlen (credential_id),
+      limiter->key, sizeof limiter->key) != 0)
     return NULL;
 
   guint8 *out_digest = g_memdup2 (digest, sizeof digest);
@@ -229,7 +245,7 @@ limiter_digest_credential_id_bytes (const WylServiceExchangeLimiter *limiter,
     const gchar *credential_id)
 {
   g_autofree guint8 *digest = limiter_digest_credential_id (limiter,
-      credential_id);
+          credential_id);
   if (digest == NULL)
     return NULL;
   return g_bytes_new (digest, crypto_generichash_BYTES);
@@ -240,11 +256,11 @@ limiter_credential_bucket_lookup_locked (WylServiceExchangeLimiter *limiter,
     const gchar *credential_id, gint64 now_us)
 {
   g_autoptr (GBytes) key = limiter_digest_credential_id_bytes (limiter,
-      credential_id);
+          credential_id);
   if (key == NULL)
     return NULL;
   WylServiceExchangeLimiterBucket *bucket = g_hash_table_lookup
-      (limiter->credential_buckets, key);
+        (limiter->credential_buckets, key);
   if (bucket != NULL)
     limiter_bucket_refill_locked (bucket, now_us);
   return bucket;
@@ -278,14 +294,14 @@ limiter_reserve_credential_bucket_locked (WylServiceExchangeLimiter *limiter,
     WylServiceExchangeLimiterBucket **out_bucket)
 {
   g_autoptr (GBytes) key = limiter_digest_credential_id_bytes (limiter,
-      credential_id);
+          credential_id);
   if (out_bucket != NULL)
     *out_bucket = NULL;
   if (key == NULL)
     return WYRELOG_E_INVALID;
 
   WylServiceExchangeLimiterBucket *bucket = g_hash_table_lookup
-      (limiter->credential_buckets, key);
+        (limiter->credential_buckets, key);
   if (bucket != NULL) {
     limiter_bucket_refill_locked (bucket, now_us);
     if (out_bucket != NULL)
@@ -300,7 +316,7 @@ limiter_reserve_credential_bucket_locked (WylServiceExchangeLimiter *limiter,
       return WYRELOG_E_BUSY;
     g_assert (evictable->digest_key != NULL);
     if (!g_hash_table_remove (limiter->credential_buckets,
-            evictable->digest_key))
+        evictable->digest_key))
       return WYRELOG_E_INTERNAL;
     g_assert_cmpuint (limiter->credential_bucket_count, >, 0);
     limiter->credential_bucket_count--;
@@ -309,8 +325,8 @@ limiter_reserve_credential_bucket_locked (WylServiceExchangeLimiter *limiter,
   bucket = g_new0 (WylServiceExchangeLimiterBucket, 1);
   if (bucket == NULL)
     return WYRELOG_E_INTERNAL;
-  limiter_bucket_init (bucket, WYL_SERVICE_EXCHANGE_LIMITER_SECONDARY_CAPACITY,
-      WYL_SERVICE_EXCHANGE_LIMITER_SECONDARY_REFILL_NUM, now_us, key);
+  limiter_bucket_init (bucket, limiter->limits.secondary_capacity,
+      limiter->limits.secondary_refill, now_us, key);
   g_hash_table_insert (limiter->credential_buckets, g_bytes_ref (key), bucket);
   limiter->credential_bucket_count++;
   if (out_bucket != NULL)
@@ -364,20 +380,18 @@ limiter_reset_locked (WylServiceExchangeLimiter *limiter, const guint8 *key,
   if (limiter->credential_buckets != NULL)
     g_hash_table_destroy (limiter->credential_buckets);
   limiter->credential_buckets = g_hash_table_new_full (g_bytes_hash,
-      g_bytes_equal, (GDestroyNotify) g_bytes_unref, limiter_bucket_free);
+          g_bytes_equal, (GDestroyNotify) g_bytes_unref, limiter_bucket_free);
   limiter->credential_bucket_count = 0;
   limiter->max_credential_buckets = max_credential_buckets;
-  limiter_bucket_init (&limiter->global,
-      WYL_SERVICE_EXCHANGE_LIMITER_GLOBAL_CAPACITY,
-      WYL_SERVICE_EXCHANGE_LIMITER_GLOBAL_REFILL_NUM, now_us, NULL);
-  limiter_bucket_init (&limiter->anonymous,
-      WYL_SERVICE_EXCHANGE_LIMITER_SECONDARY_CAPACITY,
-      WYL_SERVICE_EXCHANGE_LIMITER_SECONDARY_REFILL_NUM, now_us, NULL);
+  limiter_bucket_init (&limiter->global, limiter->limits.global_capacity,
+      limiter->limits.global_refill, now_us, NULL);
+  limiter_bucket_init (&limiter->anonymous, limiter->limits.secondary_capacity,
+      limiter->limits.secondary_refill, now_us, NULL);
   return limiter_key_install (limiter, key, key_len);
 }
 
-wyrelog_error_t
-wyl_service_exchange_limiter_new (const guint8 *key, gsize key_len,
+static wyrelog_error_t
+limiter_new (const WylExchangeLimiterLimits *limits, const guint8 *key, gsize key_len,
     guint max_credential_buckets, gint64 (*now_us) (gpointer data),
     gpointer now_data, WylServiceExchangeLimiter **out_limiter)
 {
@@ -394,13 +408,14 @@ wyl_service_exchange_limiter_new (const guint8 *key, gsize key_len,
   if (limiter == NULL)
     return WYRELOG_E_INTERNAL;
   g_mutex_init (&limiter->mutex);
+  limiter->limits = *limits;
   limiter->now_us = now_us;
   limiter->now_data = now_data;
 
   gint64 now = limiter_now_us (limiter);
   g_mutex_lock (&limiter->mutex);
   wyrelog_error_t rc = limiter_reset_locked (limiter, key, key_len,
-      max_credential_buckets, now);
+          max_credential_buckets, now);
   g_mutex_unlock (&limiter->mutex);
   if (rc != WYRELOG_E_OK) {
     wyl_service_exchange_limiter_free (limiter);
@@ -408,6 +423,30 @@ wyl_service_exchange_limiter_new (const guint8 *key, gsize key_len,
   }
   *out_limiter = limiter;
   return WYRELOG_E_OK;
+}
+
+wyrelog_error_t
+wyl_service_exchange_limiter_new (const guint8 *key, gsize key_len,
+    guint max_credential_buckets, gint64 (*now_us) (gpointer data),
+    gpointer now_data, WylServiceExchangeLimiter **out_limiter)
+{
+  return limiter_new (&service_limits, key, key_len, max_credential_buckets,
+             now_us, now_data, out_limiter);
+}
+
+wyrelog_error_t
+wyl_service_exchange_limiter_new_remote_data (WylRemoteDataLimit limit,
+    gint64 (*now_us) (gpointer data), gpointer now_data, WylServiceExchangeLimiter **out_limiter)
+{
+  static const WylExchangeLimiterLimits profiles[] = {
+    [WYL_REMOTE_DATA_LIMIT_EXCHANGE_SOURCE] = { 100, 100, 20, 10 },
+    [WYL_REMOTE_DATA_LIMIT_OPERATION_SOURCE] = { 400, 200, 100, 50 },
+    [WYL_REMOTE_DATA_LIMIT_OPERATION_CREDENTIAL] = { 400, 200, 60, 30 },
+  };
+  if ((guint) limit >= G_N_ELEMENTS (profiles))
+    return WYRELOG_E_INVALID;
+  return limiter_new (&profiles[limit], NULL, 0, WYL_SERVICE_EXCHANGE_LIMITER_MAX_BUCKETS,
+             now_us, now_data, out_limiter);
 }
 
 wyrelog_error_t
@@ -426,7 +465,7 @@ wyl_service_exchange_limiter_reseed (WylServiceExchangeLimiter *limiter,
   limiter->now_us = now_us;
   limiter->now_data = now_data;
   wyrelog_error_t rc = limiter_reset_locked (limiter, key, key_len,
-      max_credential_buckets, limiter_now_us (limiter));
+          max_credential_buckets, limiter_now_us (limiter));
   g_mutex_unlock (&limiter->mutex);
   return rc;
 }
@@ -484,7 +523,7 @@ wyl_service_exchange_limiter_decide (WylServiceExchangeLimiter *limiter,
   gint64 now = limiter_now_us (limiter);
   guint global_retry_after = 0;
   gboolean global_ok = limiter_bucket_consume_locked (&limiter->global, now,
-      &global_retry_after);
+          &global_retry_after);
   out->global_charged = global_ok;
   if (!global_ok) {
     out->global_denied = TRUE;
@@ -496,14 +535,14 @@ wyl_service_exchange_limiter_decide (WylServiceExchangeLimiter *limiter,
   if (request_kind == WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_MALFORMED) {
     guint secondary_retry_after = 0;
     gboolean secondary_ok = limiter_bucket_consume_locked (&limiter->anonymous,
-        now, &secondary_retry_after);
+            now, &secondary_retry_after);
     out->used_anonymous_bucket = TRUE;
     out->secondary_charged = secondary_ok;
     if (!secondary_ok) {
       out->secondary_denied = TRUE;
       out->retry_after_seconds = limiter_response_retry_after
-          (limiter_bucket_retry_after_seconds_locked (&limiter->global),
-          secondary_retry_after);
+            (limiter_bucket_retry_after_seconds_locked (&limiter->global),
+              secondary_retry_after);
       g_mutex_unlock (&limiter->mutex);
       return WYRELOG_E_OK;
     }
@@ -516,12 +555,12 @@ wyl_service_exchange_limiter_decide (WylServiceExchangeLimiter *limiter,
       limiter_credential_bucket_lookup_locked (limiter, credential_id, now);
   if (bucket == NULL) {
     wyrelog_error_t rc = limiter_reserve_credential_bucket_locked (limiter,
-        credential_id, now, &bucket);
+            credential_id, now, &bucket);
     if (rc != WYRELOG_E_OK) {
       out->secondary_denied = TRUE;
       out->retry_after_seconds = limiter_response_retry_after
-          (limiter_bucket_retry_after_seconds_locked (&limiter->global),
-          WYL_SERVICE_EXCHANGE_LIMITER_RETRY_AFTER_MAX);
+            (limiter_bucket_retry_after_seconds_locked (&limiter->global),
+              WYL_SERVICE_EXCHANGE_LIMITER_RETRY_AFTER_MAX);
       g_mutex_unlock (&limiter->mutex);
       return WYRELOG_E_OK;
     }
@@ -531,8 +570,8 @@ wyl_service_exchange_limiter_decide (WylServiceExchangeLimiter *limiter,
     out->used_credential_bucket = TRUE;
     out->secondary_denied = TRUE;
     out->retry_after_seconds = limiter_response_retry_after
-        (limiter_bucket_retry_after_seconds_locked (&limiter->global),
-        secondary_retry_after);
+          (limiter_bucket_retry_after_seconds_locked (&limiter->global),
+            secondary_retry_after);
     g_mutex_unlock (&limiter->mutex);
     return WYRELOG_E_OK;
   }
@@ -544,7 +583,7 @@ wyl_service_exchange_limiter_decide (WylServiceExchangeLimiter *limiter,
 }
 
 void wyl_service_exchange_limiter_snapshot_for_test
-    (WylServiceExchangeLimiter * limiter,
+  (WylServiceExchangeLimiter * limiter,
     WylServiceExchangeLimiterSnapshot * out_snapshot)
 {
   if (out_snapshot == NULL)
@@ -577,13 +616,13 @@ wyl_service_exchange_limiter_bucket_snapshot (WylServiceExchangeLimiter
   g_mutex_lock (&limiter->mutex);
   gint64 now = limiter_now_us (limiter);
   g_autoptr (GBytes) key = limiter_digest_credential_id_bytes (limiter,
-      credential_id);
+          credential_id);
   if (key == NULL) {
     g_mutex_unlock (&limiter->mutex);
     return WYRELOG_E_INVALID;
   }
   WylServiceExchangeLimiterBucket *bucket = g_hash_table_lookup
-      (limiter->credential_buckets, key);
+        (limiter->credential_buckets, key);
   if (bucket != NULL)
     limiter_bucket_refill_locked (bucket, now);
   limiter_bucket_snapshot_from_bucket (bucket, out_snapshot);

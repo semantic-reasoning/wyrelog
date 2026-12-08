@@ -102,6 +102,9 @@ typedef struct
   gboolean body_oversize;
   const gchar *body_json;
   gsize body_len;
+  const gchar *remote_data_peer;
+  const gchar *remote_data_source;
+  const gchar *remote_data_request_id;
   /* Request-scoped cleanup observation for secret-wipe regression tests. */
   const gchar *secret_cleanup_expected;
   gboolean *secret_cleanup_matched;
