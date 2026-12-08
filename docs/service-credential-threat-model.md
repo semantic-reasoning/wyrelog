@@ -19,8 +19,8 @@ Owner-issued data credentials (#1341) are a separate credential kind with their
 own boundaries. They are described under "Owner-issued data credentials" below.
 The non-goals and the custody section below describe service credentials; where
 one of them also binds data credentials, or is replaced for them, the data
-credential section says so. The host trust boundary, loopback confinement, the
-KeyProvider trust anchor and the in-process-memory caveat apply to both kinds.
+credential section says so. The KeyProvider trust anchor and the
+in-process-memory caveat apply to both kinds.
 
 ## V1 non-goals
 
@@ -47,10 +47,11 @@ documented limitation.
   principal for it. Service principals and service credentials stay
   SYSTEM-managed.
 - **No remote / proxy / TLS / mTLS / Unix-socket transport.** The management
-  routes and the `/auth/service-token` exchange are loopback-only. Peer and
-  listener addresses are validated against a canonical literal loopback address,
+  routes and service-principal `/auth/service-token` exchange are loopback-only.
+  Peer and listener addresses are validated against a canonical literal loopback address,
   and `Forwarded` / `X-Forwarded-*` are never trusted. There is no supported
-  network, reverse-proxy, TLS/mTLS, or Unix-domain-socket transport in v1.
+  network, reverse-proxy, TLS/mTLS, or Unix-domain-socket transport for
+  service credentials in v1.
 - **No automated rotation.** Credential and KeyProvider-root rotation are
   operator-initiated. Nothing rotates on a schedule or on its own.
 - **No multi-root auto-recovery at normal store open.** A normal single-root
@@ -269,7 +270,7 @@ answer `429 service_token_rate_limited`.
 ### Secret delivery
 
 The secret is returned exactly once, in the body of the authenticated issue or
-rotate response, over the same loopback-only listener as every other route.
+rotate response, over the loopback listener.
 There is no escrow document, because a tenant owner need not have shell access
 to the daemon host.
 
@@ -386,8 +387,16 @@ the tenant, as the owner's own permissions are.
 
 ### Transport
 
-The loopback-only rule above applies unchanged. Until a remote transport lands
-(#1342), a program using a data credential must run on the daemon host.
+Operators may opt in to a dedicated remote listener for data credential
+exchange and Datalog queries. The listener uses the configured TLS or trusted
+TLS-terminating proxy transport. The bound endpoint selects the policy.
+The exchange rejects service credentials and the query endpoint accepts only
+verified data-credential bearers. Existing per-use tenant, graph, issuer,
+credential generation, expiry, operation and seal checks apply.
+Human authentication, administration and data mutations use their existing
+listeners. The remote exchange has a separate limiter budget from loopback.
+Source-based remote limits and other remote data operations remain in scope
+of #1342. See the [remote query runbook](operator-runbook.md#remote-queries-from-an-application-backend).
 
 ## Accepted disclosures
 

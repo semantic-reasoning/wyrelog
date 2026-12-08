@@ -297,14 +297,14 @@ typedef struct
   WylDataCredentialInfo *data_credential;
 } WylDaemonAuthContext;
 
-/* #1475: whether a resolver call site accepts a data-credential bearer.
- * Only the shared authorizer does; it then refuses the bearer on every route
- * that has not declared a data scope. */
+/* The shared authorizer checks declared data scope before permitting use.
+ * Remote listeners also restrict which bearer kind can reach a handler. */
 typedef enum
 {
   WYL_DAEMON_BEARER_ADMIT_PRINCIPALS = 0,
   WYL_DAEMON_BEARER_ADMIT_DATA_CREDENTIAL,
   WYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN,
+  WYL_DAEMON_BEARER_ADMIT_REMOTE_DATA,
 } WylDaemonBearerAdmission;
 
 typedef struct _WylHumanRefreshResult
@@ -516,6 +516,7 @@ typedef struct _WylDaemonHttpContext
   gboolean service_auth_maintenance_suspended;
 #ifdef WYL_HAS_AUDIT
   WylServiceExchangeLimiter *service_exchange_limiter;
+  WylServiceExchangeLimiter *remote_data_exchange_limiter;
 #endif
   /*
    * Set of internal session IDs that have entered the logout
@@ -2041,6 +2042,8 @@ wyl_daemon_http_context_unref (gpointer data)
       wyl_service_exchange_limiter_free);
   g_clear_pointer (&ctx->service_exchange_limiter,
       wyl_service_exchange_limiter_free);
+  g_clear_pointer (&ctx->remote_data_exchange_limiter,
+      wyl_service_exchange_limiter_free);
 #endif
   g_free (ctx->policy_keyprovider_path);
   g_free (ctx->fact_root);
@@ -2462,6 +2465,14 @@ wyl_daemon_http_context_new (const WylDaemonOptions *opts, WylHandle *handle,
   rc = wyl_service_exchange_limiter_new (ctx->access_token_secret,
           sizeof ctx->access_token_secret, 4096, service_exchange_limiter_now_us,
           NULL, &ctx->service_exchange_limiter);
+  if (rc == WYRELOG_E_OK && opts->remote_data_listen != NULL) {
+    guint8 key[crypto_generichash_KEYBYTES];
+    rc = derive_service_token_limiter_key (key);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_service_exchange_limiter_new (key, sizeof key, 4096,
+              service_exchange_limiter_now_us, NULL, &ctx->remote_data_exchange_limiter);
+    sodium_memzero (key, sizeof key);
+  }
   if (rc != WYRELOG_E_OK) {
     g_set_error (error, G_OPTION_ERROR, G_OPTION_ERROR_FAILED,
         "service exchange limiter initialization failed: %s",
@@ -4582,6 +4593,7 @@ build_service_token_response (WylDaemonHttpContext *ctx,
 typedef struct
 {
   gboolean transport_ok;
+  gboolean data_only;
   gboolean body_oversize;
   const gchar *body_json;
   gsize body_len;
@@ -5324,16 +5336,14 @@ out:
 }
 
 static wyrelog_error_t
-service_token_limiter_decide (WylDaemonHttpContext *ctx,
+service_token_limiter_decide (WylServiceExchangeLimiter *limiter,
     WylServiceExchangeLimiterRequestKind kind, const gchar *credential_id,
     WylServiceExchangeLimiterDecision *out_decision)
 {
-  if (ctx == NULL || out_decision == NULL)
-    return WYRELOG_E_INVALID;
-  if (ctx->service_exchange_limiter == NULL)
+  if (limiter == NULL)
     return WYRELOG_E_INTERNAL;
-  return wyl_service_exchange_limiter_decide (ctx->service_exchange_limiter,
-             kind, credential_id, out_decision);
+  return wyl_service_exchange_limiter_decide (limiter, kind, credential_id,
+             out_decision);
 }
 
 static wyrelog_error_t
@@ -5769,9 +5779,11 @@ service_token_exchange_core_with_authority (WylDaemonHttpContext *ctx,
     return WYRELOG_E_OK;
   }
 
+  WylServiceExchangeLimiter *limiter = request->data_only
+      ? ctx->remote_data_exchange_limiter : ctx->service_exchange_limiter;
   if (request->body_oversize) {
     WylServiceExchangeLimiterDecision decision = { 0 };
-    wyrelog_error_t rc = service_token_limiter_decide (ctx,
+    wyrelog_error_t rc = service_token_limiter_decide (limiter,
             WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_MALFORMED, NULL, &decision);
     if (rc != WYRELOG_E_OK)
       return rc;
@@ -5799,7 +5811,7 @@ service_token_exchange_core_with_authority (WylDaemonHttpContext *ctx,
           values);
   if (!parsed) {
     WylServiceExchangeLimiterDecision decision = { 0 };
-    wyrelog_error_t rc = service_token_limiter_decide (ctx,
+    wyrelog_error_t rc = service_token_limiter_decide (limiter,
             WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_MALFORMED, NULL, &decision);
     if (rc != WYRELOG_E_OK) {
       return rc;
@@ -5832,7 +5844,7 @@ service_token_exchange_core_with_authority (WylDaemonHttpContext *ctx,
       && !wyl_data_credential_id_is_canonical (credential_id,
       strlen (credential_id)))) {
     WylServiceExchangeLimiterDecision decision = { 0 };
-    wyrelog_error_t rc = service_token_limiter_decide (ctx,
+    wyrelog_error_t rc = service_token_limiter_decide (limiter,
             WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_MALFORMED, NULL, &decision);
     if (rc != WYRELOG_E_OK) {
       return rc;
@@ -5852,7 +5864,7 @@ service_token_exchange_core_with_authority (WylDaemonHttpContext *ctx,
   }
 
   WylServiceExchangeLimiterDecision decision = { 0 };
-  wyrelog_error_t rc = service_token_limiter_decide (ctx,
+  wyrelog_error_t rc = service_token_limiter_decide (limiter,
           WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_CANONICAL, credential_id,
           &decision);
   if (rc != WYRELOG_E_OK) {
@@ -5894,6 +5906,13 @@ service_token_exchange_core_with_authority (WylDaemonHttpContext *ctx,
     }
     *out_sensitive_response = g_steal_pointer (&data_response);
     *out_status = 200;
+    return WYRELOG_E_OK;
+  }
+
+  if (request->data_only) {
+    *out_status = 401;
+    *out_body = g_strdup_printf ("{\"error\":\"%s\"}",
+            WYL_DAEMON_ERR_SERVICE_TOKEN_AUTH_REQUIRED);
     return WYRELOG_E_OK;
   }
 
@@ -6044,8 +6063,11 @@ service_token_exchange_http_handler (SoupServer *server,
     return;
   }
   SoupMessageBody *body = soup_server_message_get_request_body (msg);
+  gboolean data_only = wyl_daemon_http_remote_transport (server, msg)
+      == WYL_REMOTE_INGRESS_DATA;
   WylDaemonServiceTokenRequest request = {
-    .transport_ok = wyl_daemon_http_message_has_actual_loopback_transport (msg),
+    .transport_ok = data_only || wyl_daemon_http_message_has_actual_loopback_transport (msg),
+    .data_only = data_only,
     .body_oversize = body != NULL && body->length > 16 * 1024,
     .body_json = body != NULL && body->data != NULL ? body->data : "",
     .body_len = body != NULL ? (gsize) body->length : 0,
@@ -6791,8 +6813,9 @@ resolve_bearer_session (SoupServer *server, WylDaemonHttpContext *ctx,
   rc = wyl_jwt_parse_access_claims_json (payload, &claims);
   if (rc != WYRELOG_E_OK)
     return WYRELOG_E_POLICY;
-  if (admission == WYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN
-      && claims.auth_method != NULL) {
+  gboolean data_credential = g_strcmp0 (claims.auth_method, "data_credential") == 0;
+  if ((admission == WYL_DAEMON_BEARER_ADMIT_REMOTE_HUMAN && claims.auth_method != NULL)
+      || (admission == WYL_DAEMON_BEARER_ADMIT_REMOTE_DATA && !data_credential)) {
     wyl_jwt_access_claims_clear (&claims);
     return WYRELOG_E_POLICY;
   }
@@ -6983,9 +7006,10 @@ resolve_bearer_session (SoupServer *server, WylDaemonHttpContext *ctx,
   }
   /* #1475: a data-credential bearer resolves only where it was admitted, and
    * only while its credential is live; it never reaches the human tail. */
-  if (g_strcmp0 (claims.auth_method, "data_credential") == 0) {
+  if (data_credential) {
 #ifdef WYL_HAS_AUDIT
-    rc = admission == WYL_DAEMON_BEARER_ADMIT_DATA_CREDENTIAL ?
+    rc = (admission == WYL_DAEMON_BEARER_ADMIT_DATA_CREDENTIAL
+        || admission == WYL_DAEMON_BEARER_ADMIT_REMOTE_DATA) ?
         data_credential_session_resolve (ctx, &claims, out_auth) :
         WYRELOG_E_POLICY;
 #else
@@ -9228,9 +9252,11 @@ authorize_guarded_session_action_extended (SoupServer *server,
       return FALSE;
     }
   } else {
+    WylDaemonBearerAdmission admission = wyl_daemon_http_remote_transport (server, msg)
+        == WYL_REMOTE_INGRESS_DATA ? WYL_DAEMON_BEARER_ADMIT_REMOTE_DATA
+        : WYL_DAEMON_BEARER_ADMIT_DATA_CREDENTIAL;
     wyrelog_error_t auth_rc = resolve_bearer_session (server, ctx,
-            bearer_token, &auth, &auth_tenant_error,
-            WYL_DAEMON_BEARER_ADMIT_DATA_CREDENTIAL, FALSE);
+            bearer_token, &auth, &auth_tenant_error, admission, FALSE);
     if (auth_rc != WYRELOG_E_OK) {
       set_auth_failure_error (msg, auth_tenant_error, auth_required_code);
       attach_bearer_challenge (msg, "invalid_token");
@@ -22509,6 +22535,18 @@ typedef enum
   WYL_REMOTE_ROUTE_BEARER,
 } WylRemoteRoute;
 
+#ifdef WYL_HAS_FACT_STORE
+static gboolean
+remote_datalog_query_path (const gchar *path)
+{
+  g_autofree gchar *tenant = NULL;
+  g_autofree gchar *graph = NULL;
+  return parse_datalog_query_path (path, &tenant, &graph)
+         && wyl_policy_store_tenant_id_is_valid (tenant)
+         && fact_http_customer_name_is_valid (graph);
+}
+#endif
+
 static WylRemoteRoute
 remote_human_route (const gchar *method, const gchar *path)
 {
@@ -22561,12 +22599,8 @@ remote_human_route (const gchar *method, const gchar *path)
   g_autofree gchar *graph = NULL;
   g_autofree gchar *relation = NULL;
   fact_http_op_t op;
-  if (parse_datalog_query_path (path, &tenant, &graph)
-      && wyl_policy_store_tenant_id_is_valid (tenant)
-      && fact_http_customer_name_is_valid (graph))
+  if (remote_datalog_query_path (path))
     return WYL_REMOTE_ROUTE_BEARER;
-  g_clear_pointer (&tenant, g_free);
-  g_clear_pointer (&graph, g_free);
   if (!g_str_has_prefix (path, "/facts/restore/")
       && parse_fact_op_path (path, &tenant, &graph, &relation, &op)
       && (op == FACT_HTTP_OP_APPEND || op == FACT_HTTP_OP_RETRACT)
@@ -22584,7 +22618,8 @@ remote_human_headers (SoupServerMessage *msg, SoupServer *server)
   if (soup_server_message_get_status (msg) != 0
       || wyl_daemon_http_message_has_actual_loopback_transport (msg))
     return;
-  if (!wyl_daemon_http_is_remote_human_transport (server, msg)) {
+  WylRemoteIngress ingress = wyl_daemon_http_remote_transport (server, msg);
+  if (ingress == WYL_REMOTE_INGRESS_NONE) {
     set_json_error (msg, 403, "remote_transport_denied");
     return;
   }
@@ -22600,8 +22635,20 @@ remote_human_headers (SoupServerMessage *msg, SoupServer *server)
     return;
   }
 
-  WylRemoteRoute route = remote_human_route (soup_server_message_get_method (msg),
-          g_uri_get_path (uri));
+  const gchar *method = soup_server_message_get_method (msg);
+  const gchar *path = g_uri_get_path (uri);
+#if defined(WYL_HAS_AUDIT) && defined(WYL_HAS_FACT_STORE)
+  if (ingress == WYL_REMOTE_INGRESS_DATA) {
+    soup_message_headers_replace (soup_server_message_get_response_headers (msg),
+        "Cache-Control", "no-store");
+    if (g_strcmp0 (method, "POST") != 0 || path == NULL
+        || (!g_str_equal (path, "/auth/service-token") && !remote_datalog_query_path (path)))
+      set_json_error (msg, 404, "not_found");
+    return;
+  }
+#endif
+
+  WylRemoteRoute route = remote_human_route (method, path);
   if (route == WYL_REMOTE_ROUTE_DENIED) {
     set_json_error (msg, 404, "not_found");
   } else if (route == WYL_REMOTE_ROUTE_BEARER) {
@@ -22769,7 +22816,7 @@ wyl_daemon_start_http_server_with_runtime (const WylDaemonOptions *opts,
       service_token_exchange_http_handler, ctx, NULL);
 #endif
   if (!soup_server_listen_local (server, (guint) opts->listen_port, 0, error)
-      || !wyl_daemon_http_listen_remote_human (server, opts, error)) {
+      || !wyl_daemon_http_listen_remote (server, opts, error)) {
     soup_server_disconnect (server);
     g_object_unref (server);
     return NULL;

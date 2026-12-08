@@ -56,6 +56,7 @@ typedef enum
   WYL_DAEMON_STRING_FACT_REPLAY_TIME_LIMIT_MS_ARG,
   WYL_DAEMON_STRING_REMOTE_HUMAN_MODE,
   WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN,
+  WYL_DAEMON_STRING_REMOTE_DATA_LISTEN,
   WYL_DAEMON_STRING_REMOTE_HUMAN_CERT,
   WYL_DAEMON_STRING_REMOTE_HUMAN_KEY,
   WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA,
@@ -113,6 +114,8 @@ options_get_string (const WylDaemonOptions *opts, WylDaemonStringField field)
       return opts->remote_human_mode;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN:
       return opts->remote_human_listen;
+    case WYL_DAEMON_STRING_REMOTE_DATA_LISTEN:
+      return opts->remote_data_listen;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
       return opts->remote_human_cert;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_KEY:
@@ -198,6 +201,9 @@ options_set_string (WylDaemonOptions *opts, WylDaemonStringField field,
     case WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN:
       opts->remote_human_listen = value;
       return;
+    case WYL_DAEMON_STRING_REMOTE_DATA_LISTEN:
+      opts->remote_data_listen = value;
+      return;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
       opts->remote_human_cert = value;
       return;
@@ -252,6 +258,7 @@ wyl_daemon_options_clear (WylDaemonOptions *opts)
       g_free ((gpointer) options_get_string (opts, field));
   }
   g_clear_object (&opts->remote_human_address);
+  g_clear_object (&opts->remote_data_address);
   g_clear_object (&opts->remote_human_tls);
   g_clear_object (&opts->remote_human_tls_database);
   g_clear_object (&opts->remote_human_proxy_identity);
@@ -436,6 +443,8 @@ load_config_defaults (WylDaemonOptions *opts, GKeyFile *key_file)
       WYL_DAEMON_STRING_REMOTE_HUMAN_MODE);
   keyfile_take_string (opts, key_file, "remote_human_listen",
       WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN);
+  keyfile_take_string (opts, key_file, "remote_data_listen",
+      WYL_DAEMON_STRING_REMOTE_DATA_LISTEN);
   keyfile_take_string (opts, key_file, "remote_human_cert",
       WYL_DAEMON_STRING_REMOTE_HUMAN_CERT);
   keyfile_take_string (opts, key_file, "remote_human_key",
@@ -718,6 +727,7 @@ parse_string_option (const gchar *option_name, const gchar *value,
     {"--listen-port", WYL_DAEMON_STRING_LISTEN_PORT_ARG},
     {"--remote-human-mode", WYL_DAEMON_STRING_REMOTE_HUMAN_MODE},
     {"--remote-human-listen", WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN},
+    {"--remote-data-listen", WYL_DAEMON_STRING_REMOTE_DATA_LISTEN},
     {"--remote-human-cert", WYL_DAEMON_STRING_REMOTE_HUMAN_CERT},
     {"--remote-human-key", WYL_DAEMON_STRING_REMOTE_HUMAN_KEY},
     {"--remote-human-proxy-ca", WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA},
@@ -790,6 +800,8 @@ wyl_daemon_parse_options (gint *argc, gchar ***argv, WylDaemonOptions *opts,
      "Remote human ingress: tls, proxy-unix, proxy-mtls or dev-http", "MODE"},
     {"remote-human-listen", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
      "Remote numeric IP:PORT or absolute proxy socket path", "ENDPOINT"},
+    {"remote-data-listen", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "Separate HTTPS data query endpoint (or absolute proxy socket path)", "ENDPOINT"},
     {"remote-human-cert", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
      "Remote HTTPS server certificate chain", "FILE"},
     {"remote-human-key", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
@@ -842,7 +854,7 @@ wyl_daemon_parse_options (gint *argc, gchar ***argv, WylDaemonOptions *opts,
 
 #ifdef WYL_HAS_DAEMON_HTTP
 static GSocketAddress *
-remote_human_parse_address (const gchar *listen, GError **error)
+remote_parse_address (const gchar *listen, GError **error)
 {
   g_autoptr (GSocketConnectable) target = g_network_address_parse (listen, 0,
           error);
@@ -859,9 +871,21 @@ remote_human_parse_address (const gchar *listen, GError **error)
       "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0))
     return g_inet_socket_address_new (ip, port);
   g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
-      "remote human listen address must be a specific non-loopback numeric IP and port");
+      "remote listen address must be a specific non-loopback numeric IP and port");
   return NULL;
 }
+
+#ifdef G_OS_UNIX
+static gboolean
+remote_proxy_path_is_valid (const gchar *path)
+{
+  if (path == NULL)
+    return TRUE;
+  g_autofree gchar *canonical = g_canonicalize_filename (path, NULL);
+  return g_path_is_absolute (path) && g_str_equal (path, canonical)
+         && !g_str_equal (path, "/");
+}
+#endif
 
 static gboolean
 accept_startup_certificate (GTlsConnection *connection, GTlsCertificate *peer,
@@ -939,6 +963,19 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
   gboolean proxy_unix = g_strcmp0 (mode, "proxy-unix") == 0;
   gboolean proxy_mtls = g_strcmp0 (mode, "proxy-mtls") == 0;
   gboolean dev = g_strcmp0 (mode, "dev-http") == 0;
+  gboolean data = opts->remote_data_listen != NULL;
+  if (data && !(tls || proxy_unix || proxy_mtls)) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote data ingress requires tls, proxy-unix or proxy-mtls");
+    return FALSE;
+  }
+#if !defined(WYL_HAS_DAEMON_HTTP) || !defined(WYL_HAS_AUDIT) || !defined(WYL_HAS_FACT_STORE)
+  if (data) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote data ingress requires HTTP, audit and fact-store support");
+    return FALSE;
+  }
+#endif
   if (dev && opts->production_mode) {
     g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
         "remote human dev-http is incompatible with production");
@@ -950,7 +987,7 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
   if (mode == NULL && !has_options)
     return TRUE;
   if ((!tls && !proxy_unix && !proxy_mtls && !dev)
-      || opts->remote_human_listen == NULL
+      || (opts->remote_human_listen == NULL && !data)
       || (opts->remote_human_cert != NULL) != (tls || proxy_mtls)
       || (opts->remote_human_key != NULL) != (tls || proxy_mtls)
       || (opts->remote_human_proxy_ca != NULL) != proxy_mtls
@@ -962,12 +999,15 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
 #ifdef WYL_HAS_DAEMON_HTTP
   if (proxy_unix) {
 #ifdef G_OS_UNIX
-    const gchar *path = opts->remote_human_listen;
-    g_autofree gchar *canonical = g_canonicalize_filename (path, NULL);
-    if (!g_path_is_absolute (path) || !g_str_equal (path, canonical)
-        || g_str_equal (path, "/")) {
+    if (!remote_proxy_path_is_valid (opts->remote_human_listen)
+        || !remote_proxy_path_is_valid (opts->remote_data_listen)) {
       g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
           "proxy-unix requires a canonical absolute socket path");
+      return FALSE;
+    }
+    if (data && g_strcmp0 (opts->remote_human_listen, opts->remote_data_listen) == 0) {
+      g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+          "remote human and data endpoints must be distinct");
       return FALSE;
     }
     opts->remote_human_mode_resolved = WYL_REMOTE_HUMAN_PROXY_UNIX;
@@ -981,10 +1021,24 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
       return FALSE;
     }
 #endif
-    g_autoptr (GSocketAddress) address =
-        remote_human_parse_address (opts->remote_human_listen, error);
-    if (address == NULL)
+    g_autoptr (GSocketAddress) human_address = opts->remote_human_listen != NULL
+        ? remote_parse_address (opts->remote_human_listen, error) : NULL;
+    if (opts->remote_human_listen != NULL && human_address == NULL)
       return FALSE;
+    g_autoptr (GSocketAddress) data_address = data
+        ? remote_parse_address (opts->remote_data_listen, error) : NULL;
+    if (data && data_address == NULL)
+      return FALSE;
+    if (human_address != NULL && data_address != NULL
+        && g_inet_socket_address_get_port (G_INET_SOCKET_ADDRESS (human_address))
+        == g_inet_socket_address_get_port (G_INET_SOCKET_ADDRESS (data_address))
+        && g_inet_address_equal (
+          g_inet_socket_address_get_address (G_INET_SOCKET_ADDRESS (human_address)),
+          g_inet_socket_address_get_address (G_INET_SOCKET_ADDRESS (data_address)))) {
+      g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+          "remote human and data endpoints must be distinct");
+      return FALSE;
+    }
     g_autoptr (GTlsCertificate) certificate = NULL;
     g_autoptr (GTlsDatabase) database = NULL;
     g_autoptr (GTlsCertificate) proxy_identity = NULL;
@@ -1005,7 +1059,8 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
       if (proxy_identity == NULL)
         return FALSE;
     }
-    g_set_object (&opts->remote_human_address, address);
+    g_set_object (&opts->remote_human_address, human_address);
+    g_set_object (&opts->remote_data_address, data_address);
     g_set_object (&opts->remote_human_tls, certificate);
     g_set_object (&opts->remote_human_tls_database, database);
     g_set_object (&opts->remote_human_proxy_identity, proxy_identity);

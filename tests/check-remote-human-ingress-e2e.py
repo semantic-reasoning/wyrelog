@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise authenticated wyctl workflows on every remote human listener."""
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import partial
 import hashlib
 import hmac
@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlencode
 
 from e2e_daemon import stop_daemon
 
@@ -72,10 +73,13 @@ def certificates(root, address):
                 '-out', f'{name}.pem')
 
 
-def request(connection, path, method='GET', *, body=None, headers=None):
+def request(connection, path, method='GET', *, body=None, headers=None,
+            response_headers=None):
     try:
         connection.request(method, path, body=body, headers=headers or {})
         response = connection.getresponse()
+        if response_headers is not None:
+            response_headers.update(response.getheaders())
         return response.status, response.read()
     finally:
         connection.close()
@@ -122,11 +126,15 @@ def frontend(address, certs, upstream):
             headers['X-Forwarded-Proto'] = 'https'
             size = int(self.headers.get('Content-Length', '0'))
             body = self.rfile.read(size) if size else None
+            response_headers = {}
             status, response = request(upstream(), self.path, self.command,
-                                       body=body, headers=headers)
+                                       body=body, headers=headers,
+                                       response_headers=response_headers)
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(response)))
+            if 'Cache-Control' in response_headers:
+                self.send_header('Cache-Control', response_headers['Cache-Control'])
             self.end_headers()
             self.wfile.write(response)
 
@@ -310,7 +318,7 @@ class Workflow:
         listing = self.run('tenant', 'list', token=admin).stdout
         assert 'tenant=alice-delete ' not in listing, listing
 
-    def verify_lifecycle(self, admin_totp):
+    def verify_lifecycle(self, admin_totp, verify_data=None):
         admin = self.login('admin', admin_totp)
         self.session('refresh', admin)
         self.run('user', 'create', '--subject', 'alice', token=admin[0])
@@ -364,6 +372,9 @@ class Workflow:
                               '--output', 'json', '--limit', '10', token=scoped[0])
             rows = {(row['X'], row['Y']) for row in json.loads(result.stdout)['rows']}
             assert rows == {('a', 'b')}, (relation, rows)
+        if verify_data is not None:
+            self.arm('wr.fact.read', tenant, alice[0])
+            verify_data(tenant, admin[0], alice[0], scoped[0])
         self.verify_tenant_mutations(tenant, admin[0], alice[0], scoped[0])
         self.run('tenant', 'seal', '--name', tenant, '--confirm', token=alice[0])
         self.run('user', 'delete', '--subject', 'alice', '--yes', token=admin[0])
@@ -375,6 +386,102 @@ class Workflow:
         self.run('user', 'list', token=prior, ok=False)
 
 
+def verify_data_query(connection, human_connection, local_connection, local,
+                      tenant, admin, owner, scoped, service_fixture):
+    exchange_path = '/auth/service-token'
+
+    def post(path, body, status, bearer=None):
+        headers = {'Content-Type': 'application/json'}
+        if bearer is not None:
+            headers['Authorization'] = f'Bearer {bearer}'
+        conn = connection()
+        try:
+            conn.request('POST', path, body=body, headers=headers)
+            response = conn.getresponse()
+            assert response.status == status, (path, response.status, status)
+            assert response.getheader('Cache-Control') == 'no-store', path
+            return json.loads(response.read())
+        finally:
+            conn.close()
+
+    def issue(ops, graph='demo'):
+        path = local.root / f'{graph}-{ops}.credential'
+        result = local.run('tenant', 'data-credential', 'issue', '--tenant', tenant,
+                           '--graph', graph, '--ops', ops, '--expires-in', '1h',
+                           '--output', str(path), token=owner)
+        assert path.stat().st_mode & 0o777 == 0o600
+        secret = json.loads(path.read_bytes())['credential_secret']
+        assert secret not in result.stdout and secret not in result.stderr, 'credential issue leaked a secret'
+        return path.read_bytes()
+
+    def query(bearer, status, scope=tenant, graph='demo', atom='reachable(X,Y)'):
+        guard = urlencode({'tenant': scope, 'guard_timestamp': time.time_ns() // 1000,
+                           'guard_loc_class': 'trusted', 'guard_risk': 0})
+        return post(f'/datalog/{scope}/{graph}/query?{guard}',
+                    json.dumps({'query': atom, 'limit': 10}).encode(), status, bearer)
+
+    base_graph = ('--tenant', tenant, '--graph', 'raw')
+    local.run('graph', 'create', *base_graph, token=scoped)
+    edge = ('--namespace', 'demo', '--relation', 'edge', '--schema-version', '1')
+    local.run('fact', 'schema', 'register', *base_graph, *edge,
+              '--columns', 'src:symbol,dst:symbol', token=scoped)
+    local.run('fact', 'put', *base_graph, *edge, '--batch-id', 'raw-edges',
+              '--idempotency-key', 'raw-edges', '--format', 'tsv',
+              '--input', str(local.root / 'edges.tsv'), token=scoped)
+    reader = post(exchange_path, issue('query', 'raw'), 200)['access_token']
+    base_rows = query(reader, 200, graph='raw', atom='edge(X,Y)')['rows']
+    assert {(row['X'], row['Y']) for row in base_rows} == {('a', 'b'), ('b', 'c')}
+
+    query_only = post(exchange_path, issue('query'), 200)['access_token']
+    credential = issue('query,infer')
+    result = post(exchange_path, credential, 200)
+    assert set(result) == {'access_token'}, 'unexpected exchange fields'
+    bearer = result['access_token']
+    assert query(bearer, 200)['rows'] == [{'X': 'a', 'Y': 'b'}]
+    assert query(query_only, 403)['error'] == 'data_credential_operation_denied'
+    assert query(bearer, 403, graph='other')['error'] == 'data_credential_graph_denied'
+    assert query(bearer, 403, scope=DEFAULT_TENANT)['error'] == 'tenant_denied'
+    assert query(scoped.read_text(encoding='ascii').strip(), 401)['error'] == 'datalog_auth_required'
+    assert query(None, 401)['error'] == 'datalog_auth_required'
+    assert request(human_connection(), f'/datalog/{tenant}/demo/query', 'POST',
+                   headers={'Authorization': f'Bearer {bearer}'})[0] == 401
+    for path in ('/auth/login', '/auth/refresh', '/tenants/create', '/decide',
+                 f'/facts/{tenant}/demo/edge:append', f'/facts/{tenant}/demo/edge:retract',
+                 f'/datalog/{tenant}/demo/query/extra', exchange_path + '/extra'):
+        assert post(path, b'{}', 404, bearer)['error'] == 'not_found', path
+    assert request(connection(), exchange_path)[0] == 404
+
+    local.run('tenant', 'data-credential', 'revoke', '--tenant', tenant,
+              '--id', json.loads(credential)['credential_id'], token=owner)
+    assert query(bearer, 401)['error'] == 'datalog_auth_required'
+    assert post(exchange_path, credential, 401)['error'] == 'service_token_auth_required'
+
+    if service_fixture:
+        local.run('user', 'create', '--subject', 'service-admin', token=admin)
+        local.run('policy', 'role-grant', '--subject', 'service-admin', '--role',
+                  'wr.system_admin', '--scope', DEFAULT_TENANT, token=admin)
+        manager = local.login('service-admin', local.enroll('service-admin', admin))[0]
+        local.run('service-management', 'arm', token=manager)
+        local.run('service-principal', 'create', '--subject', 'svc:fixture', '--tenant',
+                  DEFAULT_TENANT, '--display-name', 'Service fixture', token=manager)
+        local.run('service-credential', 'issue', '--subject', 'svc:fixture', '--tenant',
+                  tenant, '--destination', 'service-escrow', '--expires-at-us',
+                  str(time.time_ns() // 1000 + 3_600_000_000), token=manager)
+        escrow = local.root / 'publication' / 'service-escrow'
+        service_token = local.root / 'service.token'
+        local.run('auth', 'service-token', '--credential-file', str(escrow),
+                  '--token-output', str(service_token))
+        assert query(service_token.read_text(encoding='ascii').strip(), 401)['error'] == 'datalog_auth_required'
+        exported = json.loads(escrow.read_bytes())
+        payload = {field: exported[field] for field in ('credential_id', 'credential_secret')}
+        assert post(exchange_path, json.dumps(payload).encode(), 401)['error'] == 'service_token_auth_required'
+
+        for _ in range(5):
+            post(exchange_path, b'{}', 400)
+        assert post(exchange_path, b'{}', 429)['error'] == 'service_token_rate_limited'
+        assert request(local_connection(), exchange_path, 'POST', body=b'{}')[0] == 400
+
+
 @contextmanager
 def disposable_daemon(daemon, templates, root, mode, mode_args, port):
     key = root / 'policy.key'
@@ -382,10 +489,14 @@ def disposable_daemon(daemon, templates, root, mode, mode_args, port):
     key.chmod(0o600)
     facts = root / 'facts'
     facts.mkdir(mode=0o700)
+    for name in ('operations', 'publication'):
+        (root / name).mkdir(mode=0o700)
     args = [daemon, '--listen-port', str(port), '--template-dir', templates,
             '--policy-db', str(root / 'policy.sqlite'),
             '--policy-keyprovider', 'file:' + str(key),
             '--audit-db', str(root / 'audit.duckdb'), '--fact-root', str(facts),
+            '--operation-root', str(root / 'operations'),
+            '--credential-publication-root', str(root / 'publication'),
             '--bootstrap-admin-subject', 'admin', '--bootstrap-admin-allow-skip-mfa',
             '--remote-human-mode', mode, *mode_args]
     log = root / 'daemon.log'
@@ -395,6 +506,10 @@ def disposable_daemon(daemon, templates, root, mode, mode_args, port):
         for production in (['--production'], ['--config', str(conf)]):
             failed = subprocess.run(args + production, capture_output=True, timeout=10)
             assert failed.returncode and b'incompatible with production' in failed.stderr
+        data_on_http = subprocess.run(
+            args + ['--remote-data-listen', '10.0.0.1:7888', '--check'],
+            capture_output=True, timeout=10)
+        assert data_on_http.returncode and b'remote data ingress requires tls' in data_on_http.stderr
         assert not (root / 'policy.sqlite').exists()
     else:
         args += ['--production']
@@ -427,6 +542,7 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
     local_port = free_port('127.0.0.1')
     backend_port = free_port(address)
     backend_socket = root / 'upstream.sock'
+    data_socket = root / 'data.sock'
     ca = certs / 'ca.pem'
     endpoint = str(backend_socket) if mode == 'proxy-unix' else f'{address}:{backend_port}'
     args = ['--remote-human-listen', endpoint]
@@ -436,6 +552,20 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
     if mode == 'proxy-mtls':
         args += ['--remote-human-proxy-ca', str(ca),
                  '--remote-human-proxy-cert', str(certs / 'proxy.pem')]
+    data_port = free_port(address)
+    while data_port == backend_port:
+        data_port = free_port(address)
+    data_endpoint = str(data_socket) if mode == 'proxy-unix' else f'{address}:{data_port}'
+    if mode == 'tls':
+        config = root / 'data.conf'
+        config.write_text(f'[daemon]\nremote_data_listen={data_endpoint}\n', encoding='ascii')
+        args += ['--config', str(config)]
+        duplicate = subprocess.run([daemon, '--remote-human-mode', mode, *args,
+                                    '--remote-data-listen', endpoint, '--check'],
+                                   capture_output=True, timeout=10)
+        assert duplicate.returncode and b'endpoints must be distinct' in duplicate.stderr
+    elif mode != 'dev-http':
+        args += ['--remote-data-listen', data_endpoint]
 
     def connect(port, tls=True, identity=None):
         if not tls:
@@ -445,7 +575,7 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
             context.load_cert_chain(certs / f'{identity}.pem', certs / f'{identity}.key')
         return http.client.HTTPSConnection(address, port, context=context, timeout=5)
 
-    def sequence(public_port):
+    def sequence(public_port, data_public_port=None):
         tls = mode != 'dev-http'
         options = ['--ca-file', str(ca)] if tls else ['--allow-remote-http']
         url = f'{"https" if tls else "http"}://{address}:{public_port}/'
@@ -492,34 +622,54 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
             assert request(connect(public_port, tls), path)[0] == 404
             assert request(connect(public_port, tls), path + '/extra', 'POST')[0] == 404
         admin_totp = local.enroll('admin', local_access)
-        remote.verify_lifecycle(admin_totp)
+        data_check = None
+        if data_public_port is not None:
+            data_check = partial(verify_data_query, partial(connect, data_public_port),
+                                 partial(connect, public_port),
+                                 partial(http.client.HTTPConnection, '127.0.0.1', local_port, timeout=5),
+                                 local,
+                                 service_fixture=mode == 'tls')
+        remote.verify_lifecycle(admin_totp, data_check)
 
-    with disposable_daemon(daemon, templates, root, mode, args, local_port):
+    with disposable_daemon(daemon, templates, root, mode, args, local_port), ExitStack() as stack:
         if mode == 'proxy-unix':
-            assert backend_socket.stat().st_mode & 0o777 == 0o660
+            for path in (backend_socket, data_socket):
+                assert path.stat().st_mode & 0o777 == 0o660
             assert request(UnixHTTP(backend_socket), '/healthz')[0] == 403
             assert request(UnixHTTP(backend_socket), '/healthz', headers={
                 'X-Forwarded-Proto': 'https, https'})[0] == 403
-            with frontend(address, certs, partial(UnixHTTP, backend_socket)) as public:
-                sequence(public)
+            assert request(UnixHTTP(data_socket), '/auth/service-token', 'POST')[0] == 403
+            human = stack.enter_context(frontend(address, certs, partial(UnixHTTP, backend_socket)))
+            data = stack.enter_context(frontend(address, certs, partial(UnixHTTP, data_socket)))
+            sequence(human, data)
         elif mode == 'proxy-mtls':
             assertion = {'X-Forwarded-Proto': 'https'}
             assert request(connect(backend_port, identity='proxy'), '/healthz')[0] == 403
-            for identity in (None, 'other'):
-                try:
-                    request(connect(backend_port, identity=identity), '/healthz',
-                            headers=assertion)
-                except (OSError, http.client.HTTPException):
-                    pass
-                else:
-                    raise AssertionError('mTLS accepted an unauthorized peer')
-            with frontend(address, certs,
-                          partial(connect, backend_port, identity='proxy')) as public:
-                sequence(public)
+            for port in (backend_port, data_port):
+                for identity in (None, 'other'):
+                    try:
+                        request(connect(port, identity=identity), '/healthz',
+                                headers=assertion)
+                    except (OSError, http.client.HTTPException):
+                        pass
+                    else:
+                        raise AssertionError('mTLS accepted an unauthorized peer')
+            assert request(connect(data_port, identity='proxy'), '/auth/service-token', 'POST')[0] == 403
+            human = stack.enter_context(frontend(address, certs,
+                                                 partial(connect, backend_port, identity='proxy')))
+            data = stack.enter_context(frontend(address, certs,
+                                                partial(connect, data_port, identity='proxy')))
+            sequence(human, data)
         else:
-            sequence(backend_port)
+            sequence(backend_port, data_port if mode == 'tls' else None)
     if mode == 'proxy-unix':
-        assert not backend_socket.exists()
+        assert not backend_socket.exists() and not data_socket.exists()
+    if mode == 'tls':
+        data_only = root / 'data-only'
+        data_only.mkdir(mode=0o700)
+        with disposable_daemon(daemon, templates, data_only, mode, args[2:], local_port):
+            assert request(connect(data_port), '/auth/service-token', 'POST', body=b'{}')[0] == 400
+            assert request(connect(data_port), '/auth/login', 'POST')[0] == 404
 
 
 def main():
