@@ -3255,6 +3255,25 @@ The data listener requires an audit and fact-store build and accepts
 setting and restart. If the data endpoint was the only remote endpoint,
 remove its TLS or proxy settings too.
 
+For direct mutual TLS, specify `remote_data_client_ca` (or
+`--remote-data-client-ca FILE`) with an operator-managed client CA bundle.
+Use `remote_human_mode=tls`, a dedicated data endpoint and server certificate
+and key, and omit `remote_human_listen`. The daemon requires a valid client
+certificate at the TLS handshake, and the data credential is still required.
+Use a TLS client that can present a certificate and key. The loopback HTTP
+listener remains available for administration. With both a human HTTPS
+listener and mTLS data access, use separate daemon listeners behind a proxy
+that enforces the client certificate policy. Direct mTLS requires libsoup
+3.2 or later.
+
+For a TLS data endpoint on Unix, provide regular PEM files owned by root or
+the daemon user. The certificate must have no group or other write access.
+Use mode 0600 or 0640 for the private key. Use actual files in an
+operator-controlled directory, including when your certificate issuer
+publishes through symbolic links. On Windows, protect the certificate and
+key with filesystem ACLs.
+
+
 To terminate TLS at a reverse proxy and forward over TCP, explicitly set
 `remote_data_tls = off` (or `--remote-data-tls=off`) and set
 `remote_data_listen` to a specific backend IP and port reachable only by the
@@ -4304,6 +4323,7 @@ bootstrap_admin_allow_skip_mfa = false
 | `remote_human_listen` | string | `--remote-human-listen` | A numeric non-loopback IP and port (bracket IPv6 addresses) or the absolute pathname for `proxy-unix`. |
 | `remote_data_listen` | string | `--remote-data-listen` | Optional separate endpoint for data credential exchange and Datalog queries. Uses the same address format as the human endpoint. |
 | `remote_data_tls` | string | `--remote-data-tls` | Defaults to `on`. Set to `off` to bind a plaintext TCP data endpoint behind a TLS-terminating proxy. |
+| `remote_data_client_ca` | string | `--remote-data-client-ca` | Optional client CA for a data-only direct mutual TLS listener. |
 | `remote_data_writes` | bool | `--remote-data-writes` | Enable credential-scoped fact append, retract and update on a configured data endpoint. Defaults to false. |
 | `remote_human_cert` | path | `--remote-human-cert` | HTTPS server certificate chain for `tls` or `proxy-mtls`. |
 | `remote_human_key` | path | `--remote-human-key` | HTTPS server private key for `tls` or `proxy-mtls`. |

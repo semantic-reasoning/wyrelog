@@ -13,6 +13,7 @@
 #include <errno.h>
 #ifdef WYL_HAS_DAEMON_HTTP
 #include <libsoup/soup.h>
+#include <sodium.h>
 #endif
 #ifdef G_OS_UNIX
 #include <fcntl.h>
@@ -58,6 +59,7 @@ typedef enum
   WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN,
   WYL_DAEMON_STRING_REMOTE_DATA_LISTEN,
   WYL_DAEMON_STRING_REMOTE_DATA_TLS,
+  WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA,
   WYL_DAEMON_STRING_REMOTE_HUMAN_CERT,
   WYL_DAEMON_STRING_REMOTE_HUMAN_KEY,
   WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA,
@@ -119,6 +121,8 @@ options_get_string (const WylDaemonOptions *opts, WylDaemonStringField field)
       return opts->remote_data_listen;
     case WYL_DAEMON_STRING_REMOTE_DATA_TLS:
       return opts->remote_data_tls;
+    case WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA:
+      return opts->remote_data_client_ca;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
       return opts->remote_human_cert;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_KEY:
@@ -209,6 +213,9 @@ options_set_string (WylDaemonOptions *opts, WylDaemonStringField field,
       return;
     case WYL_DAEMON_STRING_REMOTE_DATA_TLS:
       opts->remote_data_tls = value;
+      return;
+    case WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA:
+      opts->remote_data_client_ca = value;
       return;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
       opts->remote_human_cert = value;
@@ -453,6 +460,8 @@ load_config_defaults (WylDaemonOptions *opts, GKeyFile *key_file)
       WYL_DAEMON_STRING_REMOTE_DATA_LISTEN);
   keyfile_take_string (opts, key_file, "remote_data_tls",
       WYL_DAEMON_STRING_REMOTE_DATA_TLS);
+  keyfile_take_string (opts, key_file, "remote_data_client_ca",
+      WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA);
   keyfile_take_string (opts, key_file, "remote_human_cert",
       WYL_DAEMON_STRING_REMOTE_HUMAN_CERT);
   keyfile_take_string (opts, key_file, "remote_human_key",
@@ -737,6 +746,7 @@ parse_string_option (const gchar *option_name, const gchar *value,
     {"--remote-human-listen", WYL_DAEMON_STRING_REMOTE_HUMAN_LISTEN},
     {"--remote-data-listen", WYL_DAEMON_STRING_REMOTE_DATA_LISTEN},
     {"--remote-data-tls", WYL_DAEMON_STRING_REMOTE_DATA_TLS},
+    {"--remote-data-client-ca", WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA},
     {"--remote-human-cert", WYL_DAEMON_STRING_REMOTE_HUMAN_CERT},
     {"--remote-human-key", WYL_DAEMON_STRING_REMOTE_HUMAN_KEY},
     {"--remote-human-proxy-ca", WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA},
@@ -813,6 +823,8 @@ wyl_daemon_parse_options (gint *argc, gchar ***argv, WylDaemonOptions *opts,
      "Separate remote data endpoint (IP:PORT or absolute proxy socket path)", "ENDPOINT"},
     {"remote-data-tls", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
      "Remote data TLS: on (default) or off (plaintext TCP)", "MODE"},
+    {"remote-data-client-ca", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "Client CA for mutually authenticated direct TLS on a data-only endpoint", "FILE"},
     {"remote-data-writes", 0, 0, G_OPTION_ARG_NONE, &opts->remote_data_writes,
      "Enable credential-scoped fact mutations on the remote data endpoint", NULL},
     {"remote-human-cert", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
@@ -897,6 +909,84 @@ remote_proxy_path_is_valid (const gchar *path)
   g_autofree gchar *canonical = g_canonicalize_filename (path, NULL);
   return g_path_is_absolute (path) && g_str_equal (path, canonical)
          && !g_str_equal (path, "/");
+}
+#endif
+
+#ifdef G_OS_UNIX
+static gchar *
+read_remote_tls_pem (const gchar *path, gboolean private_key, gsize *out_size,
+    GError **error)
+{
+  int fd = open (path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) {
+    int saved = errno;
+    g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (saved),
+        "could not open remote TLS file %s: %s", path, g_strerror (saved));
+    return NULL;
+  }
+
+  struct stat st = { 0 };
+  mode_t disallowed = private_key ? 07137 : 0022;
+  if (fstat (fd, &st) != 0 || !S_ISREG (st.st_mode)
+      || (st.st_uid != 0 && st.st_uid != geteuid ())
+      || (st.st_mode & disallowed) != 0
+      || st.st_size <= 0 || st.st_size > WYL_DAEMON_CONF_MAX_BYTES) {
+    close (fd);
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+        "remote TLS file %s has unsafe type, ownership, permissions, or size", path);
+    return NULL;
+  }
+
+  gsize size = (gsize) st.st_size;
+  g_autofree gchar *pem = g_malloc0 (size + 1);
+  gsize total = 0;
+  while (total < size) {
+    ssize_t count = read (fd, pem + total, size - total);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0)
+      break;
+    total += (gsize) count;
+  }
+  close (fd);
+  if (total != size || memchr (pem, 0, size) != NULL) {
+    if (private_key)
+      sodium_memzero (pem, size);
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+        "remote TLS file %s could not be read as PEM", path);
+    return NULL;
+  }
+  *out_size = size;
+  return g_steal_pointer (&pem);
+}
+
+static GTlsCertificate *
+load_remote_data_certificate (const gchar *certificate_path, const gchar *key_path,
+    GError **error)
+{
+  gsize certificate_size = 0;
+  g_autofree gchar *certificate = read_remote_tls_pem (certificate_path, FALSE,
+          &certificate_size, error);
+  if (certificate == NULL)
+    return NULL;
+  if (g_strstr_len (certificate, certificate_size, "PRIVATE KEY-----") != NULL) {
+    sodium_memzero (certificate, certificate_size);
+    g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+        "remote TLS certificate file must not contain a private key");
+    return NULL;
+  }
+  gsize key_size = 0;
+  g_autofree gchar *key = read_remote_tls_pem (key_path, TRUE, &key_size, error);
+  if (key == NULL)
+    return NULL;
+
+  g_autoptr (GString) pem = g_string_new_len (certificate, certificate_size);
+  g_string_append_c (pem, '\n');
+  g_string_append_len (pem, key, key_size);
+  sodium_memzero (key, key_size);
+  GTlsCertificate *result = g_tls_certificate_new_from_pem (pem->str, pem->len, error);
+  sodium_memzero (pem->str, pem->len);
+  return result;
 }
 #endif
 
@@ -996,6 +1086,12 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
     return FALSE;
   }
   gboolean protected_data = data && !opts->remote_data_plaintext;
+  gboolean data_mtls = opts->remote_data_client_ca != NULL;
+  if (data_mtls && (!tls || !protected_data || opts->remote_human_listen != NULL)) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote data client CA requires direct TLS on a data-only endpoint");
+    return FALSE;
+  }
   if (protected_data && !(tls || proxy_unix || proxy_mtls)) {
     g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
         "remote data ingress requires tls, proxy-unix or proxy-mtls");
@@ -1055,9 +1151,9 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
 #endif
   } else {
 #if !SOUP_CHECK_VERSION(3, 2, 0)
-    if (proxy_mtls) {
+    if (proxy_mtls || data_mtls) {
       g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
-          "remote human proxy-mtls requires libsoup 3.2 or later");
+          "remote mutual TLS requires libsoup 3.2 or later");
       return FALSE;
     }
 #endif
@@ -1086,17 +1182,25 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
     g_autoptr (GTlsDatabase) database = NULL;
     g_autoptr (GTlsCertificate) proxy_identity = NULL;
     if (tls || proxy_mtls) {
+#ifdef G_OS_UNIX
+      if (protected_data)
+        certificate = load_remote_data_certificate (opts->remote_human_cert,
+                opts->remote_human_key, error);
+      else
+#endif
       certificate = g_tls_certificate_new_from_files (opts->remote_human_cert,
               opts->remote_human_key, error);
       if (certificate == NULL || !validate_remote_tls_key_pair (certificate, error))
         return FALSE;
     }
-    if (proxy_mtls) {
-      g_autofree gchar *ca_path =
-          g_canonicalize_filename (opts->remote_human_proxy_ca, NULL);
+    if (proxy_mtls || data_mtls) {
+      const gchar *ca_file = proxy_mtls ? opts->remote_human_proxy_ca : opts->remote_data_client_ca;
+      g_autofree gchar *ca_path = g_canonicalize_filename (ca_file, NULL);
       database = g_tls_file_database_new (ca_path, error);
       if (database == NULL)
         return FALSE;
+    }
+    if (proxy_mtls) {
       proxy_identity =
           g_tls_certificate_new_from_file (opts->remote_human_proxy_cert, error);
       if (proxy_identity == NULL)

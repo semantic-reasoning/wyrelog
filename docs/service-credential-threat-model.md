@@ -401,6 +401,13 @@ on the existing operator paths. The remote exchange has a separate limiter
 budget from loopback. Source-based remote limits remain in scope
 of #1342. See the [remote data runbook](operator-runbook.md#remote-data-access-from-an-application-backend).
 
+Direct mTLS additionally validates the client's certificate against a
+configured client CA before dispatch. The certificate identifies an
+authorized TLS peer. The data credential independently supplies tenant,
+graph and operation authority. Unix TLS data listeners load the certificate
+and private key from checked regular files and refuse unsafe key permissions.
+
+
 If the operator explicitly disables TLS for the data listener, the proxy-to-daemon
 TCP hop is plaintext. The network must restrict access to that listener and
 protect the hop. Forwarded HTTPS headers do not authenticate a caller on the

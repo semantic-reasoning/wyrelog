@@ -1281,6 +1281,7 @@ send_status_probe (const WyctlOptions *global_opts, const gchar *uri, guint time
     const gchar *transport = soup_message_headers_get_one (
       soup_message_get_response_headers (msg), "Wyrelog-Remote-Data-Transport");
     if (g_strcmp0 (transport, "plaintext") == 0 || g_strcmp0 (transport, "tls") == 0
+        || g_strcmp0 (transport, "mtls") == 0
         || g_strcmp0 (transport, "proxy-unix") == 0 || g_strcmp0 (transport, "proxy-mtls") == 0)
       *out_data_transport = g_strdup (transport);
   }
