@@ -203,6 +203,11 @@ STATUS_ALWAYS_LINUX = (
     + "always() && runner.os == 'Linux'"
     + HOSTED_STATUS_SUFFIX
 )
+STATUS_FAILURE_MACOS = (
+    HOSTED_STATUS_PREFIX
+    + "failure() && runner.os == 'macOS'"
+    + HOSTED_STATUS_SUFFIX
+)
 STATUS_AUDIT_CAPTURE = (
     HOSTED_STATUS_PREFIX
     + "always() && steps.compile_daemon_http.outcome == 'success'"
@@ -228,6 +233,8 @@ COMMON_CI_STATUS_HANDLERS = {
         ("Remove secure DuckDB compile swap", STATUS_ALWAYS_LINUX),
         ("Show sccache statistics", STATUS_ALWAYS),
         ("Upload meson logs on failure", STATUS_FAILURE),
+        ("Collect macOS crash reports", STATUS_FAILURE_MACOS),
+        ("Upload macOS crash reports on failure", STATUS_FAILURE_MACOS),
     ),
     "duckdb-linux-link-closure": (
         ("Upload DuckDB Linux link logs on failure", STATUS_FAILURE),
@@ -369,6 +376,7 @@ PR_ACTIONS = {
         ("Set up sccache", SCCACHE_ACTION),
         ("Upload recursive qualification evidence", UPLOAD_ACTION),
         ("Upload meson logs on failure", UPLOAD_ACTION),
+        ("Upload macOS crash reports on failure", UPLOAD_ACTION),
     ),
     "duckdb-linux-link-closure": actions(
         ("Check out source", CHECKOUT_ACTION),
@@ -403,6 +411,7 @@ MAIN_ACTIONS = {
         ("Set up sccache", SCCACHE_ACTION),
         ("Upload recursive qualification evidence", UPLOAD_ACTION),
         ("Upload meson logs on failure", UPLOAD_ACTION),
+        ("Upload macOS crash reports on failure", UPLOAD_ACTION),
     ),
     "duckdb-linux-link-closure": actions(
         ("Check out source", CHECKOUT_ACTION),
@@ -1522,6 +1531,18 @@ def run_self_test(root: Path) -> None:
                     + "\n      - name: Additional status handler\n"
                     + f"        if: {STATUS_FAILURE}\n"
                     + "        run: echo guarded\n\n",
+                ),
+            ),
+            "E_STATUS_INVENTORY",
+        ),
+        (
+            "macos-crash-report-condition-widened",
+            mutate(
+                main,
+                lambda text: replace_once(
+                    text,
+                    f"        if: {STATUS_FAILURE_MACOS}\n",
+                    f"        if: {STATUS_FAILURE}\n",
                 ),
             ),
             "E_STATUS_INVENTORY",

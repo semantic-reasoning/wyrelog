@@ -387,6 +387,8 @@ EXPECTED_BUILD_STEP_NAMES = (
     "Remove secure DuckDB compile swap",
     "Show sccache statistics",
     "Upload meson logs on failure",
+    "Collect macOS crash reports",
+    "Upload macOS crash reports on failure",
 )
 EXPECTED_PRE_PROOF_HASHES = {
     ".github/workflows/ci-pr.yml": (
