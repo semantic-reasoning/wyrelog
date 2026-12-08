@@ -399,7 +399,12 @@ relation or graph update, each subject to the credential's corresponding
 operation and graph scope. Irreversible forget, repair and restore remain
 on the existing operator paths. The remote exchange has a separate limiter
 budget from loopback. Source-based remote limits remain in scope
-of #1342. See the [remote query runbook](operator-runbook.md#remote-queries-from-an-application-backend).
+of #1342. See the [remote data runbook](operator-runbook.md#remote-data-access-from-an-application-backend).
+
+If the operator explicitly disables TLS for the data listener, the proxy-to-daemon
+TCP hop is plaintext. The network must restrict access to that listener and
+protect the hop. Forwarded HTTPS headers do not authenticate a caller on the
+plaintext path. The data-only route and bearer restrictions still apply.
 
 ## Accepted disclosures
 

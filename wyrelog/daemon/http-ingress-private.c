@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "daemon/http-ingress-private.h"
+#include "wyl-log-private.h"
 
 typedef struct
 {
@@ -10,6 +11,7 @@ typedef struct
   GSocketAddress *address;
   gchar *socket_path;
   GSocketAddress *data_address;
+  gboolean data_plaintext;
   gchar *data_socket_path;
   GTlsCertificate *proxy_identity;
 } WylRemoteHumanIngress;
@@ -121,7 +123,8 @@ gboolean
 wyl_daemon_http_listen_remote (SoupServer *server,
     const WylDaemonOptions *opts, GError **error)
 {
-  if (opts->remote_human_mode_resolved == WYL_REMOTE_HUMAN_DISABLED)
+  if (opts->remote_human_mode_resolved == WYL_REMOTE_HUMAN_DISABLED
+      && !opts->remote_data_plaintext)
     return TRUE;
 
   gboolean listening = FALSE;
@@ -131,7 +134,7 @@ wyl_daemon_http_listen_remote (SoupServer *server,
       listening = (opts->remote_human_listen == NULL
           || listen_proxy_socket (server, opts->remote_human_listen,
           "wyl-remote-human-proxy-socket", error))
-          && (opts->remote_data_listen == NULL
+          && (opts->remote_data_listen == NULL || opts->remote_data_plaintext
           || listen_proxy_socket (server, opts->remote_data_listen,
           "wyl-remote-data-proxy-socket", error));
 #else
@@ -154,7 +157,7 @@ wyl_daemon_http_listen_remote (SoupServer *server,
       listening = (opts->remote_human_address == NULL
           || soup_server_listen (server, opts->remote_human_address,
           SOUP_SERVER_LISTEN_HTTPS, error))
-          && (opts->remote_data_address == NULL
+          && (opts->remote_data_address == NULL || opts->remote_data_plaintext
           || soup_server_listen (server, opts->remote_data_address,
           SOUP_SERVER_LISTEN_HTTPS, error));
       break;
@@ -167,10 +170,18 @@ wyl_daemon_http_listen_remote (SoupServer *server,
       listening = soup_server_listen (server, opts->remote_human_address, 0, error);
       break;
     case WYL_REMOTE_HUMAN_DISABLED:
-      g_assert_not_reached ();
+      listening = TRUE;
+      break;
   }
   if (!listening)
     return FALSE;
+  if (opts->remote_data_plaintext) {
+    if (!soup_server_listen (server, opts->remote_data_address, 0, error))
+      return FALSE;
+    WYL_LOG_WARN (WYL_LOG_SECTION_BOOT,
+        "remote data listener on %s uses plaintext HTTP and expects a TLS-terminating proxy",
+        opts->remote_data_listen);
+  }
   WylRemoteHumanIngress *ingress = g_new0 (WylRemoteHumanIngress, 1);
   ingress->mode = opts->remote_human_mode_resolved;
   ingress->address = opts->remote_human_address != NULL
@@ -178,7 +189,9 @@ wyl_daemon_http_listen_remote (SoupServer *server,
   ingress->socket_path = g_strdup (opts->remote_human_listen);
   ingress->data_address = opts->remote_data_address != NULL
       ? g_object_ref (opts->remote_data_address) : NULL;
-  ingress->data_socket_path = g_strdup (opts->remote_data_listen);
+  ingress->data_plaintext = opts->remote_data_plaintext;
+  if (!ingress->data_plaintext)
+    ingress->data_socket_path = g_strdup (opts->remote_data_listen);
   ingress->proxy_identity = opts->remote_human_proxy_identity != NULL
       ? g_object_ref (opts->remote_human_proxy_identity) : NULL;
   g_object_set_data_full (G_OBJECT (server), "wyl-remote-human-ingress",
@@ -237,6 +250,9 @@ wyl_daemon_http_remote_transport (SoupServer *server,
     return WYL_REMOTE_INGRESS_NONE;
 
   GSocketAddress *local = soup_server_message_get_local_address (msg);
+  if (ingress->data_plaintext && matches_remote_address (local, ingress->data_address))
+    return WYL_REMOTE_INGRESS_DATA;
+
   WylRemoteIngress kind = WYL_REMOTE_INGRESS_NONE;
   if (ingress->mode == WYL_REMOTE_HUMAN_PROXY_UNIX) {
 #ifdef G_OS_UNIX

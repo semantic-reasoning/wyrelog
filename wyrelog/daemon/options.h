@@ -64,6 +64,8 @@ typedef struct
   const gchar *remote_human_mode;
   const gchar *remote_human_listen;
   const gchar *remote_data_listen;
+  const gchar *remote_data_tls;
+  gboolean remote_data_plaintext;
   gboolean remote_data_writes;
   const gchar *remote_human_cert;
   const gchar *remote_human_key;
@@ -96,6 +98,25 @@ void wyl_daemon_options_init (WylDaemonOptions * opts);
 void wyl_daemon_options_clear (WylDaemonOptions * opts);
 gboolean wyl_daemon_parse_options (gint * argc, gchar *** argv,
     WylDaemonOptions * opts, GError ** error);
+static inline const gchar *
+wyl_daemon_remote_data_transport_name (const WylDaemonOptions *opts)
+{
+  if (opts->remote_data_listen == NULL)
+    return "disabled";
+  if (opts->remote_data_plaintext)
+    return "plaintext";
+  switch (opts->remote_human_mode_resolved) {
+    case WYL_REMOTE_HUMAN_TLS:
+      return "tls";
+    case WYL_REMOTE_HUMAN_PROXY_UNIX:
+      return "proxy-unix";
+    case WYL_REMOTE_HUMAN_PROXY_MTLS:
+      return "proxy-mtls";
+    default:
+      return "disabled";
+  }
+}
+
 gboolean wyl_daemon_options_resolve (WylDaemonOptions * opts, GError ** error);
 const gchar *wyl_daemon_profile_name (WylDaemonProfile profile);
 
