@@ -252,6 +252,64 @@ class Workflow:
                  '--perm', permission, '--scope', scope, '--event', 'grant',
                  token=actor)
 
+    def verify_tenant_mutations(self, tenant, admin, alice, scoped):
+        self.run('user', 'create', '--subject', 'bob', token=admin)
+        bob = self.login('bob', self.enroll('bob', admin))[0]
+        target = ('--name', tenant)
+
+        def refused(error, *args, token):
+            result = self.run('tenant', *args, token=token, ok=False)
+            assert f'failed: {error}' in result.stderr, result.stderr
+
+        transfer = ('transfer-owner', *target, '--to', 'bob')
+        for operation, error in ((transfer, 'tenant_transfer_denied'),
+                                 (('unseal', *target), 'tenant_denied'),
+                                 (('delete', *target), 'tenant_denied')):
+            refused(error, *operation, token=bob)
+            refused('tenant_denied', *operation, token=scoped)
+
+        receipt = self.run('tenant', *transfer, token=alice).stdout
+        assert 'changed=true' in receipt, receipt
+        request_id = receipt.strip().split(' request_id=')[1]
+        status = self.run('tenant', 'show', *target, token=bob).stdout
+        assert 'owner=bob ' in status, status
+        replay = self.run('tenant', *transfer, '--request-id', request_id, token=alice)
+        assert replay.stdout == receipt, replay.stdout
+        refused('tenant_transfer_denied', *transfer, token=alice)
+        retained = self.run('datalog', 'query', '--tenant', tenant, '--graph', 'demo',
+                            '--query', 'reachable(X,Y)', '--output', 'json', token=scoped)
+        assert json.loads(retained.stdout)['rows'] == [{'X': 'a', 'Y': 'b'}], retained.stdout
+
+        # The previous owner's grants still count as holders for Bob's deletion.
+        self.run('tenant', 'seal', *target, '--confirm', token=bob)
+        refused('tenant_delete_in_use', 'delete', *target, token=bob)
+        self.run('tenant', 'unseal', *target, token=bob)
+        self.run('tenant', 'transfer-owner', *target, '--to', 'alice', token=bob)
+
+        disposable = ('--name', 'alice-delete')
+        self.run('tenant', 'create', *disposable, token=alice)
+        refused('tenant_not_sealed', 'delete', *disposable, token=alice)
+        self.run('policy', 'permission-transition', '--subject', 'admin',
+                 '--perm', 'wr.tenant.manage', '--scope', DEFAULT_TENANT,
+                 '--event', 'grant', token=admin)
+        refused('tenant_builtin', 'delete', '--name', DEFAULT_TENANT, token=admin)
+        self.run('tenant', 'seal', *disposable, '--confirm', token=admin)
+        refused('tenant_denied', 'unseal', *disposable, token=alice)
+        self.run('tenant', 'unseal', *disposable, token=admin)
+
+        self.run('tenant', 'seal', *disposable, '--confirm', token=alice)
+        unsealed = self.run('tenant', 'unseal', *disposable, token=alice).stdout
+        assert 'changed=true' in unsealed, unsealed
+        refused('tenant_not_sealed', 'delete', *disposable, token=alice)
+        self.run('tenant', 'seal', *disposable, '--confirm', token=alice)
+        receipt = self.run('tenant', 'delete', *disposable, token=alice).stdout
+        assert 'deleted=true' in receipt, receipt
+        request_id = receipt.strip().split(' request_id=')[1]
+        replay = self.run('tenant', 'delete', *disposable, '--request-id', request_id, token=alice)
+        assert replay.stdout == receipt, replay.stdout
+        listing = self.run('tenant', 'list', token=admin).stdout
+        assert 'tenant=alice-delete ' not in listing, listing
+
     def verify_lifecycle(self, admin_totp):
         admin = self.login('admin', admin_totp)
         self.session('refresh', admin)
@@ -306,6 +364,7 @@ class Workflow:
                               '--output', 'json', '--limit', '10', token=scoped[0])
             rows = {(row['X'], row['Y']) for row in json.loads(result.stdout)['rows']}
             assert rows == {('a', 'b')}, (relation, rows)
+        self.verify_tenant_mutations(tenant, admin[0], alice[0], scoped[0])
         self.run('tenant', 'seal', '--name', tenant, '--confirm', token=alice[0])
         self.run('user', 'delete', '--subject', 'alice', '--yes', token=admin[0])
         denied = self.run('tenant', 'list', token=alice[0], ok=False)
@@ -422,8 +481,16 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
         if mode == 'tls':
             assert request(connect(public_port, tls), edge + ':forget', 'DELETE')[0] == 404
         remote.session('refresh', (local_access, local_refresh), ok=False)
-        assert request(connect(public_port, tls), '/users', headers={
-            'Authorization': 'Bearer ' + local_access.read_text(encoding='ascii').strip()})[0] == 401
+        bootstrap = {'Authorization': 'Bearer ' + local_access.read_text(encoding='ascii').strip()}
+        assert request(connect(public_port, tls), '/users', headers=bootstrap)[0] == 401
+        for action in ('transfer-owner', 'unseal', 'delete'):
+            path = f'/tenants/{action}'
+            for headers in (None, bootstrap):
+                status, body = request(connect(public_port, tls), path, 'POST', headers=headers)
+                assert status == 401 and json.loads(body)['error'] == 'remote_human_auth_required', (
+                    action, status, body)
+            assert request(connect(public_port, tls), path)[0] == 404
+            assert request(connect(public_port, tls), path + '/extra', 'POST')[0] == 404
         admin_totp = local.enroll('admin', local_access)
         remote.verify_lifecycle(admin_totp)
 
