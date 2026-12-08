@@ -406,6 +406,15 @@ TCP hop is plaintext. The network must restrict access to that listener and
 protect the hop. Forwarded HTTPS headers do not authenticate a caller on the
 plaintext path. The data-only route and bearer restrictions still apply.
 
+Clients verify HTTPS certificates and server names by default. A private trust
+anchor preserves peer authentication. The explicit client HTTP and
+verification-off options remove different protections. An HTTP connection
+exposes credentials and tokens to the network, and unverified HTTPS exposes
+them to an active impersonator. Data client instances scope these exceptions
+to their configured origin and data operations, and refuse redirects. Callers
+must supply data bearers to these operations. The data listener validates
+the bearer type after the request reaches it.
+
 ## Accepted disclosures
 
 ### Encrypted stores operate in memory; no plaintext on disk (#363)

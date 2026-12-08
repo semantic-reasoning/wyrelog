@@ -1995,6 +1995,17 @@ main (void)
       &token_result) != WYRELOG_E_OK
       || g_strcmp0 (token_result.access_token.text, "access-token-1") != 0)
     return wyl_test_normalize_exit_status (247);
+  g_autoptr (WylClient) data_client = NULL;
+  token_request.credential_id = "wdc_0ujtsYcgvSTl8PAuAdqWYSMnLOv";
+  if (wyl_client_new_for_data (local_base_url, WYL_CLIENT_DATA_TRANSPORT_DEFAULT,
+      NULL, &data_client) != WYRELOG_E_OK
+      || wyl_client_data_token_exchange (data_client, &token_request, &token_result) != WYRELOG_E_OK
+      || g_strcmp0 (token_result.access_token.text, "access-token-1") != 0)
+    return wyl_test_normalize_exit_status (612);
+  bounded_secret[12] = 0;
+  if (wyl_client_data_token_exchange (data_client, &token_request, &token_result) != WYRELOG_E_INVALID)
+    return wyl_test_normalize_exit_status (613);
+  token_request.credential_id = "wlc_0ujtsYcgvSTl8PAuAdqWYSMnLOv";
   credential_secret.text = (gchar *)
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq";
   WylClientSensitiveText invalid_secret = {

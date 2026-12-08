@@ -17,6 +17,26 @@
       </description>
     </key>
 
+    <key name="remote-tls" type="s">
+      <choices><choice value=""/><choice value="on"/><choice value="off"/></choices>
+      <default>""</default>
+      <summary>Remote data TLS policy for the saved daemon URL</summary>
+      <description>Off permits explicitly configured plaintext data requests. Empty keeps TLS required.</description>
+    </key>
+
+    <key name="remote-tls-verify" type="s">
+      <choices><choice value=""/><choice value="on"/><choice value="off"/></choices>
+      <default>""</default>
+      <summary>Remote data HTTPS verification for the saved daemon URL</summary>
+      <description>Off disables certificate and hostname verification. Empty keeps verification enabled.</description>
+    </key>
+
+    <key name="remote-ca-file" type="s">
+      <default>""</default>
+      <summary>CA or server certificate for the saved data daemon URL</summary>
+      <description>Trust PEM anchors in the specified file. Empty uses platform trust.</description>
+    </key>
+
     <key name="default-tenant" type="s">
       <default>""</default>
       <summary>Default tenant identifier</summary>

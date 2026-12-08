@@ -3266,6 +3266,33 @@ setting applies to the data endpoint, including when a separate human
 endpoint uses TLS. For a data-only plaintext configuration, omit all
 `remote_human_*` settings.
 
+Use `wyctl auth data-token` to exchange the protected data credential file
+issued by `wyctl tenant data-credential issue`. Use the resulting protected
+token file with `wyctl datalog query --access-token-file` or an enabled
+fact mutation.
+
+```sh
+wyctl --daemon-url https://data.example.net:8444 --remote-ca-file /etc/wyrelog/data-ca.pem \
+  auth data-token --credential-file ./app.credential --token-output ./app.access
+```
+
+Remote data commands require HTTPS by default. `--remote-ca-file` (also
+`--ca-file`) selects a PEM trust bundle or a self-signed server certificate.
+Certificate and hostname checks still apply. For an explicit plaintext
+connection, supply `--remote-tls=off` with the HTTP daemon URL. Wyctl warns
+that the credential or bearer travels unencrypted. This option leaves
+HTTPS verification enabled. `--remote-tls-verify=off` accepts an HTTPS
+server without verifying its identity and warns on every invocation. Use
+a private CA or server trust anchor to retain peer authentication. Redirects
+are refused for data commands, including when either relaxation is set.
+
+The `org.wyrelog.wyctl` keys `remote-tls`, `remote-tls-verify` and
+`remote-ca-file` apply to data commands using the saved `daemon-url`.
+An explicit `--daemon-url` selects its own transport flags. The C SDK
+provides `wyl_client_new_for_data` and `wyl_client_data_token_exchange`,
+with verification enabled under `WYL_CLIENT_DATA_TRANSPORT_DEFAULT`.
+
+
 Issue the credential on the daemon host using the owner workflow above. Keep
 the credential file in the backend's secret store. From server-side code, POST
 the file bytes as JSON to `/auth/service-token` on the data HTTPS URL.

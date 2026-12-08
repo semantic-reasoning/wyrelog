@@ -72,6 +72,13 @@ def certificates(root, address):
                 '-CAkey', 'ca.key', '-CAcreateserial', '-extfile', 'extensions',
                 '-out', f'{name}.pem')
 
+    self_signed = root / 'self-signed'
+    self_signed.mkdir()
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+            '-subj', '/CN=wyrelog-data-fixture',
+            '-addext', f'subjectAltName=IP:{address}', '-addext', 'extendedKeyUsage=serverAuth',
+            '-keyout', 'self-signed/server.key', '-out', 'self-signed/server.pem')
+
 
 def request(connection, path, method='GET', *, body=None, headers=None,
             response_headers=None):
@@ -387,7 +394,7 @@ class Workflow:
 
 
 def verify_data_query(connection, human_connection, local_connection, local, data,
-                      tenant, admin, owner, scoped, service_fixture, writes):
+                      tenant, admin, owner, scoped, service_fixture, writes, transport_check=None):
     exchange_path = '/auth/service-token'
 
     def post(path, body, status, bearer=None):
@@ -428,14 +435,22 @@ def verify_data_query(connection, human_connection, local_connection, local, dat
     local.run('fact', 'put', *base_graph, *edge, '--batch-id', 'raw-edges',
               '--idempotency-key', 'raw-edges', '--format', 'tsv',
               '--input', str(local.root / 'edges.tsv'), token=scoped)
-    reader = post(exchange_path, issue('query', 'raw'), 200)['access_token']
+    issue('query', 'raw')
+    reader_credential = local.root / 'raw-query.credential'
+    reader_file = local.root / 'reader.access'
+    result = data.run('auth', 'data-token', '--credential-file', str(reader_credential),
+                      '--token-output', str(reader_file))
+    assert reader_file.stat().st_mode & 0o777 == 0o600
+    reader = reader_file.read_text(encoding='ascii').strip()
+    assert reader not in result.stdout + result.stderr and result.stdout == ''
+    if transport_check is not None:
+        transport_check(reader_credential, tenant)
     base_rows = query(reader, 200, graph='raw', atom='edge(X,Y)')['rows']
     assert {(row['X'], row['Y']) for row in base_rows} == {('a', 'b'), ('b', 'c')}
     local.arm('wr.fact.update', tenant, owner)
     writer_credential = issue('query,insert,delete,update', 'raw')
     writer = post(exchange_path, writer_credential, 200)['access_token']
     writer_file = protected_file(local.root / 'writer.access', writer)
-    reader_file = protected_file(local.root / 'reader.access', reader)
     append_only = post(exchange_path, issue('insert', 'raw'), 200)['access_token']
     append_file = protected_file(local.root / 'append-only.access', append_only)
 
@@ -478,6 +493,8 @@ def verify_data_query(connection, human_connection, local_connection, local, dat
                   '--relation', 'extra', '--schema-version', '1',
                   '--columns', 'src:symbol,dst:symbol', token=scoped)
         update_graph = 'retract,edge,1,c,e\nassert,edge,1,c,f\nassert,extra,1,c,f\n'
+        mutate('update', 'remote-graph-update', update_graph, token=append_file,
+               relation=False, error='data_credential_operation_denied')
         assert 'replay=false' in mutate('update', 'remote-graph-update', update_graph, relation=False)
         assert 'replay=true' in mutate('update', 'remote-graph-update', update_graph, relation=False)
         mutate('update', 'remote-graph-update', update_graph.replace('extra,1,c,f', 'extra,1,c,g'),
@@ -554,6 +571,100 @@ def verify_data_query(connection, human_connection, local_connection, local, dat
             post(exchange_path, b'{}', 400)
         assert post(exchange_path, b'{}', 429)['error'] == 'service_token_rate_limited'
         assert request(local_connection(), exchange_path, 'POST', body=b'{}')[0] == 400
+
+
+def verify_explicit_data_transport(root, cli, address, certs, backend_port, credential, tenant):
+    def upstream():
+        return http.client.HTTPConnection(address, backend_port, timeout=5)
+
+    def exchange(workflow, name, ok=True):
+        token = root / f'{name}.access'
+        result = workflow.run('auth', 'data-token', '--credential-file', str(credential),
+                              '--token-output', str(token), ok=ok)
+        assert token.exists() == ok
+        return token, result
+
+    def verify_rows(workflow, token):
+        result = workflow.run('datalog', 'query', '--tenant', tenant, '--graph', 'raw',
+                              '--query', 'edge(X,Y)', token=token)
+        assert {(row['X'], row['Y']) for row in json.loads(result.stdout)['rows']} == {
+            ('a', 'b'), ('b', 'c')}
+        return result
+
+    plain_url = f'http://{address}:{backend_port}'
+    exchange(Workflow(root, cli, plain_url, []), 'plain-refused', ok=False)
+    plain = Workflow(root, cli, plain_url, ['--remote-tls=off'])
+    token, result = exchange(plain, 'plaintext')
+    assert f'credential or token travels unencrypted to {plain_url}' in result.stderr
+    assert 'travels unencrypted' in verify_rows(plain, token).stderr
+
+    if shutil.which('glib-compile-schemas') and shutil.which('gsettings'):
+        settings_root = root / 'settings'
+        schema_dir = settings_root / 'schemas'
+        schema_dir.mkdir(parents=True)
+        schema_source = Path(__file__).resolve().parents[1] / 'wyrelog' / 'wyctl'
+        shutil.copyfile(schema_source / 'org.wyrelog.wyctl.gschema.xml',
+                        schema_dir / 'org.wyrelog.wyctl.gschema.xml')
+        subprocess.run(['glib-compile-schemas', '--strict', str(schema_dir)], check=True)
+        env = dict(os.environ, GSETTINGS_SCHEMA_DIR=str(schema_dir),
+                   GSETTINGS_BACKEND='keyfile', XDG_CONFIG_HOME=str(settings_root))
+        env.pop('WYCTL_DISABLE_GSETTINGS', None)
+        for key, value in (('daemon-url', plain_url), ('remote-tls', 'off')):
+            subprocess.run(['gsettings', 'set', 'org.wyrelog.wyctl', key, f"'{value}'"],
+                           env=env, check=True)
+        args = ['auth', 'data-token', '--credential-file', str(credential),
+                '--token-output', str(root / 'saved-plaintext.access')]
+        result = subprocess.run([cli, *args], env=env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0 and 'travels unencrypted' in result.stderr, result.stderr
+        result = subprocess.run([cli, '--daemon-url', plain_url, *args], env=env,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0 and 'invalid daemon URL' in result.stderr, result.stderr
+
+    self_signed = certs / 'self-signed'
+    with frontend(address, self_signed, upstream) as port:
+        url = f'https://{address}:{port}'
+        for options in ([], ['--remote-tls=off']):
+            _, result = exchange(Workflow(root, cli, url, options),
+                                 'untrusted-certificate', ok=False)
+            assert '--remote-ca-file' in result.stderr
+        trusted = Workflow(root, cli, url, ['--remote-ca-file', str(self_signed / 'server.pem')])
+        token, result = exchange(trusted, 'private-ca')
+        assert 'warning' not in result.stderr
+        verify_rows(trusted, token)
+        unchecked = Workflow(root, cli, url, ['--remote-tls-verify=off'])
+        token, result = exchange(unchecked, 'unverified')
+        assert f'server identity is not verified for {url}' in result.stderr
+        assert 'identity is not verified' in verify_rows(unchecked, token).stderr
+        rejected = unchecked.run('auth', 'login', '--subject', 'admin', ok=False)
+        assert 'require a configured daemon URL and a data command' in rejected.stderr
+
+    with frontend('127.0.0.1', self_signed, upstream) as port:
+        wrong_name = Workflow(root, cli, f'https://127.0.0.1:{port}',
+                              ['--remote-ca-file', str(self_signed / 'server.pem')])
+        _, result = exchange(wrong_name, 'wrong-server-name', ok=False)
+        assert '--remote-ca-file' in result.stderr
+
+    hits = []
+    class Receiver(QuietHandler):
+        def do_POST(self):
+            hits.append(self.path)
+            self.send_error(400)
+
+    with serve(address, Receiver) as receiver:
+        receiver_url = f'http://{address}:{receiver}'
+        exchange(Workflow(root, cli, receiver_url, []), 'plain-no-network', ok=False)
+        class Redirect(QuietHandler):
+            def do_POST(self):
+                self.send_response(307)
+                self.send_header('Location', f'{receiver_url}/auth/service-token')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        with serve(address, Redirect, self_signed) as source:
+            redirect = Workflow(root, cli, f'https://{address}:{source}',
+                                ['--remote-tls=off', '--remote-tls-verify=off'])
+            exchange(redirect, 'downgrade', ok=False)
+    assert not hits, hits
 
 
 @contextmanager
@@ -715,11 +826,14 @@ def exercise(mode, daemon, cli, templates, root, certs, address, writes, plainte
         if data_public_port is not None:
             data_cli = Workflow(root, external_cli, f'https://{address}:{data_public_port}/',
                                 options)
+            transport_check = partial(verify_explicit_data_transport, root, external_cli,
+                                      address, certs, data_port) if plaintext_data else None
             data_check = partial(verify_data_query, partial(connect, data_public_port),
                                  partial(connect, public_port),
                                  partial(http.client.HTTPConnection, '127.0.0.1', local_port, timeout=5),
                                  local, data_cli,
-                                 service_fixture=mode == 'tls' and writes, writes=writes)
+                                 service_fixture=mode == 'tls' and writes, writes=writes,
+                                 transport_check=transport_check)
         remote.verify_lifecycle(admin_totp, data_check)
 
     with disposable_daemon(daemon, templates, root, mode, args, local_port), ExitStack() as stack:
