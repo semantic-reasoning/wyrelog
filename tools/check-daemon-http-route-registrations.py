@@ -922,11 +922,24 @@ def resolve_argument_path(argument: str, directory: Path) -> Path:
     return (path if path.is_absolute() else directory / path).resolve()
 
 
+COMPILER_LAUNCHERS = frozenset({"sccache", "ccache"})
+
+
+def is_compiler_launcher(argument: str) -> bool:
+    name = argument.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.removesuffix(".exe") in COMPILER_LAUNCHERS
+
+
 def semantic_command(arguments: list[str], directory: Path, source: Path,
                      compiler_id: str) -> list[str]:
     if compiler_id not in {"gcc", "clang", "clang-cl", "msvc"}:
         raise GuardError(f"unsupported compiler dialect: {compiler_id}")
     windows = compiler_id in {"clang-cl", "msvc"}
+    # Preprocess with the compiler alone: a cache launcher adds nothing to
+    # -E output, and sccache would restart its idle server against a cache
+    # backend that can refuse it long after the build succeeded.
+    if len(arguments) > 1 and is_compiler_launcher(arguments[0]):
+        arguments = arguments[1:]
     arguments = expand_response_files(arguments, directory, windows)
     if not arguments:
         raise GuardError("empty compiler command")
@@ -2287,6 +2300,27 @@ def self_test(compiler_id: str, compiler: tuple[str, ...]) -> None:
         if not any(item.source == "wyrelog/daemon/http.c"
                    for item in aliased):
             raise GuardError("canonical root alias lost source provenance")
+        # CI records `sccache cc` as the compiler.  The guard runs long after
+        # the build, so reaching sccache would restart an idle server against
+        # a cache backend that may refuse it.  A cache launcher that cannot
+        # run must leave the occurrences unchanged; any other leading token
+        # is still the compiler and must still be run.
+        bare = (compiler[1:] if len(compiler) > 1
+                and is_compiler_launcher(compiler[0]) else compiler)
+        plain = self_test_preprocess(
+            source_path, root, root / "build", compiler_id, bare)
+        missing = root.parent / (root.name + "-no-launcher")
+        for launcher in ("sccache", "ccache", "SCCACHE.EXE"):
+            launched = self_test_preprocess(
+                source_path, root, root / "build", compiler_id,
+                (str(missing / launcher), *bare))
+            if launched != plain:
+                raise GuardError(f"{launcher} launcher changed occurrences")
+        expect_guard_error(
+            lambda: self_test_preprocess(
+                source_path, root, root / "build", compiler_id,
+                (str(missing / "distcc"), *bare)),
+            "non-cache launcher stripped")
         outside = root.parent / (root.name + "-outside.c")
         if semantic_fixture_result(
                 root, root / "build", source_path, outside, SOUP_API):

@@ -296,6 +296,12 @@ def expand_response(argv, directory, windows, stack=(), depth=0):
         result.extend(expand_response(nested,directory,windows,stack+(path,),depth+1))
     return result
 
+COMPILER_LAUNCHERS=frozenset({"sccache","ccache"})
+
+def is_compiler_launcher(arg):
+    name=arg.replace("\\","/").rsplit("/",1)[-1].lower()
+    return name.removesuffix(".exe") in COMPILER_LAUNCHERS
+
 def compile_entry(root, build_root, compiler_id):
     db=Path(build_root)/"compile_commands.json"
     data=json.loads(db.read_text(encoding="utf-8"))
@@ -316,6 +322,10 @@ def compile_entry(root, build_root, compiler_id):
         argv=(split_windows(entry["command"]) if compiler_id in ("clang-cl","msvc")
             else shlex.split(entry["command"],posix=True))
     else: raise GuardError("compile entry lacks arguments/command")
+    # Preprocess with the compiler alone: a cache launcher adds nothing to
+    # -E output, and sccache would restart its idle server against a cache
+    # backend that can refuse it long after the build succeeded.
+    if len(argv)>1 and is_compiler_launcher(argv[0]): argv=argv[1:]
     return entry,argv,source
 
 def preprocess(root, build_root, compiler_id):
