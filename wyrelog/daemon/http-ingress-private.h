@@ -18,3 +18,5 @@ WylRemoteIngress wyl_daemon_http_remote_transport (SoupServer *server,
     SoupServerMessage *msg);
 void wyl_daemon_http_prepare_remote_human_handshake (SoupServer *server,
     SoupServerMessage *msg);
+void wyl_daemon_http_capture_remote_data_source (SoupServer *server,
+    SoupServerMessage *msg);

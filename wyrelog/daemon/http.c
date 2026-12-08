@@ -518,6 +518,9 @@ typedef struct _WylDaemonHttpContext
 #ifdef WYL_HAS_AUDIT
   WylServiceExchangeLimiter *service_exchange_limiter;
   WylServiceExchangeLimiter *remote_data_exchange_limiter;
+  WylServiceExchangeLimiter *remote_data_exchange_source_limiter;
+  WylServiceExchangeLimiter *remote_data_operation_source_limiter;
+  WylServiceExchangeLimiter *remote_data_operation_credential_limiter;
   gboolean remote_data_writes;
 #endif
   /*
@@ -2046,6 +2049,12 @@ wyl_daemon_http_context_unref (gpointer data)
       wyl_service_exchange_limiter_free);
   g_clear_pointer (&ctx->remote_data_exchange_limiter,
       wyl_service_exchange_limiter_free);
+  g_clear_pointer (&ctx->remote_data_exchange_source_limiter,
+      wyl_service_exchange_limiter_free);
+  g_clear_pointer (&ctx->remote_data_operation_source_limiter,
+      wyl_service_exchange_limiter_free);
+  g_clear_pointer (&ctx->remote_data_operation_credential_limiter,
+      wyl_service_exchange_limiter_free);
 #endif
   g_free (ctx->policy_keyprovider_path);
   g_free (ctx->fact_root);
@@ -2476,6 +2485,15 @@ wyl_daemon_http_context_new (const WylDaemonOptions *opts, WylHandle *handle,
       rc = wyl_service_exchange_limiter_new (key, sizeof key, 4096,
               service_exchange_limiter_now_us, NULL, &ctx->remote_data_exchange_limiter);
     sodium_memzero (key, sizeof key);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_service_exchange_limiter_new_remote_data (WYL_REMOTE_DATA_LIMIT_EXCHANGE_SOURCE,
+              NULL, NULL, &ctx->remote_data_exchange_source_limiter);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_service_exchange_limiter_new_remote_data (WYL_REMOTE_DATA_LIMIT_OPERATION_SOURCE,
+              NULL, NULL, &ctx->remote_data_operation_source_limiter);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_service_exchange_limiter_new_remote_data (WYL_REMOTE_DATA_LIMIT_OPERATION_CREDENTIAL,
+              NULL, NULL, &ctx->remote_data_operation_credential_limiter);
   }
   if (rc != WYRELOG_E_OK) {
     g_set_error (error, G_OPTION_ERROR, G_OPTION_ERROR_FAILED,
@@ -4601,6 +4619,9 @@ typedef struct
   gboolean body_oversize;
   const gchar *body_json;
   gsize body_len;
+  const gchar *remote_data_peer;
+  const gchar *remote_data_source;
+  const gchar *remote_data_request_id;
 } WylDaemonServiceTokenRequest;
 #endif
 
@@ -4615,6 +4636,7 @@ static wyrelog_error_t service_token_exchange_core_with_authority
 static wyrelog_error_t copy_access_token_secret (WylDaemonHttpContext * ctx,
     guint8 out_secret[WYL_DAEMON_JWT_KEY_LEN]);
 static void attach_request_id_header (SoupServerMessage * msg);
+static const gchar *ensure_request_id_header (SoupServerMessage *msg);
 static gboolean authorize_guarded_session_action_extended
   (SoupServer *server, SoupServerMessage *msg, GHashTable *query,
     WylDaemonHttpContext *ctx, const gchar *action, const gchar *resource,
@@ -5350,6 +5372,27 @@ service_token_limiter_decide (WylServiceExchangeLimiter *limiter,
              out_decision);
 }
 
+static gboolean
+remote_data_limit_allows (SoupServerMessage *msg, WylServiceExchangeLimiter *limiter,
+    const gchar *key, const gchar *code)
+{
+  WylServiceExchangeLimiterDecision decision = { 0 };
+  wyrelog_error_t rc = service_token_limiter_decide (limiter,
+          WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_CANONICAL, key, &decision);
+  if (rc != WYRELOG_E_OK) {
+    set_json_error (msg, 503, "remote_data_limiter_unavailable");
+    return FALSE;
+  }
+  if (!decision.allowed) {
+    g_autofree gchar *retry_after = g_strdup_printf ("%u", decision.retry_after_seconds);
+    soup_message_headers_replace (soup_server_message_get_response_headers (msg),
+        "Retry-After", retry_after);
+    set_json_error (msg, 429, code);
+    return FALSE;
+  }
+  return TRUE;
+}
+
 static wyrelog_error_t
 service_token_response_set_error (guint status, const gchar *code,
     guint retry_after_seconds, guint *out_status, gchar **out_body,
@@ -5626,8 +5669,9 @@ mutate_data_credential_exchange (wyl_policy_store_t *store, gpointer data)
 static wyrelog_error_t
 data_credential_token_exchange (WylDaemonHttpContext *ctx,
     const gchar *credential_id, const gchar *secret, gsize secret_len,
-    const gchar *request_id, WylSensitiveServiceTokenResponse **out_response)
+    const WylDaemonServiceTokenRequest *request, WylSensitiveServiceTokenResponse **out_response)
 {
+  const gchar *request_id = request->remote_data_request_id;
   *out_response = NULL;
   wyl_policy_store_t *store = wyl_handle_get_policy_store (ctx->handle);
   WylDataCredentialInfo expected = { 0 };
@@ -5653,6 +5697,12 @@ data_credential_token_exchange (WylDaemonHttpContext *ctx,
   if (rc == WYRELOG_E_OK) {
     summary = g_strdup_printf ("issuer=%s;generation=%" G_GUINT64_FORMAT,
             expected.issuer_subject_id, expected.generation);
+    if (request->remote_data_source != NULL) {
+      gchar *local_summary = g_steal_pointer (&summary);
+      summary = g_strdup_printf ("%s;peer=%s;source=%s", local_summary,
+              request->remote_data_peer, request->remote_data_source);
+      g_free (local_summary);
+    }
     audit = wyl_audit_event_new ();
     wyl_audit_event_set_subject_id (audit, credential_id);
     wyl_audit_event_set_action (audit, "data_token_exchange");
@@ -5890,7 +5940,7 @@ service_token_exchange_core_with_authority (WylDaemonHttpContext *ctx,
     g_autoptr (WylSensitiveServiceTokenResponse) data_response = NULL;
     rc = data_credential_token_exchange (ctx, credential_id,
             credential_secret.value, strlen (credential_secret.value),
-            NULL, &data_response);
+            request, &data_response);
     if (rc == WYRELOG_E_AUTH) {
       *out_status = 401;
       *out_body = g_strdup_printf ("{\"error\":\"%s\"}",
@@ -6075,6 +6125,9 @@ service_token_exchange_http_handler (SoupServer *server,
     .body_oversize = body != NULL && body->length > 16 * 1024,
     .body_json = body != NULL && body->data != NULL ? body->data : "",
     .body_len = body != NULL ? (gsize) body->length : 0,
+    .remote_data_peer = g_object_get_data (G_OBJECT (msg), "wyl-remote-data-peer"),
+    .remote_data_source = g_object_get_data (G_OBJECT (msg), "wyl-remote-data-source"),
+    .remote_data_request_id = data_only ? ensure_request_id_header (msg) : NULL,
   };
   service_token_exchange_handle (server, msg, ctx, &request);
 }
@@ -9001,6 +9054,13 @@ data_credential_audit_use (SoupServerMessage *msg, WylDaemonHttpContext *ctx,
           info->issuer_subject_id, action != NULL ? action : "none",
           refused != NULL ? "refused=" : "result=allow",
           refused != NULL ? refused : "");
+  const gchar *source = g_object_get_data (G_OBJECT (msg), "wyl-remote-data-source");
+  if (source != NULL) {
+    const gchar *peer = g_object_get_data (G_OBJECT (msg), "wyl-remote-data-peer");
+    gchar *local_summary = g_steal_pointer (&summary);
+    summary = g_strdup_printf ("%s;peer=%s;source=%s", local_summary, peer, source);
+    g_free (local_summary);
+  }
   g_autoptr (WylAuditEvent) event = wyl_audit_event_new ();
   wyl_audit_event_set_subject_id (event, info->credential_id);
   wyl_audit_event_set_action (event, "data_token_use");
@@ -9103,6 +9163,15 @@ data_credential_authorize_use (SoupServerMessage *msg,
     gint64 guard_risk)
 {
   const WylDataCredentialInfo *info = auth->data_credential;
+  gboolean remote = g_object_get_data (G_OBJECT (msg), "wyl-remote-data-source") != NULL;
+#ifdef WYL_HAS_AUDIT
+  if (remote && !g_object_get_data (G_OBJECT (msg), "wyl-remote-data-credential-charged")) {
+    if (!remote_data_limit_allows (msg, ctx->remote_data_operation_credential_limiter,
+        info->credential_id, "remote_data_rate_limited"))
+      return FALSE;
+    g_object_set_data (G_OBJECT (msg), "wyl-remote-data-credential-charged", GINT_TO_POINTER (TRUE));
+  }
+#endif
   const WylDaemonDataRouteScope *scope =
       g_object_get_data (G_OBJECT (msg), WYL_DAEMON_DATA_ROUTE_SCOPE);
   guint32 operation = data_credential_operation_for_action (action);
@@ -9150,7 +9219,7 @@ data_credential_authorize_use (SoupServerMessage *msg,
         "data_credential_failed");
     return FALSE;
   }
-  if ((refused != NULL || scope->audit_allowed_use)
+  if ((refused != NULL || scope->audit_allowed_use || remote)
       && !data_credential_audit_use (msg, ctx, auth, action, scope, refused)) {
     set_json_error (msg, 500, "data_credential_failed");
     return FALSE;
@@ -22658,8 +22727,17 @@ remote_human_headers (SoupServerMessage *msg, SoupServer *server)
         "Cache-Control", "no-store");
     if (g_strcmp0 (method, "POST") != 0 || path == NULL
         || (!g_str_equal (path, "/auth/service-token") && !remote_datalog_query_path (path)
-        && (!ctx->remote_data_writes || !remote_fact_write_path (path, TRUE))))
+        && (!ctx->remote_data_writes || !remote_fact_write_path (path, TRUE)))) {
       set_json_error (msg, 404, "not_found");
+      return;
+    }
+    wyl_daemon_http_capture_remote_data_source (server, msg);
+    const gchar *source = g_object_get_data (G_OBJECT (msg), "wyl-remote-data-source");
+    gboolean exchange = g_str_equal (path, "/auth/service-token");
+    remote_data_limit_allows (msg, exchange ? ctx->remote_data_exchange_source_limiter :
+        ctx->remote_data_operation_source_limiter, source,
+        exchange ? WYL_DAEMON_ERR_SERVICE_TOKEN_RATE_LIMITED : "remote_data_rate_limited");
+
     return;
   }
 #endif

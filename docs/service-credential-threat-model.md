@@ -398,8 +398,10 @@ An additional opt-in on the data listener permits append, retract and
 relation or graph update, each subject to the credential's corresponding
 operation and graph scope. Irreversible forget, repair and restore remain
 on the existing operator paths. The remote exchange has a separate limiter
-budget from loopback. Source-based remote limits remain in scope
-of #1342. See the [remote data runbook](operator-runbook.md#remote-data-access-from-an-application-backend).
+budget from loopback. Exchanges and data operations have bounded source
+and credential budgets. The explicit trusted TCP proxy list controls whether
+a single forwarded client address can replace the connected peer as the
+source. The audit summary records both. See the [remote data runbook](operator-runbook.md#remote-data-access-from-an-application-backend).
 
 Direct mTLS additionally validates the client's certificate against a
 configured client CA before dispatch. The certificate identifies an
