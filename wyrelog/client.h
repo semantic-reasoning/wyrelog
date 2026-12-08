@@ -539,6 +539,23 @@ wyrelog_error_t wyl_client_service_credential_rotate_for_tenant
     gint64 expires_at_us, const gchar * target_tenant,
     gint64 guard_timestamp, const gchar * guard_loc_class, gint64 guard_risk,
     WylClientServiceCredentialHandoffReceipt * out_receipt);
+/* Dedicated data clients support data exchange, Datalog, and fact mutations.
+ * Each transport relaxation is explicit and scoped to the client's URL.
+ * A CA bundle is optional. TLS identity verification is on by default. */
+typedef enum
+{
+  WYL_CLIENT_DATA_TRANSPORT_DEFAULT = 0,
+  WYL_CLIENT_DATA_TRANSPORT_ALLOW_HTTP = 1 << 0,
+  WYL_CLIENT_DATA_TRANSPORT_SKIP_TLS_VERIFY = 1 << 1,
+} WylClientDataTransport;
+
+wyrelog_error_t wyl_client_new_for_data (const gchar *base_url,
+    WylClientDataTransport transport, const gchar *ca_file,
+    WylClient **out_client);
+wyrelog_error_t wyl_client_data_token_exchange (WylClient *client,
+    const WylClientServiceTokenRequest *request,
+    WylClientServiceTokenResult *out_result);
+
 void wyl_client_service_token_result_clear (WylClientServiceTokenResult *
     value);
 wyrelog_error_t wyl_client_service_token_exchange (WylClient * client,

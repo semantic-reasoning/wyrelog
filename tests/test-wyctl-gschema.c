@@ -47,6 +47,9 @@ test_schema_keys_and_types (void)
 
   const KeySpec expected[] = {
     {"daemon-url", G_VARIANT_TYPE_STRING},
+    {"remote-tls", G_VARIANT_TYPE_STRING},
+    {"remote-tls-verify", G_VARIANT_TYPE_STRING},
+    {"remote-ca-file", G_VARIANT_TYPE_STRING},
     {"default-tenant", G_VARIANT_TYPE_STRING},
     {"default-graph", G_VARIANT_TYPE_STRING},
     {"access-token-file", G_VARIANT_TYPE_STRING},
@@ -103,6 +106,9 @@ test_schema_defaults_safe (void)
      URL, tenant, or token-file path. */
   static const gchar *string_keys[] = {
     "daemon-url",
+    "remote-tls",
+    "remote-tls-verify",
+    "remote-ca-file",
     "default-tenant",
     "default-graph",
     "access-token-file",

@@ -123,21 +123,21 @@ typedef struct wyctl_publication_backend_vtable_t
       WyctlPublicationReceiptTargetLease * lease);
   /* commit may replace stage_identity after it durably writes the prepared
    * object; subsequent recovery calls consume that final identity. */
-    wyrelog_error_t (*commit) (gpointer self,
+  wyrelog_error_t (*commit) (gpointer self,
       WyctlPublicationReceipt * receipt, const gchar * credential_id,
       const WyctlSensitiveText * credential_secret,
       WyctlPublicationResult * out_result);
-    wyrelog_error_t (*inspect) (gpointer self,
+  wyrelog_error_t (*inspect) (gpointer self,
       const WyctlPublicationReceipt * receipt,
       const gchar * expected_credential_id,
       const WyctlSensitiveText * expected_credential_secret,
       WyctlPublicationResult * out_result);
-    wyrelog_error_t (*resync) (gpointer self,
+  wyrelog_error_t (*resync) (gpointer self,
       const WyctlPublicationReceipt * receipt,
       const gchar * expected_credential_id,
       const WyctlSensitiveText * expected_credential_secret,
       WyctlPublicationResult * out_result);
-    wyrelog_error_t (*cleanup) (gpointer self,
+  wyrelog_error_t (*cleanup) (gpointer self,
       const WyctlPublicationReceipt * receipt,
       const gchar * expected_credential_id,
       const WyctlSensitiveText * expected_credential_secret,
@@ -148,14 +148,14 @@ typedef struct wyctl_publication_backend_vtable_t
    * plan does (POLICY when the root is not a private 0700 owner directory;
    * missing root ENOENT -> NOT_FOUND).  Root-dir stat only; no destination
    * pre-existence check. */
-    wyrelog_error_t (*root_identity) (gpointer self, gchar ** out_identity);
+  wyrelog_error_t (*root_identity) (gpointer self, gchar ** out_identity);
 } WyctlPublicationBackendVTable;
 
 void wyctl_sensitive_text_clear (WyctlSensitiveText * text);
 gboolean wyctl_publication_expected_credential_is_valid
-    (const gchar * credential_id, const WyctlSensitiveText * credential_secret);
+  (const gchar * credential_id, const WyctlSensitiveText * credential_secret);
 gboolean wyctl_publication_credential_document_matches
-    (const gchar * credential_id, const WyctlSensitiveText * credential_secret,
+  (const gchar * credential_id, const WyctlSensitiveText * credential_secret,
     const gchar * expected_credential_id,
     const WyctlSensitiveText * expected_credential_secret);
 void wyctl_publication_plan_clear (WyctlPublicationPlan * plan);
@@ -164,58 +164,62 @@ void wyctl_publication_result_clear (WyctlPublicationResult * result);
 
 gboolean wyctl_publication_plan_is_valid (const WyctlPublicationPlan * plan);
 gboolean wyctl_publication_receipt_is_valid
-    (const WyctlPublicationReceipt * receipt);
+  (const WyctlPublicationReceipt * receipt);
 gboolean wyctl_publication_result_is_valid
-    (const WyctlPublicationResult * result);
+  (const WyctlPublicationResult * result);
 
 wyrelog_error_t wyctl_publication_plan_create (const gchar * destination,
     const gchar * parent_identity, WyctlPublicationPlan * out_plan);
 wyrelog_error_t wyctl_publication_plan_clone (const WyctlPublicationPlan * plan,
     WyctlPublicationPlan * out_plan);
 wyrelog_error_t wyctl_publication_receipt_create
-    (const WyctlPublicationPlan * plan, const gchar * stage_identity,
+  (const WyctlPublicationPlan * plan, const gchar * stage_identity,
     WyctlPublicationReceipt * out_receipt);
 wyrelog_error_t wyctl_publication_receipt_clone
-    (const WyctlPublicationReceipt * receipt,
+  (const WyctlPublicationReceipt * receipt,
     WyctlPublicationReceipt * out_receipt);
 
 wyrelog_error_t wyctl_publication_backend_stage_exact
-    (const WyctlPublicationBackendVTable * vtable, gpointer self,
+  (const WyctlPublicationBackendVTable * vtable, gpointer self,
     const WyctlPublicationPlan * plan, const gchar * credential_id,
     const WyctlSensitiveText * credential_secret,
     WyctlPublicationReceipt * out_receipt,
     WyctlPublicationResult * out_result, gboolean * out_replayed);
 wyrelog_error_t wyctl_publication_backend_receipt_target_acquire
-    (const WyctlPublicationBackendVTable * vtable, gpointer self,
+  (const WyctlPublicationBackendVTable * vtable, gpointer self,
     const WyctlPublicationPlan * plan,
     const WyctlPublicationReceipt * receipt, gboolean require_destination,
     WyctlPublicationReceiptTargetLease ** out_lease,
     WyctlPublicationReceiptTargetKind * out_kind);
 wyrelog_error_t wyctl_publication_backend_receipt_target_inspect
-    (const WyctlPublicationBackendVTable * vtable, gpointer self,
+  (const WyctlPublicationBackendVTable * vtable, gpointer self,
     WyctlPublicationReceiptTargetLease * lease,
     const gchar * expected_credential_id,
     const WyctlSensitiveText * expected_credential_secret,
     WyctlPublicationResult * out_result);
 wyrelog_error_t wyctl_publication_backend_receipt_target_commit
-    (const WyctlPublicationBackendVTable * vtable, gpointer self,
+  (const WyctlPublicationBackendVTable * vtable, gpointer self,
     WyctlPublicationReceiptTargetLease * lease,
     const gchar * expected_credential_id,
     const WyctlSensitiveText * expected_credential_secret,
     WyctlPublicationResult * out_result);
 void wyctl_publication_backend_receipt_target_release
-    (const WyctlPublicationBackendVTable * vtable, gpointer self,
+  (const WyctlPublicationBackendVTable * vtable, gpointer self,
     WyctlPublicationReceiptTargetLease ** lease);
 
 wyrelog_error_t wyctl_publication_credential_document_encode
-    (const gchar * credential_id, const gchar * credential_secret,
+  (const gchar * credential_id, const gchar * credential_secret,
     gchar ** out_document);
 wyrelog_error_t wyctl_publication_credential_document_decode
-    (const gchar * document, gsize document_len, gchar ** out_credential_id,
+  (const gchar * document, gsize document_len, gchar ** out_credential_id,
     WyctlSensitiveText * out_credential_secret);
 
+wyrelog_error_t wyctl_data_credential_document_decode
+  (const gchar *document, gsize document_len, gchar **out_credential_id,
+    WyctlSensitiveText *out_credential_secret);
+
 wyrelog_error_t wyctl_publication_backend_conformance_run
-    (const WyctlPublicationBackendVTable * vtable, gpointer self,
+  (const WyctlPublicationBackendVTable * vtable, gpointer self,
     const gchar * destination, const gchar * parent_identity,
     const gchar * credential_id, const gchar * credential_secret,
     WyctlPublicationResult * out_result);

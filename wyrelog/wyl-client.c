@@ -16,6 +16,9 @@
 static void client_store_remote_response (WylClient *client,
     guint status, GBytes *body);
 
+static wyrelog_error_t client_data_credential_send (WylClient *client,
+    SoupMessage *message, gsize max_body, gchar **out_data, gsize *out_len);
+
 struct _WylClient
 {
   GObject parent_instance;
@@ -34,6 +37,8 @@ struct _WylClient
   SoupSession *session;
   guint timeout_ms;
   gboolean allow_remote_http;
+  gboolean data_only;
+  gboolean skip_data_tls_verify;
 };
 
 #define WYL_CLIENT_LAST_ERROR_CODE_MAX_LEN 127
@@ -214,6 +219,52 @@ wyl_client_configure_transport (WylClient *client, gboolean allow_remote_http,
       allow_remote_http, tls_database);
 }
 
+wyrelog_error_t
+wyl_client_new_for_data (const gchar *base_url, WylClientDataTransport transport,
+    const gchar *ca_file, WylClient **out_client)
+{
+  if (out_client == NULL)
+    return WYRELOG_E_INVALID;
+  *out_client = NULL;
+  gboolean allow_http = (transport & WYL_CLIENT_DATA_TRANSPORT_ALLOW_HTTP) != 0;
+  gboolean skip_verify = (transport & WYL_CLIENT_DATA_TRANSPORT_SKIP_TLS_VERIFY) != 0;
+  if ((transport & ~(WYL_CLIENT_DATA_TRANSPORT_ALLOW_HTTP
+      | WYL_CLIENT_DATA_TRANSPORT_SKIP_TLS_VERIFY)) != 0
+      || !wyl_client_human_url_is_allowed (base_url, allow_http))
+    return WYRELOG_E_INVALID;
+  g_autoptr (GUri) uri = g_uri_parse (base_url, G_URI_FLAGS_NONE, NULL);
+  if (skip_verify && (ca_file != NULL || !g_str_equal (g_uri_get_scheme (uri), "https")))
+    return WYRELOG_E_INVALID;
+
+  g_autoptr (GTlsDatabase) database = NULL;
+  if (ca_file != NULL) {
+    g_autofree gchar *path = g_canonicalize_filename (ca_file, NULL);
+    database = g_tls_file_database_new (path, NULL);
+    if (database == NULL)
+      return WYRELOG_E_IO;
+  }
+  wyrelog_error_t rc = wyl_client_new (base_url, out_client);
+  if (rc == WYRELOG_E_OK) {
+    (*out_client)->data_only = TRUE;
+    (*out_client)->skip_data_tls_verify = skip_verify;
+    wyl_client_configure_transport (*out_client, allow_http, database);
+    if (skip_verify)
+      soup_session_set_proxy_resolver ((*out_client)->session, NULL);
+  }
+  return rc;
+}
+
+static gboolean
+accept_unverified_data_certificate (SoupMessage *message, GTlsCertificate *certificate,
+    GTlsCertificateFlags errors, gpointer unused)
+{
+  (void) message;
+  (void) certificate;
+  (void) errors;
+  (void) unused;
+  return TRUE;
+}
+
 static gboolean
 client_prepare_transport (WylClient *client, SoupMessage *message)
 {
@@ -222,6 +273,11 @@ client_prepare_transport (WylClient *client, SoupMessage *message)
       || !wyl_client_url_has_same_origin (client->base_url,
       soup_message_get_uri (message)))
     return FALSE;
+  if (client->data_only && !g_object_get_data (G_OBJECT (message), "wyl-data-operation"))
+    return FALSE;
+  if (client->skip_data_tls_verify)
+    g_signal_connect (message, "accept-certificate",
+        G_CALLBACK (accept_unverified_data_certificate), NULL);
   soup_message_add_flags (message, SOUP_MESSAGE_NO_REDIRECT);
   return TRUE;
 }
@@ -412,8 +468,11 @@ client_send_message_collect (WylClient *client, SoupMessage *message,
   client_store_remote_response (client, status, body);
   if (out_status != NULL)
     *out_status = status;
-  if (body == NULL)
+  if (body == NULL) {
+    if (g_error_matches (error, G_TLS_ERROR, G_TLS_ERROR_BAD_CERTIFICATE))
+      client->last_error_code = g_strdup ("tls_certificate_verification_failed");
     return WYRELOG_E_IO;
+  }
   if (out_body != NULL)
     *out_body = body;
   else
@@ -1509,7 +1568,7 @@ client_service_secret_is_valid (const WylClientSensitiveText *secret)
       || secret->len != WYL_SERVICE_CREDENTIAL_SECRET_TEXT_LEN)
     return FALSE;
   for (gsize i = 0; i < secret->len; i++)
-    if (strchr (allowed, secret->text[i]) == NULL)
+    if (secret->text[i] == 0 || strchr (allowed, secret->text[i]) == NULL)
       return FALSE;
   return TRUE;
 }
@@ -1741,8 +1800,8 @@ wyl_client_service_credential_rotate (WylClient *client,
              out_receipt);
 }
 
-wyrelog_error_t
-wyl_client_service_token_exchange (WylClient *client,
+static wyrelog_error_t
+client_token_exchange (WylClient *client, gboolean data_credential,
     const WylClientServiceTokenRequest *request,
     WylClientServiceTokenResult *out_result)
 {
@@ -1757,7 +1816,10 @@ wyl_client_service_token_exchange (WylClient *client,
   g_autofree gchar *secret_text = NULL;
   guint status = 0;
   if (out_result == NULL || request == NULL
-      || !client_service_credential_id_is_valid (request->credential_id)
+      || request->credential_id == NULL
+      || !(data_credential
+      ? wyl_data_credential_id_is_canonical (request->credential_id, strlen (request->credential_id))
+      : client_service_credential_id_is_valid (request->credential_id))
       || !client_service_secret_is_valid (request->credential_secret))
     return WYRELOG_E_INVALID;
   wyl_client_service_token_result_clear (out_result);
@@ -1768,7 +1830,8 @@ wyl_client_service_token_exchange (WylClient *client,
     return WYRELOG_E_INVALID;
   while (base_url[0] != '\0' && g_str_has_suffix (base_url, "/"))
     base_url[strlen (base_url) - 1] = '\0';
-  if (!wyl_client_secret_url_is_canonical_literal_loopback (base_url))
+  if (!(data_credential ? wyl_client_human_url_is_allowed (base_url, client->allow_remote_http)
+      : wyl_client_secret_url_is_canonical_literal_loopback (base_url)))
     return WYRELOG_E_INVALID;
   uri = g_strdup_printf ("%s/auth/service-token", base_url);
   if (uri == NULL)
@@ -1776,11 +1839,13 @@ wyl_client_service_token_exchange (WylClient *client,
   message = soup_message_new ("POST", uri);
   if (message == NULL)
     return WYRELOG_E_INVALID;
+  if (data_credential)
+    g_object_set_data (G_OBJECT (message), "wyl-data-operation", GINT_TO_POINTER (TRUE));
   json = g_string_new ("{\"credential_id\":");
   if (json == NULL)
     return WYRELOG_E_NOMEM;
-  secret_text = g_memdup2 (request->credential_secret->text,
-          request->credential_secret->len + 1);
+  secret_text = g_strndup (request->credential_secret->text,
+          request->credential_secret->len);
   if (secret_text == NULL) {
     g_string_free (g_steal_pointer (&json), TRUE);
     return WYRELOG_E_NOMEM;
@@ -1822,9 +1887,22 @@ wyl_client_service_token_exchange (WylClient *client,
       request_body);
   sodium_memzero (json->str, json->len);
   g_string_free (g_steal_pointer (&json), TRUE);
-  if (client_send_message_collect (client, message, &response, &status)
-      != WYRELOG_E_OK) {
-    client->last_http_status = status;
+  if (data_credential) {
+    gchar *response_data = NULL;
+    gsize response_size = 0;
+    if (client_data_credential_send (client, message, 16 * 1024,
+        &response_data, &response_size) != WYRELOG_E_OK)
+      return WYRELOG_E_IO;
+    status = client->last_http_status;
+    if (response_data != NULL) {
+      ClientSecretBytes *response_owner = g_new (ClientSecretBytes, 1);
+      response_owner->data = response_data;
+      response_owner->size = response_size + 1;
+      response = g_bytes_new_with_free_func (response_data, response_size,
+              client_secret_bytes_free, response_owner);
+    }
+    client_store_remote_response (client, status, response);
+  } else if (client_send_message_collect (client, message, &response, &status) != WYRELOG_E_OK) {
     return WYRELOG_E_IO;
   }
   client->last_http_status = status;
@@ -1859,6 +1937,20 @@ wyl_client_service_token_exchange (WylClient *client,
     return WYRELOG_E_IO;
   }
   return client_decode_token_result (response, out_result);
+}
+
+wyrelog_error_t
+wyl_client_service_token_exchange (WylClient *client,
+    const WylClientServiceTokenRequest *request, WylClientServiceTokenResult *out_result)
+{
+  return client_token_exchange (client, FALSE, request, out_result);
+}
+
+wyrelog_error_t
+wyl_client_data_token_exchange (WylClient *client,
+    const WylClientServiceTokenRequest *request, WylClientServiceTokenResult *out_result)
+{
+  return client_token_exchange (client, TRUE, request, out_result);
 }
 
 wyrelog_error_t
@@ -3994,6 +4086,8 @@ client_data_credential_send (WylClient *client, SoupMessage *message,
     }
     (void) g_input_stream_close (stream, timeout.cancellable, NULL);
   }
+  if (client->data_only && g_error_matches (error, G_TLS_ERROR, G_TLS_ERROR_BAD_CERTIFICATE))
+    client->last_error_code = g_strdup ("tls_certificate_verification_failed");
   client_timeout_end (&timeout);
   return rc;
 }
@@ -4720,6 +4814,8 @@ client_fact_mutate_batch (WylClient *client, const gchar *tenant,
   g_autoptr (SoupMessage) message = soup_message_new ("POST", uri);
   if (message == NULL)
     return WYRELOG_E_INVALID;
+  if (access_token != NULL && access_token[0] != '\0')
+    g_object_set_data (G_OBJECT (message), "wyl-data-operation", GINT_TO_POINTER (TRUE));
   client_fact_attach_auth (message, access_token);
   g_autoptr (GBytes) request_body = g_bytes_new (tsv_payload, tsv_len);
   soup_message_set_request_body_from_bytes (message,
@@ -4879,6 +4975,8 @@ wyl_client_datalog_query_json (WylClient *client, const gchar *tenant,
   g_autoptr (SoupMessage) message = soup_message_new ("POST", uri);
   if (message == NULL)
     return WYRELOG_E_INVALID;
+  if (access_token != NULL && access_token[0] != '\0')
+    g_object_set_data (G_OBJECT (message), "wyl-data-operation", GINT_TO_POINTER (TRUE));
   client_fact_attach_auth (message, access_token);
 
   g_autoptr (GString) json = g_string_new ("{\"query\":");
