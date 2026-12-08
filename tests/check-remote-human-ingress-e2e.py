@@ -386,8 +386,8 @@ class Workflow:
         self.run('user', 'list', token=prior, ok=False)
 
 
-def verify_data_query(connection, human_connection, local_connection, local,
-                      tenant, admin, owner, scoped, service_fixture):
+def verify_data_query(connection, human_connection, local_connection, local, data,
+                      tenant, admin, owner, scoped, service_fixture, writes):
     exchange_path = '/auth/service-token'
 
     def post(path, body, status, bearer=None):
@@ -431,6 +431,76 @@ def verify_data_query(connection, human_connection, local_connection, local,
     reader = post(exchange_path, issue('query', 'raw'), 200)['access_token']
     base_rows = query(reader, 200, graph='raw', atom='edge(X,Y)')['rows']
     assert {(row['X'], row['Y']) for row in base_rows} == {('a', 'b'), ('b', 'c')}
+    local.arm('wr.fact.update', tenant, owner)
+    writer_credential = issue('query,insert,delete,update', 'raw')
+    writer = post(exchange_path, writer_credential, 200)['access_token']
+    writer_file = protected_file(local.root / 'writer.access', writer)
+    reader_file = protected_file(local.root / 'reader.access', reader)
+    append_only = post(exchange_path, issue('insert', 'raw'), 200)['access_token']
+    append_file = protected_file(local.root / 'append-only.access', append_only)
+
+    def mutate(action, batch, rows, token=writer_file, graph='raw', relation=True, error=None):
+        contents = local.root / 'remote-mutation.csv'
+        contents.write_text(rows, encoding='ascii')
+        relation_args = ('--relation', 'edge', '--schema-version', '1') if relation else ()
+        result = data.run('fact', action, '--tenant', tenant, '--graph', graph,
+                          '--namespace', 'demo', *relation_args, '--batch-id', batch,
+                          '--idempotency-key', batch, '--format', 'csv',
+                          '--input', str(contents), token=token, ok=error is None)
+        if error is not None:
+            assert f'failed: {error}' in result.stderr, result.stderr
+        return result.stdout
+
+    def edge_rows(atom='edge(X,Y)'):
+        return {(row['X'], row['Y'])
+                for row in query(writer, 200, graph='raw', atom=atom)['rows']}
+
+    initial = {('a', 'b'), ('b', 'c')}
+    append = 'src,dst\nc,d\n'
+    if writes:
+        mutate('put', 'remote-put', append, token=reader_file,
+               error='data_credential_operation_denied')
+        mutate('put', 'remote-put', append, token=scoped, error='fact_auth_required')
+        mutate('put', 'remote-put', append, graph='demo', error='data_credential_graph_denied')
+        assert edge_rows() == initial
+        assert 'replay=false' in mutate('put', 'remote-put', append)
+        assert 'replay=true' in mutate('put', 'remote-put', append)
+        mutate('put', 'remote-put', 'src,dst\nc,x\n', error='fact_batch_conflict')
+        assert edge_rows() == initial | {('c', 'd')}
+
+        update = 'op,src,dst\nretract,c,d\nassert,c,e\n'
+        mutate('update', 'remote-update', update, token=append_file,
+               error='data_credential_operation_denied')
+        assert 'replay=false' in mutate('update', 'remote-update', update)
+        assert edge_rows() == initial | {('c', 'e')}
+
+        local.run('fact', 'schema', 'register', *base_graph, '--namespace', 'demo',
+                  '--relation', 'extra', '--schema-version', '1',
+                  '--columns', 'src:symbol,dst:symbol', token=scoped)
+        update_graph = 'retract,edge,1,c,e\nassert,edge,1,c,f\nassert,extra,1,c,f\n'
+        assert 'replay=false' in mutate('update', 'remote-graph-update', update_graph, relation=False)
+        assert 'replay=true' in mutate('update', 'remote-graph-update', update_graph, relation=False)
+        mutate('update', 'remote-graph-update', update_graph.replace('extra,1,c,f', 'extra,1,c,g'),
+               relation=False, error='fact_batch_conflict')
+        assert edge_rows() == initial | {('c', 'f')}
+        assert edge_rows('extra(X,Y)') == {('c', 'f')}
+
+        assert 'replay=false' in mutate('retract', 'remote-retract', 'src,dst\nc,f\n')
+        assert edge_rows() == initial
+        guard = urlencode({'tenant': tenant, 'guard_timestamp': time.time_ns() // 1000,
+                           'guard_loc_class': 'trusted', 'guard_risk': 0, 'namespace': 'demo',
+                           'schema_version': '1', 'batch_id': 'bad-op',
+                           'idempotency_key': 'bad-op', 'op': 'update'})
+        assert post(f'/facts/{tenant}/raw/edge:append?{guard}', b'', 400,
+                    writer)['error'] == 'invalid_fact_request'
+        assert request(human_connection(), f'/facts/{tenant}/raw/edge:append', 'POST',
+                       headers={'Authorization': f'Bearer {writer}'})[0] == 401
+        local.run('tenant', 'data-credential', 'revoke', '--tenant', tenant,
+                  '--id', json.loads(writer_credential)['credential_id'], token=owner)
+        mutate('put', 'revoked-write', append, error='fact_auth_required')
+    else:
+        mutate('put', 'remote-put', append, error='not_found')
+        assert edge_rows() == initial
 
     query_only = post(exchange_path, issue('query'), 200)['access_token']
     credential = issue('query,infer')
@@ -446,10 +516,14 @@ def verify_data_query(connection, human_connection, local_connection, local,
     assert request(human_connection(), f'/datalog/{tenant}/demo/query', 'POST',
                    headers={'Authorization': f'Bearer {bearer}'})[0] == 401
     for path in ('/auth/login', '/auth/refresh', '/tenants/create', '/decide',
-                 f'/facts/{tenant}/demo/edge:append', f'/facts/{tenant}/demo/edge:retract',
+                 f'/facts/{tenant}/demo/edge:repair', f'/facts/{tenant}/demo/edge:append/extra',
+                 '/facts/restore/demo/edge:append',
                  f'/datalog/{tenant}/demo/query/extra', exchange_path + '/extra'):
         assert post(path, b'{}', 404, bearer)['error'] == 'not_found', path
     assert request(connection(), exchange_path)[0] == 404
+    if service_fixture:
+        assert request(connection(), f'/facts/{tenant}/raw/edge:forget', 'DELETE',
+                       headers={'Authorization': f'Bearer {writer}'})[0] == 404
 
     local.run('tenant', 'data-credential', 'revoke', '--tenant', tenant,
               '--id', json.loads(credential)['credential_id'], token=owner)
@@ -538,7 +612,7 @@ def disposable_daemon(daemon, templates, root, mode, mode_args, port):
             stop_daemon(process, primary_error=sys.exc_info()[1])
 
 
-def exercise(mode, daemon, cli, templates, root, certs, address):
+def exercise(mode, daemon, cli, templates, root, certs, address, writes):
     local_port = free_port('127.0.0.1')
     backend_port = free_port(address)
     backend_socket = root / 'upstream.sock'
@@ -558,14 +632,25 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
     data_endpoint = str(data_socket) if mode == 'proxy-unix' else f'{address}:{data_port}'
     if mode == 'tls':
         config = root / 'data.conf'
-        config.write_text(f'[daemon]\nremote_data_listen={data_endpoint}\n', encoding='ascii')
+        config.write_text(f'[daemon]\nremote_data_listen={data_endpoint}\n'
+                          f'remote_data_writes={str(writes).lower()}\n', encoding='ascii')
         args += ['--config', str(config)]
         duplicate = subprocess.run([daemon, '--remote-human-mode', mode, *args,
                                     '--remote-data-listen', endpoint, '--check'],
                                    capture_output=True, timeout=10)
         assert duplicate.returncode and b'endpoints must be distinct' in duplicate.stderr
+        no_endpoint = subprocess.run([daemon, '--remote-data-writes', '--check'],
+                                     capture_output=True, timeout=10)
+        assert no_endpoint.returncode and b'require a remote data endpoint' in no_endpoint.stderr
+        invalid = root / 'invalid-writes.conf'
+        invalid.write_text('[daemon]\nremote_data_writes=maybe\n', encoding='ascii')
+        malformed = subprocess.run([daemon, '--config', str(invalid), '--check'],
+                                   capture_output=True, timeout=10)
+        assert malformed.returncode and b'remote_data_writes' in malformed.stderr
     elif mode != 'dev-http':
         args += ['--remote-data-listen', data_endpoint]
+        if writes:
+            args += ['--remote-data-writes']
 
     def connect(port, tls=True, identity=None):
         if not tls:
@@ -624,11 +709,13 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
         admin_totp = local.enroll('admin', local_access)
         data_check = None
         if data_public_port is not None:
+            data_cli = Workflow(root, external_cli, f'https://{address}:{data_public_port}/',
+                                options)
             data_check = partial(verify_data_query, partial(connect, data_public_port),
                                  partial(connect, public_port),
                                  partial(http.client.HTTPConnection, '127.0.0.1', local_port, timeout=5),
-                                 local,
-                                 service_fixture=mode == 'tls')
+                                 local, data_cli,
+                                 service_fixture=mode == 'tls' and writes, writes=writes)
         remote.verify_lifecycle(admin_totp, data_check)
 
     with disposable_daemon(daemon, templates, root, mode, args, local_port), ExitStack() as stack:
@@ -678,7 +765,7 @@ def main():
     if address is None or shutil.which('openssl') is None:
         print('requires a non-loopback private IPv4 address and openssl')
         return 77
-    modes = only_modes or ['tls', 'proxy-unix', 'proxy-mtls', 'dev-http']
+    modes = only_modes or ['tls', 'tls-readonly', 'proxy-unix', 'proxy-mtls', 'dev-http']
     with tempfile.TemporaryDirectory(prefix='wyrelog-human-') as directory:
         root = Path(directory)
         certificates(root, address)
@@ -686,7 +773,9 @@ def main():
         for mode in modes:
             state = root / mode
             state.mkdir(mode=0o700)
-            exercise(mode, daemon, cli, templates, state, root, address)
+            transport = 'tls' if mode == 'tls-readonly' else mode
+            exercise(transport, daemon, cli, templates, state, root, address,
+                     writes=mode not in ('dev-http', 'tls-readonly'))
             print(f'{mode}: remote MFA and human lifecycle passed', flush=True)
     return 0
 

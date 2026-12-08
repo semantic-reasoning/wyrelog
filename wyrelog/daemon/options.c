@@ -802,6 +802,8 @@ wyl_daemon_parse_options (gint *argc, gchar ***argv, WylDaemonOptions *opts,
      "Remote numeric IP:PORT or absolute proxy socket path", "ENDPOINT"},
     {"remote-data-listen", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
      "Separate HTTPS data query endpoint (or absolute proxy socket path)", "ENDPOINT"},
+    {"remote-data-writes", 0, 0, G_OPTION_ARG_NONE, &opts->remote_data_writes,
+     "Enable credential-scoped fact mutations on the remote data endpoint", NULL},
     {"remote-human-cert", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
      "Remote HTTPS server certificate chain", "FILE"},
     {"remote-human-key", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
@@ -964,6 +966,11 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
   gboolean proxy_mtls = g_strcmp0 (mode, "proxy-mtls") == 0;
   gboolean dev = g_strcmp0 (mode, "dev-http") == 0;
   gboolean data = opts->remote_data_listen != NULL;
+  if (opts->remote_data_writes && !data) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote data writes require a remote data endpoint");
+    return FALSE;
+  }
   if (data && !(tls || proxy_unix || proxy_mtls)) {
     g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
         "remote data ingress requires tls, proxy-unix or proxy-mtls");
@@ -1094,6 +1101,16 @@ wyl_daemon_options_resolve (WylDaemonOptions *opts, GError **error)
         error))
       return FALSE;
     load_config_defaults (opts, key_file);
+    if (g_key_file_has_key (key_file, "daemon", "remote_data_writes", NULL)) {
+      g_autoptr (GError) writes_error = NULL;
+      gboolean writes = g_key_file_get_boolean (key_file, "daemon",
+              "remote_data_writes", &writes_error);
+      if (writes_error != NULL) {
+        g_propagate_error (error, g_steal_pointer (&writes_error));
+        return FALSE;
+      }
+      opts->remote_data_writes |= writes;
+    }
   }
 
   if (opts->profile_arg == NULL)
