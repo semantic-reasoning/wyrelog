@@ -7505,12 +7505,13 @@ tenant_import_test_read (const gchar *graph_id, guint64 offset,
   if (index == 1 && g_strcmp0 (input->mode, "short") == 0
       && offset >= length / 2)
     *out_read = 0;
+  /* The importer's end-of-stream probe: excess answers it with a byte
+   * made up here, since the payload has none past its end. */
   if (index == 1 && g_strcmp0 (input->mode, "excess") == 0
       && offset == length) {
     buffer[0] = 42;
     *out_read = 1;
-  }
-  if (*out_read != 0)
+  } else if (*out_read != 0)
     memcpy (buffer, bytes + offset, *out_read);
   input->reads++;
   return WYRELOG_E_OK;
