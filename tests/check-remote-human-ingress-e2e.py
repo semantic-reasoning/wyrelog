@@ -291,6 +291,21 @@ class Workflow:
                           '--output', 'json', '--limit', '10', token=scoped[0])
         rows = {(row['X'], row['Y']) for row in json.loads(result.stdout)['rows']}
         assert rows == {('a', 'b'), ('b', 'c'), ('a', 'c')}, rows
+        retract = self.root / 'retract.tsv'
+        retract.write_text('src\tdst\nb\tc\n', encoding='ascii')
+        retract_args = ('fact', 'retract', *target, '--namespace', 'demo', '--relation',
+                        'edge', '--schema-version', '1', '--batch-id', 'alice-retract',
+                        '--idempotency-key', 'alice-retract', '--format', 'tsv',
+                        '--input', str(retract))
+        denied = self.run(*retract_args, token=scoped[0], ok=False)
+        assert 'fact_denied' in denied.stderr, denied.stderr
+        self.arm('wr.fact.retract', tenant, alice[0])
+        self.run(*retract_args, token=scoped[0])
+        for relation in ('edge', 'reachable'):
+            result = self.run('datalog', 'query', *target, '--query', f'{relation}(X,Y)',
+                              '--output', 'json', '--limit', '10', token=scoped[0])
+            rows = {(row['X'], row['Y']) for row in json.loads(result.stdout)['rows']}
+            assert rows == {('a', 'b')}, (relation, rows)
         self.run('tenant', 'seal', '--name', tenant, '--confirm', token=alice[0])
         self.run('user', 'delete', '--subject', 'alice', '--yes', token=admin[0])
         denied = self.run('tenant', 'list', token=alice[0], ok=False)
@@ -402,6 +417,10 @@ def exercise(mode, daemon, cli, templates, root, certs, address):
         for path in ('/profile/events', '/auth/service-token',
                      '/service-credential-operations/recover', '/facts/restore/commit'):
             assert request(connect(public_port, tls), path, 'POST')[0] == 404, path
+        edge = '/facts/alice-tenant/demo/edge'
+        assert request(connect(public_port, tls), edge + ':retract', 'POST')[0] == 401
+        if mode == 'tls':
+            assert request(connect(public_port, tls), edge + ':forget', 'DELETE')[0] == 404
         remote.session('refresh', (local_access, local_refresh), ok=False)
         assert request(connect(public_port, tls), '/users', headers={
             'Authorization': 'Bearer ' + local_access.read_text(encoding='ascii').strip()})[0] == 401
