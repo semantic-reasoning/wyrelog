@@ -490,6 +490,64 @@ jobs:
             build-secure-duckdb/meson-logs/
           if-no-files-found: ignore
 
+      # A crash on a hosted runner leaves only "killed by signal" in the
+      # meson logs (#1605).  ReportCrash writes the backtrace asynchronously,
+      # to the user's or the system DiagnosticReports, so wait until the set
+      # of reports written since checkout stops changing, then upload it.
+      - name: Collect macOS crash reports
+        if: ${{ runner.environment == 'github-hosted' && (failure() && runner.os == 'macOS') }}
+        run: |
+          dest="$RUNNER_TEMP/crash-reports"
+          mkdir -p "$dest"
+          newer=()
+          if [ -f "$GITHUB_WORKSPACE/.git/HEAD" ]; then
+            newer=(-newer "$GITHUB_WORKSPACE/.git/HEAD")
+          fi
+          dirs=()
+          for dir in "$HOME/Library/Logs/DiagnosticReports" \
+              /Library/Logs/DiagnosticReports; do
+            if [ -d "$dir" ]; then
+              dirs+=("$dir")
+              ls -la "$dir" || true
+            fi
+          done
+          list_reports() {
+            if [ "${#dirs[@]}" -gt 0 ]; then
+              find "${dirs[@]}" -maxdepth 2 -type f \
+                \( -name '*.ips' -o -name '*.crash' \) "${newer[@]}" \
+                -exec stat -f '%z %N' {} + 2>/dev/null | sort || true
+            fi
+          }
+          previous=""
+          for _ in $(seq 1 15); do
+            current="$(list_reports)"
+            if [ -n "$current" ] && [ "$current" = "$previous" ]; then
+              break
+            fi
+            previous="$current"
+            sleep 1
+          done
+          count=0
+          while read -r _ path; do
+            [ -n "$path" ] || continue
+            name="$(basename "$path" | tr ':"<>|*?' '_______')"
+            cp "$path" "$dest/$name" && count=$((count + 1))
+          done <<< "$previous"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::no macOS crash reports found since checkout"
+          else
+            echo "collected $count crash report(s)"
+          fi
+
+      - name: Upload macOS crash reports on failure
+        if: ${{ runner.environment == 'github-hosted' && (failure() && runner.os == 'macOS') }}
+        # actions/upload-artifact v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: crash-reports-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/crash-reports/
+          if-no-files-found: ignore
+
   duckdb-linux-link-closure:
     name: duckdb-linux-link-closure-${{ matrix.compiler }}
     runs-on: ubuntu-latest
