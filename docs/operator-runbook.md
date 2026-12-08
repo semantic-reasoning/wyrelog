@@ -3268,7 +3268,16 @@ the proxy to skip caching and body and authorization-header logging.
 
 The remote data listener accepts only owner-issued data credentials and their
 bearers. Its two POST routes support graph-scoped queries (`query`) and
-inference (`query,infer`). The exchange rate limiter has a separate budget
+inference (`query,infer`). To also accept fact changes, set
+`remote_data_writes = true` or pass `--remote-data-writes` and restart. It
+enables append, retract, and relation or graph updates. Each requires a
+credential with the corresponding `insert`, `delete`, or `update` operation
+on that graph. The CLI flag enables writes even if the configuration sets
+`false`. Set `false` or omit the setting and remove the CLI flag to return
+to read-only access. Batch IDs, idempotency keys and mutation receipts have
+the same meanings as on loopback.
+
+The exchange rate limiter has a separate budget
 from loopback. Restrict access to the application network or apply proxy
 edge limits when the listener faces untrusted traffic.
 
@@ -4256,6 +4265,7 @@ bootstrap_admin_allow_skip_mfa = false
 | `remote_human_mode` | string | `--remote-human-mode` | Shared remote transport. Values are `tls`, `proxy-unix`, `proxy-mtls`, and `dev-http` (human endpoint only). |
 | `remote_human_listen` | string | `--remote-human-listen` | A numeric non-loopback IP and port (bracket IPv6 addresses) or the absolute pathname for `proxy-unix`. |
 | `remote_data_listen` | string | `--remote-data-listen` | Optional separate endpoint for data credential exchange and Datalog queries. Uses the same address format as the human endpoint. |
+| `remote_data_writes` | bool | `--remote-data-writes` | Enable credential-scoped fact append, retract and update on a configured data endpoint. Defaults to false. |
 | `remote_human_cert` | path | `--remote-human-cert` | HTTPS server certificate chain for `tls` or `proxy-mtls`. |
 | `remote_human_key` | path | `--remote-human-key` | HTTPS server private key for `tls` or `proxy-mtls`. |
 | `remote_human_proxy_ca` | path | `--remote-human-proxy-ca` | CA bundle used to verify the proxy in `proxy-mtls` mode. |

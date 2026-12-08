@@ -517,6 +517,7 @@ typedef struct _WylDaemonHttpContext
 #ifdef WYL_HAS_AUDIT
   WylServiceExchangeLimiter *service_exchange_limiter;
   WylServiceExchangeLimiter *remote_data_exchange_limiter;
+  gboolean remote_data_writes;
 #endif
   /*
    * Set of internal session IDs that have entered the logout
@@ -2452,6 +2453,7 @@ wyl_daemon_http_context_new (const WylDaemonOptions *opts, WylHandle *handle,
     return NULL;
   }
 #ifdef WYL_HAS_AUDIT
+  ctx->remote_data_writes = opts->remote_data_writes;
   /* Only fresh random bytes; unrelated to the service token limiter key. */
   rc = derive_service_token_limiter_key (ctx->audit_session_handle_key);
   if (rc != WYRELOG_E_OK) {
@@ -22545,6 +22547,25 @@ remote_datalog_query_path (const gchar *path)
          && wyl_policy_store_tenant_id_is_valid (tenant)
          && fact_http_customer_name_is_valid (graph);
 }
+
+static gboolean
+remote_fact_write_path (const gchar *path, gboolean allow_update)
+{
+  g_autofree gchar *tenant = NULL;
+  g_autofree gchar *graph = NULL;
+  g_autofree gchar *relation = NULL;
+  fact_http_op_t op;
+  if (g_str_has_prefix (path, "/facts/restore/")
+      || !parse_fact_op_path (path, &tenant, &graph, &relation, &op)
+      || !wyl_policy_store_tenant_id_is_valid (tenant)
+      || !fact_http_customer_name_is_valid (graph))
+    return FALSE;
+  if (relation == NULL)
+    return allow_update && op == FACT_HTTP_OP_UPDATE;
+  return fact_http_customer_name_is_valid (relation)
+         && (op == FACT_HTTP_OP_APPEND || op == FACT_HTTP_OP_RETRACT
+         || (allow_update && op == FACT_HTTP_OP_UPDATE));
+}
 #endif
 
 static WylRemoteRoute
@@ -22595,18 +22616,7 @@ remote_human_route (const gchar *method, const gchar *path)
       return WYL_REMOTE_ROUTE_BEARER;
   }
 #ifdef WYL_HAS_FACT_STORE
-  g_autofree gchar *tenant = NULL;
-  g_autofree gchar *graph = NULL;
-  g_autofree gchar *relation = NULL;
-  fact_http_op_t op;
-  if (remote_datalog_query_path (path))
-    return WYL_REMOTE_ROUTE_BEARER;
-  if (!g_str_has_prefix (path, "/facts/restore/")
-      && parse_fact_op_path (path, &tenant, &graph, &relation, &op)
-      && (op == FACT_HTTP_OP_APPEND || op == FACT_HTTP_OP_RETRACT)
-      && wyl_policy_store_tenant_id_is_valid (tenant)
-      && fact_http_customer_name_is_valid (graph)
-      && fact_http_customer_name_is_valid (relation))
+  if (remote_datalog_query_path (path) || remote_fact_write_path (path, FALSE))
     return WYL_REMOTE_ROUTE_BEARER;
 #endif
   return WYL_REMOTE_ROUTE_DENIED;
@@ -22639,10 +22649,12 @@ remote_human_headers (SoupServerMessage *msg, SoupServer *server)
   const gchar *path = g_uri_get_path (uri);
 #if defined(WYL_HAS_AUDIT) && defined(WYL_HAS_FACT_STORE)
   if (ingress == WYL_REMOTE_INGRESS_DATA) {
+    WylDaemonHttpContext *ctx = wyl_daemon_http_get_context (server);
     soup_message_headers_replace (soup_server_message_get_response_headers (msg),
         "Cache-Control", "no-store");
     if (g_strcmp0 (method, "POST") != 0 || path == NULL
-        || (!g_str_equal (path, "/auth/service-token") && !remote_datalog_query_path (path)))
+        || (!g_str_equal (path, "/auth/service-token") && !remote_datalog_query_path (path)
+        && (!ctx->remote_data_writes || !remote_fact_write_path (path, TRUE))))
       set_json_error (msg, 404, "not_found");
     return;
   }
