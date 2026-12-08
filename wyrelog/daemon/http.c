@@ -22522,7 +22522,8 @@ remote_human_route (const gchar *method, const gchar *path)
   };
   static const gchar *bearer_post[] = {
     "/auth/logout", "/auth/mfa/enroll/start", "/auth/mfa/enroll/confirm",
-    "/users", "/tenants/create", "/tenants/seal",
+    "/users", "/tenants/create", "/tenants/seal", "/tenants/unseal",
+    "/tenants/transfer-owner", "/tenants/delete",
     "/graphs/create", "/graphs/seal", "/facts/schema/register",
     "/facts/rule-pack/register", "/decide", "/policy/permissions/grant",
     "/policy/permissions/transition", "/policy/permissions/revoke",
