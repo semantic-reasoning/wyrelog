@@ -242,6 +242,45 @@ test_capacity_eviction_and_restart_reset (void)
   g_assert_cmpuint (snapshot.credential_bucket_count, ==, 1);
 }
 
+static void
+test_remote_data_profiles (void)
+{
+  const struct
+  {
+    WylRemoteDataLimit limit;
+    guint burst;
+    gint64 refill_us;
+  } profiles[] = {
+    {WYL_REMOTE_DATA_LIMIT_EXCHANGE_SOURCE, 20, G_USEC_PER_SEC},
+    {WYL_REMOTE_DATA_LIMIT_OPERATION_SOURCE, 100, G_USEC_PER_SEC / 5},
+    {WYL_REMOTE_DATA_LIMIT_OPERATION_CREDENTIAL, 60, G_USEC_PER_SEC / 3 + 1},
+  };
+  for (gsize p = 0; p < G_N_ELEMENTS (profiles); p++) {
+    FakeClock clock = { 0 };
+    g_autoptr (WylServiceExchangeLimiter) limiter = NULL;
+    g_assert_cmpint (wyl_service_exchange_limiter_new_remote_data (profiles[p].limit,
+        fake_now_us, &clock, &limiter), ==, WYRELOG_E_OK);
+    WylServiceExchangeLimiterDecision decision = { 0 };
+    for (guint i = 0; i < profiles[p].burst; i++) {
+      g_assert_cmpint (wyl_service_exchange_limiter_decide (limiter,
+          WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_CANONICAL, "first", &decision), ==, WYRELOG_E_OK);
+      g_assert_true (decision.allowed);
+    }
+    g_assert_cmpint (wyl_service_exchange_limiter_decide (limiter,
+        WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_CANONICAL, "first", &decision), ==, WYRELOG_E_OK);
+    g_assert_false (decision.allowed);
+    g_assert_true (decision.global_charged);
+    g_assert_cmpuint (decision.retry_after_seconds, >, 0);
+    g_assert_cmpint (wyl_service_exchange_limiter_decide (limiter,
+        WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_CANONICAL, "second", &decision), ==, WYRELOG_E_OK);
+    g_assert_true (decision.allowed);
+    advance_clock (&clock, profiles[p].refill_us);
+    g_assert_cmpint (wyl_service_exchange_limiter_decide (limiter,
+        WYL_SERVICE_EXCHANGE_LIMITER_REQUEST_CANONICAL, "first", &decision), ==, WYRELOG_E_OK);
+    g_assert_true (decision.allowed);
+  }
+}
+
 int
 main (int argc, char **argv)
 {
@@ -252,5 +291,6 @@ main (int argc, char **argv)
       test_canonical_ids_get_distinct_buckets);
   g_test_add_func ("/service-exchange-limiter-private/eviction-restart",
       test_capacity_eviction_and_restart_reset);
+  g_test_add_func ("/service-exchange-limiter-private/remote-data", test_remote_data_profiles);
   return wyl_test_normalize_exit_status (g_test_run ());
 }

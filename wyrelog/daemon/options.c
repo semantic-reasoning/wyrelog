@@ -60,6 +60,7 @@ typedef enum
   WYL_DAEMON_STRING_REMOTE_DATA_LISTEN,
   WYL_DAEMON_STRING_REMOTE_DATA_TLS,
   WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA,
+  WYL_DAEMON_STRING_REMOTE_DATA_TRUSTED_PROXIES,
   WYL_DAEMON_STRING_REMOTE_HUMAN_CERT,
   WYL_DAEMON_STRING_REMOTE_HUMAN_KEY,
   WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA,
@@ -123,6 +124,8 @@ options_get_string (const WylDaemonOptions *opts, WylDaemonStringField field)
       return opts->remote_data_tls;
     case WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA:
       return opts->remote_data_client_ca;
+    case WYL_DAEMON_STRING_REMOTE_DATA_TRUSTED_PROXIES:
+      return opts->remote_data_trusted_proxies;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
       return opts->remote_human_cert;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_KEY:
@@ -217,6 +220,9 @@ options_set_string (WylDaemonOptions *opts, WylDaemonStringField field,
     case WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA:
       opts->remote_data_client_ca = value;
       return;
+    case WYL_DAEMON_STRING_REMOTE_DATA_TRUSTED_PROXIES:
+      opts->remote_data_trusted_proxies = value;
+      return;
     case WYL_DAEMON_STRING_REMOTE_HUMAN_CERT:
       opts->remote_human_cert = value;
       return;
@@ -271,6 +277,7 @@ wyl_daemon_options_clear (WylDaemonOptions *opts)
       g_free ((gpointer) options_get_string (opts, field));
   }
   g_clear_object (&opts->remote_human_address);
+  g_clear_pointer (&opts->remote_data_proxy_addresses, g_hash_table_unref);
   g_clear_object (&opts->remote_data_address);
   g_clear_object (&opts->remote_human_tls);
   g_clear_object (&opts->remote_human_tls_database);
@@ -462,6 +469,8 @@ load_config_defaults (WylDaemonOptions *opts, GKeyFile *key_file)
       WYL_DAEMON_STRING_REMOTE_DATA_TLS);
   keyfile_take_string (opts, key_file, "remote_data_client_ca",
       WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA);
+  keyfile_take_string (opts, key_file, "remote_data_trusted_proxies",
+      WYL_DAEMON_STRING_REMOTE_DATA_TRUSTED_PROXIES);
   keyfile_take_string (opts, key_file, "remote_human_cert",
       WYL_DAEMON_STRING_REMOTE_HUMAN_CERT);
   keyfile_take_string (opts, key_file, "remote_human_key",
@@ -747,6 +756,7 @@ parse_string_option (const gchar *option_name, const gchar *value,
     {"--remote-data-listen", WYL_DAEMON_STRING_REMOTE_DATA_LISTEN},
     {"--remote-data-tls", WYL_DAEMON_STRING_REMOTE_DATA_TLS},
     {"--remote-data-client-ca", WYL_DAEMON_STRING_REMOTE_DATA_CLIENT_CA},
+    {"--remote-data-trusted-proxies", WYL_DAEMON_STRING_REMOTE_DATA_TRUSTED_PROXIES},
     {"--remote-human-cert", WYL_DAEMON_STRING_REMOTE_HUMAN_CERT},
     {"--remote-human-key", WYL_DAEMON_STRING_REMOTE_HUMAN_KEY},
     {"--remote-human-proxy-ca", WYL_DAEMON_STRING_REMOTE_HUMAN_PROXY_CA},
@@ -825,6 +835,8 @@ wyl_daemon_parse_options (gint *argc, gchar ***argv, WylDaemonOptions *opts,
      "Remote data TLS: on (default) or off (plaintext TCP)", "MODE"},
     {"remote-data-client-ca", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
      "Client CA for mutually authenticated direct TLS on a data-only endpoint", "FILE"},
+    {"remote-data-trusted-proxies", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
+     "TCP proxies trusted to set one data source IP", "IP,IP"},
     {"remote-data-writes", 0, 0, G_OPTION_ARG_NONE, &opts->remote_data_writes,
      "Enable credential-scoped fact mutations on the remote data endpoint", NULL},
     {"remote-human-cert", 0, 0, G_OPTION_ARG_CALLBACK, parse_string_option,
@@ -1059,6 +1071,41 @@ validate_remote_tls_key_pair (GTlsCertificate *certificate, GError **error)
 #endif
 
 static gboolean
+resolve_remote_data_trusted_proxies (WylDaemonOptions *opts, GError **error)
+{
+  g_clear_pointer (&opts->remote_data_proxy_addresses, g_hash_table_unref);
+  if (opts->remote_data_trusted_proxies == NULL)
+    return TRUE;
+  if (opts->remote_data_listen == NULL
+      || (!opts->remote_data_plaintext && g_strcmp0 (opts->remote_human_mode, "proxy-unix") == 0)) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote data trusted proxies require a TCP data endpoint");
+    return FALSE;
+  }
+
+  g_auto (GStrv) entries = g_strsplit (opts->remote_data_trusted_proxies, ",", 65);
+  g_autoptr (GHashTable) addresses = g_hash_table_new_full (g_str_hash,
+          g_str_equal, g_free, NULL);
+  for (gsize i = 0; entries[i] != NULL; i++) {
+    g_autoptr (GInetAddress) address = g_inet_address_new_from_string (g_strstrip (entries[i]));
+    if (i == 64 || address == NULL || g_inet_address_get_is_any (address)
+        || g_inet_address_get_is_multicast (address)) {
+      g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+          "remote data trusted proxies require a list of up to 64 numeric IP addresses");
+      return FALSE;
+    }
+    g_hash_table_add (addresses, wyl_daemon_remote_data_canonical_ip (address));
+  }
+  if (g_hash_table_size (addresses) == 0) {
+    g_set_error_literal (error, G_OPTION_ERROR, G_OPTION_ERROR_BAD_VALUE,
+        "remote data trusted proxies list cannot be empty");
+    return FALSE;
+  }
+  opts->remote_data_proxy_addresses = g_steal_pointer (&addresses);
+  return TRUE;
+}
+
+static gboolean
 resolve_remote_human (WylDaemonOptions *opts, GError **error)
 {
   g_clear_object (&opts->remote_data_address);
@@ -1085,6 +1132,8 @@ resolve_remote_human (WylDaemonOptions *opts, GError **error)
         "remote_data_tls=off requires a remote data endpoint");
     return FALSE;
   }
+  if (!resolve_remote_data_trusted_proxies (opts, error))
+    return FALSE;
   gboolean protected_data = data && !opts->remote_data_plaintext;
   gboolean data_mtls = opts->remote_data_client_ca != NULL;
   if (data_mtls && (!tls || !protected_data || opts->remote_human_listen != NULL)) {

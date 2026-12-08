@@ -909,6 +909,7 @@ def exercise_data_mtls(daemon, cli, templates, root, certs, address):
     endpoint = f'{address}:{data_port}'
     ca = certs / 'ca.pem'
     args = ['--remote-data-listen', endpoint, '--remote-data-client-ca', str(ca),
+            '--remote-data-trusted-proxies', address,
             '--remote-human-cert', str(certs / 'server.pem'),
             '--remote-human-key', str(certs / 'server.key')]
     for conflict in (['--remote-data-tls=off'], ['--remote-human-listen', endpoint]):
@@ -930,11 +931,12 @@ def exercise_data_mtls(daemon, cli, templates, root, certs, address):
                               '--check'], capture_output=True, timeout=10)
         assert bad.returncode and b'remote TLS file' in bad.stderr, bad.stderr
 
-    def connect(identity=None):
+    def connect(identity=None, source=None):
         context = ssl.create_default_context(cafile=str(ca))
         if identity:
             context.load_cert_chain(certs / f'{identity}.pem', certs / f'{identity}.key')
-        return http.client.HTTPSConnection(address, data_port, context=context, timeout=5)
+        return http.client.HTTPSConnection(address, data_port, context=context, timeout=5,
+                                           source_address=(source, 0) if source else None)
 
     with disposable_daemon(daemon, templates, root, 'tls', args, local_port):
         for identity in (None, 'server', 'self-signed/server'):
@@ -992,6 +994,67 @@ def exercise_data_mtls(daemon, cli, templates, root, certs, address):
                                headers={'Authorization': f'Bearer {token}',
                                         'Content-Type': 'application/json'})
         assert status == 200 and json.loads(body)['rows'] == [{'X': 'a', 'Y': 'b'}]
+
+        def forwarded_query(source_header, token, peer=None, response_headers=None):
+            headers = {'Content-Type': 'application/json', 'X-Forwarded-For': source_header}
+            if token is not None:
+                headers['Authorization'] = f'Bearer {token}'
+            return request(connect('proxy', peer), route, 'POST', body=data,
+                           headers=headers, response_headers=response_headers)
+
+        trusted_source = '192.0.2.40'
+        assert forwarded_query(trusted_source, token)[0] == 200
+        assert forwarded_query('192.0.2.41, 192.0.2.42', token)[0] == 200
+        assert forwarded_query('192.0.2.43', token, peer='127.0.0.1')[0] == 200
+        assert request(connect('proxy'), '/auth/service-token', 'POST',
+                       body=credential.read_bytes(), headers={
+                           'Content-Type': 'application/json',
+                           'X-Forwarded-For': trusted_source})[0] == 200
+
+        local.run('user', 'create', '--subject', 'auditor', token=admin)
+        local.run('policy', 'role-grant', '--subject', 'auditor', '--role', 'wr.auditor',
+                  '--scope', DEFAULT_TENANT, token=admin)
+        auditor = local.login('auditor', local.enroll('auditor', admin))[0]
+        for action in ('data_token_exchange', 'data_token_use'):
+            result = local.run('audit', 'query', '--filter', f'action={action}',
+                               '--limit', '30', token=auditor)
+            reasons = [event['deny_reason'] for event in json.loads(result.stdout)]
+            assert any(f'peer={address};source={trusted_source}' in item for item in reasons), reasons
+            assert any(f'peer={address};source={address}' in item for item in reasons), reasons
+            if action == 'data_token_use':
+                assert any('peer=127.0.0.1;source=127.0.0.1' in item for item in reasons), reasons
+                assert all('source=192.0.2.41' not in item and 'source=192.0.2.43' not in item
+                           for item in reasons), reasons
+
+        retry_headers = {}
+        assert forwarded_query('192.0.2.190', None)[0] == 401
+
+        for _ in range(180):
+            retry_headers.clear()
+            status, _ = forwarded_query('192.0.2.191', None, response_headers=retry_headers)
+            if status == 429:
+                break
+            assert status == 401, status
+        assert status == 429 and int(retry_headers['Retry-After']) > 0
+        assert forwarded_query('192.0.2.192', None)[0] == 401
+
+        def rejected_exchange(candidate_id, source, response_headers=None):
+            payload = json.loads(credential.read_bytes())
+            payload['credential_id'] = 'wdc_0ujtsYcgvSTl8PAuAdqWYSMnLO' + candidate_id
+            return request(connect('proxy'), '/auth/service-token', 'POST',
+                           body=json.dumps(payload).encode(),
+                           headers={'Content-Type': 'application/json', 'X-Forwarded-For': source},
+                           response_headers=response_headers)[0]
+
+        for suffix in '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ':
+            retry_headers.clear()
+            status = rejected_exchange(suffix, '192.0.2.193', retry_headers)
+            if status == 429:
+                break
+            assert status == 401, status
+        assert status == 429 and int(retry_headers['Retry-After']) > 0
+        assert rejected_exchange('z', '192.0.2.194') == 401
+
 
 
 def main():
