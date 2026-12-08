@@ -1218,7 +1218,7 @@ wyctl_send_and_read_bounded (SoupSession *session, SoupMessage *msg,
 
 static int
 send_status_probe (const WyctlOptions *global_opts, const gchar *uri, guint timeout_ms, guint *out_status,
-    gchar **out_body)
+    gchar **out_body, gchar **out_data_transport)
 {
   g_autoptr (SoupMessage) msg = soup_message_new ("GET", uri);
   if (out_status == NULL || out_body == NULL || msg == NULL)
@@ -1243,6 +1243,13 @@ send_status_probe (const WyctlOptions *global_opts, const gchar *uri, guint time
   gsize body_size = 0;
   const gchar *body_data = g_bytes_get_data (body, &body_size);
   *out_body = g_strndup (body_data, body_size);
+  if (out_data_transport != NULL) {
+    const gchar *transport = soup_message_headers_get_one (
+      soup_message_get_response_headers (msg), "Wyrelog-Remote-Data-Transport");
+    if (g_strcmp0 (transport, "plaintext") == 0 || g_strcmp0 (transport, "tls") == 0
+        || g_strcmp0 (transport, "proxy-unix") == 0 || g_strcmp0 (transport, "proxy-mtls") == 0)
+      *out_data_transport = g_strdup (transport);
+  }
   return 0;
 }
 
@@ -1474,7 +1481,7 @@ run_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
       build_healthz_uri (daemon_url);
   guint status = 0;
   g_autofree gchar *body = NULL;
-  int probe_rc = send_status_probe (global_opts, uri, timeout_ms, &status, &body);
+  int probe_rc = send_status_probe (global_opts, uri, timeout_ms, &status, &body, NULL);
   if (probe_rc == 2) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
@@ -9206,7 +9213,8 @@ run_profile_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
           "/profile/status");
   guint status = 0;
   g_autofree gchar *body = NULL;
-  int probe_rc = send_status_probe (global_opts, uri, timeout_ms, &status, &body);
+  g_autofree gchar *data_transport = NULL;
+  int probe_rc = send_status_probe (global_opts, uri, timeout_ms, &status, &body, &data_transport);
   if (probe_rc == 2) {
     g_printerr ("wyctl: invalid daemon URL\n");
     return 2;
@@ -9232,9 +9240,12 @@ run_profile_status (const WyctlOptions *global_opts, gint argc, gchar **argv)
       ? g_uri_escape_string (profile.system_url, ":/", TRUE) : NULL;
   g_autofree gchar *spool = profile.event_spool_dir != NULL
       ? g_uri_escape_string (profile.event_spool_dir, "/", TRUE) : NULL;
-  g_print ("profile=%s system_url=%s event_spool_dir=%s event_queue_limit=%u\n",
+  g_print ("profile=%s system_url=%s event_spool_dir=%s event_queue_limit=%u",
       profile.profile, system_url != NULL ? system_url : "none",
       spool != NULL ? spool : "none", (guint) profile.event_queue_limit);
+  if (data_transport != NULL)
+    g_print (" remote_data_transport=%s", data_transport);
+  g_print ("\n");
   wyl_client_profile_status_clear (&profile);
   return 0;
 }

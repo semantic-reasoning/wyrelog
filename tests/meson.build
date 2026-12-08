@@ -2116,7 +2116,7 @@ if host_machine.system() != 'windows' and build_client
           is_parallel : false,
           timeout : 600,
         )
-        remote_human_modes = ['tls', 'tls-readonly', 'proxy-unix', 'dev-http']
+        remote_human_modes = ['tls', 'tls-readonly', 'data-plaintext', 'proxy-unix', 'dev-http']
         if libsoup_dep.version().version_compare('>=3.2')
           remote_human_modes += ['proxy-mtls']
         endif
