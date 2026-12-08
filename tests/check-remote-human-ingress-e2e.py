@@ -903,13 +903,104 @@ def exercise(mode, daemon, cli, templates, root, certs, address, writes, plainte
                 assert bad.returncode and error in bad.stderr, bad.stderr
 
 
+def exercise_data_mtls(daemon, cli, templates, root, certs, address):
+    local_port = free_port('127.0.0.1')
+    data_port = free_port(address)
+    endpoint = f'{address}:{data_port}'
+    ca = certs / 'ca.pem'
+    args = ['--remote-data-listen', endpoint, '--remote-data-client-ca', str(ca),
+            '--remote-human-cert', str(certs / 'server.pem'),
+            '--remote-human-key', str(certs / 'server.key')]
+    for conflict in (['--remote-data-tls=off'], ['--remote-human-listen', endpoint]):
+        failed = subprocess.run([daemon, '--remote-human-mode=tls', *args, *conflict, '--check'],
+                                capture_output=True, timeout=10)
+        assert failed.returncode and b'direct TLS on a data-only endpoint' in failed.stderr
+
+    world_key = root / 'world.key'
+    shutil.copyfile(certs / 'server.key', world_key)
+    world_key.chmod(0o644)
+    writable_cert = root / 'writable.pem'
+    shutil.copyfile(certs / 'server.pem', writable_cert)
+    writable_cert.chmod(0o666)
+    linked_cert = root / 'linked.pem'
+    linked_cert.symlink_to(certs / 'server.pem')
+    for flag, path in (('--remote-human-key', world_key), ('--remote-human-cert', writable_cert),
+                       ('--remote-human-cert', linked_cert)):
+        bad = subprocess.run([daemon, '--remote-human-mode=tls', *args, flag, str(path),
+                              '--check'], capture_output=True, timeout=10)
+        assert bad.returncode and b'remote TLS file' in bad.stderr, bad.stderr
+
+    def connect(identity=None):
+        context = ssl.create_default_context(cafile=str(ca))
+        if identity:
+            context.load_cert_chain(certs / f'{identity}.pem', certs / f'{identity}.key')
+        return http.client.HTTPSConnection(address, data_port, context=context, timeout=5)
+
+    with disposable_daemon(daemon, templates, root, 'tls', args, local_port):
+        for identity in (None, 'server', 'self-signed/server'):
+            try:
+                request(connect(identity), '/auth/service-token', 'POST', body=b'{}')
+            except (OSError, http.client.HTTPException):
+                pass
+            else:
+                raise AssertionError(f'direct mTLS accepted client identity {identity}')
+        assert request(connect('proxy'), '/auth/login', 'POST')[0] == 404
+        assert request(connect('proxy'), '/auth/service-token', 'POST', body=b'{}')[0] == 400
+
+        local = Workflow(root, cli, f'http://127.0.0.1:{local_port}', [])
+        assert 'remote_data_transport=mtls' in local.run('profile', 'status').stdout
+        admin_bootstrap = root / 'bootstrap.access'
+        local.run('auth', 'login', '--subject', 'admin', '--tenant', DEFAULT_TENANT,
+                  '--skip-mfa', '--token-output', str(admin_bootstrap),
+                  '--refresh-token-output', str(root / 'bootstrap.refresh'))
+        admin = local.login('admin', local.enroll('admin', admin_bootstrap))[0]
+        local.run('user', 'create', '--subject', 'alice', token=admin)
+        alice_totp = local.enroll('alice', admin)
+        local.run('policy', 'permission-grant', '--subject', 'alice', '--perm',
+                  'wr.tenant.create', '--scope', DEFAULT_TENANT, token=admin)
+        local.arm('wr.tenant.create', DEFAULT_TENANT, admin)
+        owner = local.login('alice', alice_totp)[0]
+        tenant = 'alice-mtls'
+        local.run('tenant', 'create', '--name', tenant, token=owner)
+        for permission in ('wr.graph.manage', 'wr.schema.manage', 'wr.fact.append',
+                           'wr.datalog.query', 'wr.fact.read'):
+            local.arm(permission, tenant, owner)
+        scoped = local.login('alice', alice_totp, tenant)[0]
+        target = ('--tenant', tenant, '--graph', 'raw')
+        edge = ('--namespace', 'demo', '--relation', 'edge', '--schema-version', '1')
+        local.run('graph', 'create', *target, token=scoped)
+        local.run('fact', 'schema', 'register', *target, *edge,
+                  '--columns', 'src:symbol,dst:symbol', token=scoped)
+        rows = root / 'edges.tsv'
+        rows.write_text('src\tdst\na\tb\n', encoding='ascii')
+        local.run('fact', 'put', *target, *edge, '--batch-id', 'mtls-row', '--idempotency-key',
+                  'mtls-row', '--format', 'tsv', '--input', str(rows), token=scoped)
+        credential = root / 'data.credential'
+        local.run('tenant', 'data-credential', 'issue', *target, '--ops', 'query',
+                  '--expires-in', '1h', '--output', str(credential), token=owner)
+        status, body = request(connect('proxy'), '/auth/service-token', 'POST',
+                               body=credential.read_bytes(),
+                               headers={'Content-Type': 'application/json'})
+        assert status == 200
+        token = json.loads(body)['access_token']
+        query = urlencode({'tenant': tenant, 'guard_timestamp': time.time_ns() // 1000,
+                           'guard_loc_class': 'trusted', 'guard_risk': 0})
+        route = f'/datalog/{tenant}/raw/query?{query}'
+        data = b'{"query":"edge(X,Y)"}'
+        assert request(connect('proxy'), route, 'POST', body=data)[0] == 401
+        status, body = request(connect('proxy'), route, 'POST', body=data,
+                               headers={'Authorization': f'Bearer {token}',
+                                        'Content-Type': 'application/json'})
+        assert status == 200 and json.loads(body)['rows'] == [{'X': 'a', 'Y': 'b'}]
+
+
 def main():
     daemon, cli, templates, *only_modes = sys.argv[1:]
     address = remote_address()
     if address is None or shutil.which('openssl') is None:
         print('requires a non-loopback private IPv4 address and openssl')
         return 77
-    modes = only_modes or ['tls', 'tls-readonly', 'data-plaintext', 'proxy-unix', 'proxy-mtls', 'dev-http']
+    modes = only_modes or ['tls', 'tls-readonly', 'data-plaintext', 'proxy-unix', 'proxy-mtls', 'data-mtls', 'dev-http']
     with tempfile.TemporaryDirectory(prefix='wyrelog-human-') as directory:
         root = Path(directory)
         certificates(root, address)
@@ -917,6 +1008,10 @@ def main():
         for mode in modes:
             state = root / mode
             state.mkdir(mode=0o700)
+            if mode == 'data-mtls':
+                exercise_data_mtls(daemon, cli, templates, state, root, address)
+                print('data-mtls: authenticated TLS and scoped credential query passed', flush=True)
+                continue
             transport = 'tls' if mode in ('tls-readonly', 'data-plaintext') else mode
             exercise(transport, daemon, cli, templates, state, root, address,
                      writes=mode not in ('dev-http', 'tls-readonly'),
