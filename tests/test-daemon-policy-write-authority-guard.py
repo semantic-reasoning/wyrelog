@@ -290,6 +290,26 @@ def main():
             state = "enabled" if enabled else "disabled"
             raise SystemExit(f"fact-store {state} active inventory rejected: "
                 + result.stderr.strip())
+    # CI records `sccache cc` as the compiler, and a guard that runs long
+    # after the build would restart an idle sccache server against a cache
+    # backend that may refuse it.  The guard must preprocess with the
+    # compiler alone, so a launcher that cannot run leaves the verdict
+    # unchanged.  Each spelling names a path that does not exist.
+    with tempfile.TemporaryDirectory(prefix="wyrelog-launcher-") as missing:
+        bare = (compiler[1:] if guard_module.is_compiler_launcher(compiler[0])
+                and len(compiler) > 1 else compiler)
+        for launcher in ("sccache", "ccache", "SCCACHE.EXE"):
+            launched = [str(Path(missing) / launcher)] + list(bare)
+            result = invoke(ns.guard, ns.root, ns.compiler_id, launched,
+                ns.define)
+            if result.returncode:
+                raise SystemExit(f"{launcher} launcher reached the "
+                    "preprocessor: " + result.stderr.strip())
+        unknown = [str(Path(missing) / "distcc")] + list(bare)
+        if invoke(ns.guard, ns.root, ns.compiler_id, unknown,
+                  ns.define).returncode == 0:
+            raise SystemExit("guard stripped a token that is not a cache "
+                "launcher")
     graph_route = (
         '  wyl_daemon_http_add_exact_handler (server, "/graphs/create",\n'
         "      graph_create_handler, ctx, NULL);")
