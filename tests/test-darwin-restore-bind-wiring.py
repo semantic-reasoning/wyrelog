@@ -1108,8 +1108,9 @@ not used on it.
 Admission rules (check_prepare_source), on
 wyrelog/fact/offline-restore-prepare-private.c with c_code_only:
 
-- the body of wyl_fact_offline_restore_graph_commit_admit_run names no
-  ``__APPLE__``, holds no ``__linux__`` conditional and exactly one
+- the body of wyl_fact_offline_restore_graph_commit_admit_run names none of
+  ``__APPLE__``, ``__MACH__`` and ``TARGET_OS_*``, holds no ``__linux__``
+  conditional and exactly one
   ``#ifdef G_OS_WIN32``; its first conditional is ``#ifndef
   WYL_HAS_SECURE_DUCKDB_BRIDGE`` with an ``#else``, whose first conditional
   is that ``#ifdef G_OS_WIN32``, with no ``#else`` and the true arm exactly
@@ -3574,6 +3575,7 @@ JOURNAL_STORE_CALL = re.compile(
 LINUX_CONDITIONAL = re.compile(
     r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b[^\n]*\b__linux__\b", re.M
 )
+APPLE_NAME = re.compile(r"\b(?:__APPLE__|__MACH__|TARGET_OS_\w+)\b")
 TRIGRAPHS = {
     "??=": "#",
     "??/": "\\",
@@ -6266,12 +6268,13 @@ def admit_platform_gate(body: str, name: str, code: str) -> tuple[str, str]:
 def check_prepare_source(source: str) -> None:
     source = c_code_only(source)
     body = function_body(source, GRAPH_ADMIT_RUN)
-    if (re.search(r"\b__APPLE__\b", body) or LINUX_CONDITIONAL.search(body)
+    if (APPLE_NAME.search(body) or LINUX_CONDITIONAL.search(body)
             or len(re.findall(r"^\s*#\s*ifdef\s+G_OS_WIN32\s*$", body,
                               re.M)) != 1):
         raise ContractError(
-            f"E_GRAPH_ADMIT_GATE: {GRAPH_ADMIT_RUN} must name neither"
-            " __APPLE__ nor a __linux__ conditional and hold exactly one"
+            f"E_GRAPH_ADMIT_GATE: {GRAPH_ADMIT_RUN} must name"
+            " neither __APPLE__, __MACH__ nor TARGET_OS_*, nor a __linux__"
+            " conditional, and hold exactly one"
             " #ifdef G_OS_WIN32: graph admission runs on Linux and macOS"
             " (#1303 U5-16)"
         )
@@ -6284,12 +6287,13 @@ def check_prepare_source(source: str) -> None:
             " drain_timeout_us; (void) cancellable; return WYRELOG_E_POLICY;"
         )
     body = function_body(source, TENANT_ADMIT_RUN)
-    if (re.search(r"\b__APPLE__\b", body) or LINUX_CONDITIONAL.search(body)
+    if (APPLE_NAME.search(body) or LINUX_CONDITIONAL.search(body)
             or len(re.findall(r"^\s*#\s*ifdef\s+G_OS_WIN32\s*$", body,
                               re.M)) != 1):
         raise ContractError(
-            f"E_TENANT_ADMIT_GATE: {TENANT_ADMIT_RUN} must name neither"
-            " __APPLE__ nor a __linux__ conditional and hold exactly one"
+            f"E_TENANT_ADMIT_GATE: {TENANT_ADMIT_RUN} must name"
+            " neither __APPLE__, __MACH__ nor TARGET_OS_*, nor a __linux__"
+            " conditional, and hold exactly one"
             " #ifdef G_OS_WIN32: tenant admission runs on Linux and macOS"
             " (#1303 U6-12)"
         )
@@ -17826,6 +17830,12 @@ PREPARE_MUTANTS = (
     ("graph admit: an Apple block in the body", prepare_graph_added(
         "#ifdef __APPLE__\n  return WYRELOG_E_POLICY;\n#endif\n"),
      "E_GRAPH_ADMIT_GATE"),
+    ("graph admit: #ifdef __MACH__ in the body", prepare_graph_added(
+        "#ifdef __MACH__\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_GRAPH_ADMIT_GATE"),
+    ("graph admit: #if TARGET_OS_OSX in the body", prepare_graph_added(
+        "#if TARGET_OS_OSX\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_GRAPH_ADMIT_GATE"),
     ("tenant admit: gate back to macOS and Windows", replace(
         PREPARE_TENANT_GATE_LINES,
         "#if defined(__APPLE__) || defined(G_OS_WIN32)\n"
@@ -17844,6 +17854,12 @@ PREPARE_MUTANTS = (
      "E_TENANT_ADMIT_GATE"),
     ("tenant admit: #ifndef __linux__ in the body", prepare_tenant_added(
         "#ifndef __linux__\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: #ifdef __MACH__ in the body", prepare_tenant_added(
+        "#ifdef __MACH__\n  return WYRELOG_E_POLICY;\n#endif\n"),
+     "E_TENANT_ADMIT_GATE"),
+    ("tenant admit: #if TARGET_OS_OSX in the body", prepare_tenant_added(
+        "#if TARGET_OS_OSX\n  return WYRELOG_E_POLICY;\n#endif\n"),
      "E_TENANT_ADMIT_GATE"),
     ("tenant admit: a second #ifdef G_OS_WIN32 in the body",
      prepare_tenant_added(

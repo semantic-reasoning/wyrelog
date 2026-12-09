@@ -452,8 +452,9 @@ COMMIT durable (`macos/tenant/admit/lost-response`). `macos/tenant/bind-all/*`,
 its shared arm and its prove-bound run (E_TENANT_BIND_ALL_GATE,
 E_TENANT_BIND_ALL_SHARED, E_TENANT_BIND_ALL_PROVE), the handler's tenant resume
 order (E_HTTP_TENANT_RESUME_ORDER), and holds tenant admission to graph
-admission's rule, one `#ifdef G_OS_WIN32` gate and no conditional on
-`__APPLE__` or `__linux__` (E_TENANT_ADMIT_GATE). Windows still refuses commit,
+admission's rule, one `#ifdef G_OS_WIN32` gate and no mention of `__APPLE__`,
+`__MACH__` or `TARGET_OS_*` and no `__linux__` conditional
+(E_TENANT_ADMIT_GATE). Windows still refuses commit,
 at the handler, at bind-all and at admission (#1304). The `G_OS_WIN32` commit
 gates in `wyrelog/daemon/http.c` (`:17669`) and
 `wyrelog/fact/offline-restore-prepare-private.c` (`:441` for tenant admission,
@@ -463,7 +464,8 @@ byte-identical; the other `G_OS_WIN32` blocks in `http.c` do not name macOS.
 #1304 owns the commit gates. The guard pins the handler's gate, its
 bind-before-admit order and the absence of any `__APPLE__` in `http.c`, and
 graph admission's gate (E_HTTP_COMMIT_GATE, E_HTTP_COMMIT_ORDER,
-E_HTTP_NO_APPLE, E_GRAPH_ADMIT_GATE).
+E_HTTP_NO_APPLE, E_GRAPH_ADMIT_GATE), which like tenant admission's rejects
+`__APPLE__`, `__MACH__` and `TARGET_OS_*`.
 
 ### macOS tenant bind
 
@@ -2640,12 +2642,13 @@ no decision, which abort retires (#1575) and a commit at the bound revision
 retries (`daemon-macos-tenant-commit/admit-refused-retry`); see the state table
 in "Restore replacement evidence".
 
-The guard holds 29 mutants for these rules, each killed on its fixture and on
-the real source: 3 for `resume_one` (see "macOS tenant resume_one"), 6 under
-E_TENANT_ADMIT_GATE, 4 under each of E_TENANT_BIND_ALL_GATE,
-E_TENANT_BIND_ALL_SHARED and E_TENANT_BIND_ALL_PROVE, and 8 under
-E_HTTP_TENANT_RESUME_ORDER. The comments in `tests/meson.build` record the
-suites on one Apple M2 Max: `fact-offline-restore-macos-tenant-admit`
+The guard holds 31 mutants for these rules, each killed on its fixture and on
+the real source: 3 for `resume_one` (see "macOS tenant resume_one"), 8 under
+E_TENANT_ADMIT_GATE (2 of them `#ifdef __MACH__` and `#if TARGET_OS_OSX` in the
+body; E_GRAPH_ADMIT_GATE gained the same 2, which this count omits), 4 under
+each of E_TENANT_BIND_ALL_GATE, E_TENANT_BIND_ALL_SHARED and
+E_TENANT_BIND_ALL_PROVE, and 8 under E_HTTP_TENANT_RESUME_ORDER. The comments
+in `tests/meson.build` record the suites on one Apple M2 Max: `fact-offline-restore-macos-tenant-admit`
 (`macos/tenant/admit`, 11 cases, 19.3 seconds alone and 45.8 inside the full
 run), `fact-offline-restore-macos-tenant-bind-all` (`macos/tenant/bind-all`, 12
 cases, 18.8 and 46.3) and `fact-offline-restore-daemon-macos-tenant-commit` (5
@@ -2667,10 +2670,13 @@ Current limits of the macOS tenant commit path:
   the bind and admission is refused only by the store decide's pin of the bound
   operation (`p.op_uuid=?8 AND p.phase='active'`,
   `wyrelog/policy/store.c:43213`); no case on macOS or Linux reaches it (C2-1).
-- E_TENANT_ADMIT_GATE and E_GRAPH_ADMIT_GATE reject only `__APPLE__` and
-  `__linux__` conditionals: a macOS refusal spelled `#ifdef __MACH__` or
-  `#if TARGET_OS_OSX` passes both, and only the macOS admission cases would
-  catch it (C2-2).
+- E_TENANT_ADMIT_GATE and E_GRAPH_ADMIT_GATE reject any mention of
+  `__APPLE__`, `__MACH__` or `TARGET_OS_*` in the body and any `__linux__`
+  conditional. A project macro (for example `#ifdef WYL_SOMETHING_DARWIN`),
+  `__gnu_linux__` or another compiler-defined Apple macro (`__APPLE_CC__`,
+  `MAC_OS_X_VERSION_*`) still passes, and only the macOS admission cases would
+  catch it; E_HTTP_NO_APPLE (`http.c`) and the
+  bind-all rules still look only at `__APPLE__`.
 - C2 removed the admission after a store restart from the `macos/tenant/bind`
   restart and lost-response modes, and `macos/tenant/admit` binds both graphs
   with no store reopen between the binds, so no macOS case admits after such a
