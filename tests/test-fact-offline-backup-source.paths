@@ -322,6 +322,7 @@
 /fact-offline-backup-source/macos/tenant/admit/lost-response
 /fact-offline-backup-source/macos/tenant/admit/missing-evidence
 /fact-offline-backup-source/macos/tenant/admit/prepared
+/fact-offline-backup-source/macos/tenant/admit/reopen
 /fact-offline-backup-source/macos/tenant/admit/runtime-open
 /fact-offline-backup-source/macos/tenant/admit/stale
 /fact-offline-backup-source/macos/tenant/admit/stray-sidecar

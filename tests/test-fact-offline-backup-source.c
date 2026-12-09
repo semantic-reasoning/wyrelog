@@ -25728,7 +25728,10 @@ darwin_tenant_admit (BackupFixture *fixture,
  *   lost-response
  *     the decision's response lost | IO, COMMIT durable at B+1 | after a
  *     store reopen admission answers BUSY at B and POLICY at B+1, and
- *     resume_one continues from B+1 */
+ *     resume_one continues from B+1
+ *   reopen
+ *     the store reopened after each of the two binds | the control OK | the
+ *     replay of both graphs in the scheduler runs on the reopened store */
 static void
 test_tenant_admit_macos (gconstpointer data)
 {
@@ -25765,6 +25768,7 @@ test_tenant_admit_macos (gconstpointer data)
   const guint64 prepared = darwin_tenant_prepared (&fixture, &capture,
           bundle, operation, &prepared_journal);
   const gboolean unbound = g_str_equal (mode, "prepared");
+  const gboolean reopen = g_str_equal (mode, "reopen");
   if (unbound)
     (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
         prepared, NULL, WYRELOG_E_POLICY);
@@ -25773,9 +25777,13 @@ test_tenant_admit_macos (gconstpointer data)
   if (unbound)
     (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
         bound, NULL, WYRELOG_E_POLICY);
+  if (reopen)
+    darwin_policy_reopen (&fixture);
   bound = darwin_tenant_bind (&fixture, operation, "zeta", bound,
           WYRELOG_E_OK);
   g_assert_cmpuint (bound, ==, prepared + 2);
+  if (reopen)
+    darwin_policy_reopen (&fixture);
   gboolean control = TRUE;
   if (g_str_equal (mode, "decided")) {
     const guint64 decided = darwin_tenant_admit (&fixture, scheduler, bundle,
@@ -25805,8 +25813,9 @@ test_tenant_admit_macos (gconstpointer data)
         bound - 1, NULL, WYRELOG_E_BUSY);
     (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
         bound + 1, NULL, WYRELOG_E_BUSY);
-  } else if (unbound) {
-    /* Both refusals are above; the control admits once both are bound. */
+  } else if (unbound || reopen) {
+    /* The refusals or reopens are above; the control admits once both are
+     * bound. */
   } else if (g_str_equal (mode, "bundle-missing")) {
     g_autofree gchar *component = NULL;
     g_assert_cmpint (wyl_fact_graph_component_encode ("alpha", &component),
@@ -35999,6 +36008,9 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/admit/lost-response",
       "lost-response", test_tenant_admit_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/admit/reopen",
+      "reopen", test_tenant_admit_macos);
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/bind-all/applied",
       "applied", test_tenant_bind_all_macos);

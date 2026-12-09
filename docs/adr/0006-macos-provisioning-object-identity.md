@@ -2648,9 +2648,10 @@ E_TENANT_ADMIT_GATE (2 of them `#ifdef __MACH__` and `#if TARGET_OS_OSX` in the
 body; E_GRAPH_ADMIT_GATE gained the same 2, which this count omits), 4 under
 each of E_TENANT_BIND_ALL_GATE, E_TENANT_BIND_ALL_SHARED and
 E_TENANT_BIND_ALL_PROVE, and 8 under E_HTTP_TENANT_RESUME_ORDER. The comments
-in `tests/meson.build` record the suites on one Apple M2 Max: `fact-offline-restore-macos-tenant-admit`
-(`macos/tenant/admit`, 11 cases, 19.3 seconds alone and 45.8 inside the full
-run), `fact-offline-restore-macos-tenant-bind-all` (`macos/tenant/bind-all`, 12
+in `tests/meson.build` record the suites on one Apple M2 Max:
+`fact-offline-restore-macos-tenant-admit` (`macos/tenant/admit`, 12 cases, 21.8
+seconds alone and 60.5 inside the full run),
+`fact-offline-restore-macos-tenant-bind-all` (`macos/tenant/bind-all`, 12
 cases, 18.8 and 46.3) and `fact-offline-restore-daemon-macos-tenant-commit` (5
 HTTP cases, 51.0 and 141.0); `fact-offline-restore-tenant-old-binding` and
 `fact-offline-restore-tenant-bound-abort` run on macOS too since U6-12. On the
@@ -2678,9 +2679,10 @@ Current limits of the macOS tenant commit path:
   catch it; E_HTTP_NO_APPLE (`http.c`) and the
   bind-all rules still look only at `__APPLE__`.
 - C2 removed the admission after a store restart from the `macos/tenant/bind`
-  restart and lost-response modes, and `macos/tenant/admit` binds both graphs
-  with no store reopen between the binds, so no macOS case admits after such a
-  reopen (C2-7).
+  restart and lost-response modes. `macos/tenant/admit/reopen` reopens the
+  policy store after each of the two binds and then admits on the reopened
+  store; no macOS case admits after a restart in the middle of a bind or after
+  a lost bind response.
 - `resume-one/lost-response` stops one step after the lost response (N3).
 - No Linux test covers the C3b change on Linux: a retried tenant v8 resume
   there now answers 200 `committed` with `publication_eligible` false where it
