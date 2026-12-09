@@ -3295,6 +3295,8 @@ For direct mutual TLS, specify `remote_data_client_ca` (or
 Use `remote_human_mode=tls`, a dedicated data endpoint and server certificate
 and key, and omit `remote_human_listen`. The daemon requires a valid client
 certificate at the TLS handshake, and the data credential is still required.
+When the client certificate includes an Extended Key Usage extension, it must
+list TLS client authentication (`clientAuth`).
 Use a TLS client that can present a certificate and key. The loopback HTTP
 listener remains available for administration. With both a human HTTPS
 listener and mTLS data access, use separate daemon listeners behind a proxy
