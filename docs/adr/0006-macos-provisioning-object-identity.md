@@ -2662,16 +2662,17 @@ in `tests/meson.build` record the suites on one Apple M2 Max:
 seconds alone and 74.0 inside the full run),
 `fact-offline-restore-macos-tenant-bind-all` (`macos/tenant/bind-all`, 12
 cases, 18.8 and 46.3), `fact-offline-restore-daemon-macos-tenant-commit` (5
-HTTP cases, 51.0 and 141.0) and `fact-offline-restore-daemon-tenant-v8` (1
-HTTP case, on Linux too, 10.3 and 33.5);
+HTTP cases, 49.8 alone since #1595 and 206.6 in one full run) and
+`fact-offline-restore-daemon-tenant-v8` (2 HTTP cases, on Linux too, 20.4 and
+69.2);
 `fact-offline-restore-tenant-old-binding` and
 `fact-offline-restore-tenant-bound-abort` run on macOS too since U6-12. On the
 C3b tree a solo full local run passed 403 tests, failed none and skipped 4;
-inside it the HTTP suite took 140.06 seconds and the guard self-test 132.65,
-each against a 300-second timeout, and
-`fact-offline-restore-tenant-old-binding` 107.28 against 180. The self-test's
-121.5 seconds alone there are not in its `tests/meson.build` comment, which
-carries 120.0.
+inside it the HTTP suite took 140.06 seconds (206.6 in a full run on the
+#1595 tree) and the guard self-test 132.65, each against a 300-second
+timeout, and `fact-offline-restore-tenant-old-binding` 107.28 against 180.
+The self-test's 121.5 seconds alone there are not in its `tests/meson.build`
+comment, which carries 120.0.
 
 Current limits of the macOS tenant commit path:
 
@@ -2706,17 +2707,22 @@ Current limits of the macOS tenant commit path:
 - The C3b change (a retried tenant v8 resume answers 200 `committed` with
   `publication_eligible` false where it answered 404) is covered on Linux and
   macOS by `daemon-tenant-v8/refused-retry` (suite
-  `fact-offline-restore-daemon-tenant-v8`, 10.3 seconds alone and 33.5 inside
-  the full run on one Apple M2 Max), which walks a tenant restore past COMMIT
-  over HTTP with no revision taken from the macOS walk table, refuses the
-  promoting resume once at `tenant-v8-before-unseal`, and retries at the
+  `fact-offline-restore-daemon-tenant-v8`), which walks a tenant restore past
+  COMMIT over HTTP with no revision taken from the macOS walk table, refuses
+  the promoting resume once at `tenant-v8-before-unseal`, and retries at the
   journal's revision after the refusal. It uses only the platform-neutral part
   of the daemon commit fixture and reads no macOS provisioning evidence. The
   Linux result is known only from CI, where the suite must report `ok`, not
   `SKIP`.
-- No HTTP case retries a v8 resume whose proof refuses again; by the handler's
-  code that retry answers 403 for a `WYRELOG_E_POLICY`, or 404 for a proof's
-  `WYRELOG_E_NOT_FOUND`, with the journal at P.
+- A v8 resume retried while its proof refuses again is covered by
+  `daemon-tenant-v8/refused-again`, on Linux and macOS, which scripts the
+  checkpoint to answer `WYRELOG_E_POLICY`, `WYRELOG_E_NOT_FOUND` and
+  `WYRELOG_E_BUSY` in turn: 403 `restore_refused`, 404 `restore_not_found` and
+  409 `restore_in_progress` (the revision is unmoved, so the handler keeps
+  BUSY), each with the journal byte-identical at P and status `committed` and
+  eligible, then the receipt. A real refusal of the retry is covered on macOS
+  by `promotion-v8-refused`, which retries once more while the stray file is
+  there. The Linux result is known only from CI.
 - `wyctl` prints `next_command=-` and exits `0` for `COMMITTED` whether
   `publication_eligible` is true or false (`fact_restore_next_command` in
   `wyrelog/wyctl/wyctl.c`); the restore runbook and the daemon API tell the
