@@ -61,6 +61,7 @@ def certificates(root, address):
         ('server', f'subjectAltName=IP:{address}\nextendedKeyUsage=serverAuth\n'),
         ('proxy', 'extendedKeyUsage=clientAuth\n'),
         ('other', 'extendedKeyUsage=clientAuth\n'),
+        ('unrestricted', ''),
     ):
         (root / 'extensions').write_text(
             ext + 'basicConstraints=critical,CA:FALSE\n'
@@ -78,6 +79,9 @@ def certificates(root, address):
             '-subj', '/CN=wyrelog-data-fixture',
             '-addext', f'subjectAltName=IP:{address}', '-addext', 'extendedKeyUsage=serverAuth',
             '-keyout', 'self-signed/server.key', '-out', 'self-signed/server.pem')
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+            '-subj', '/CN=Wyrelog untrusted client', '-addext', 'extendedKeyUsage=clientAuth',
+            '-keyout', 'self-signed/client.key', '-out', 'self-signed/client.pem')
 
 
 def request(connection, path, method='GET', *, body=None, headers=None,
@@ -939,7 +943,7 @@ def exercise_data_mtls(daemon, cli, templates, root, certs, address):
                                            source_address=(source, 0) if source else None)
 
     with disposable_daemon(daemon, templates, root, 'tls', args, local_port):
-        for identity in (None, 'server', 'self-signed/server'):
+        for identity in (None, 'server', 'self-signed/client'):
             try:
                 request(connect(identity), '/auth/service-token', 'POST', body=b'{}')
             except (OSError, http.client.HTTPException):
@@ -948,6 +952,7 @@ def exercise_data_mtls(daemon, cli, templates, root, certs, address):
                 raise AssertionError(f'direct mTLS accepted client identity {identity}')
         assert request(connect('proxy'), '/auth/login', 'POST')[0] == 404
         assert request(connect('proxy'), '/auth/service-token', 'POST', body=b'{}')[0] == 400
+        assert request(connect('unrestricted'), '/auth/service-token', 'POST', body=b'{}')[0] == 400
 
         local = Workflow(root, cli, f'http://127.0.0.1:{local_port}', [])
         assert 'remote_data_transport=mtls' in local.run('profile', 'status').stdout

@@ -222,13 +222,143 @@ matches_remote_address (GSocketAddress *local, GSocketAddress *configured)
 }
 
 #if SOUP_CHECK_VERSION(3, 2, 0)
+typedef struct
+{
+  const guint8 *data;
+  gsize length;
+} DerValue;
+
+static gboolean
+der_take (DerValue *input, guint8 tag, DerValue *value)
+{
+  if (input->length < 2 || input->data[0] != tag)
+    return FALSE;
+
+  const guint8 *data = input->data;
+  gsize header = 2;
+  gsize length = data[1];
+  if (length >= 128) {
+    gsize octets = length & 0x7f;
+    if (octets == 0 || octets > sizeof length || octets > input->length - header
+        || data[header] == 0)
+      return FALSE;
+
+    length = 0;
+    for (gsize i = 0; i < octets; i++)
+      length = (length << 8) | data[header++];
+    if (length < 128)
+      return FALSE;
+  }
+  if (length > input->length - header)
+    return FALSE;
+
+  if (value != NULL)
+    *value = (DerValue) { data + header, length };
+  input->data += header + length;
+  input->length -= header + length;
+  return TRUE;
+}
+
+static gboolean
+der_take_optional (DerValue *input, guint8 tag)
+{
+  return input->length == 0 || input->data[0] != tag || der_take (input, tag, NULL);
+}
+
+static gboolean
+der_take_oid (DerValue *input, DerValue *oid)
+{
+  if (!der_take (input, 0x06, oid) || oid->length == 0)
+    return FALSE;
+
+  gboolean component_start = TRUE;
+  for (gsize i = 0; i < oid->length; i++) {
+    if (component_start && oid->data[i] == 0x80)
+      return FALSE;
+    component_start = (oid->data[i] & 0x80) == 0;
+  }
+  return component_start;
+}
+
+static gboolean
+extended_key_usage_allows_client_auth (DerValue encoded)
+{
+  /* id-kp-clientAuth, 1.3.6.1.5.5.7.3.2 */
+  static const guint8 client_auth_oid[] = { 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+  DerValue purposes;
+  if (!der_take (&encoded, 0x30, &purposes) || encoded.length != 0)
+    return FALSE;
+
+  gboolean allows_client_auth = FALSE;
+  while (purposes.length != 0) {
+    DerValue oid;
+    if (!der_take_oid (&purposes, &oid))
+      return FALSE;
+    if (oid.length == sizeof client_auth_oid
+        && memcmp (oid.data, client_auth_oid, sizeof client_auth_oid) == 0)
+      allows_client_auth = TRUE;
+  }
+  return allows_client_auth;
+}
+
+/* GIO verifies the trust chain. Some glib-networking versions do not
+ * enforce extended key usage when authenticating a client. Check the
+ * leaf certificate's EKU extension independently of the TLS backend. */
+static gboolean
+data_certificate_allows_client_auth (GTlsCertificate *peer)
+{
+  /* serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo */
+  static const guint8 tbs_tags[] = { 0x02, 0x30, 0x30, 0x30, 0x30, 0x30 };
+  /* id-ce-extKeyUsage, 2.5.29.37 */
+  static const guint8 extended_key_usage_oid[] = { 0x55, 0x1d, 0x25 };
+  g_autoptr (GByteArray) der = NULL;
+  g_object_get (peer, "certificate", &der, NULL);
+  if (der == NULL)
+    return FALSE;
+
+  DerValue input = { der->data, der->len };
+  DerValue certificate, tbs;
+  if (!der_take (&input, 0x30, &certificate) || input.length != 0
+      || !der_take (&certificate, 0x30, &tbs)
+      || !der_take_optional (&tbs, 0xa0))
+    return FALSE;
+  for (gsize i = 0; i < G_N_ELEMENTS (tbs_tags); i++)
+    if (!der_take (&tbs, tbs_tags[i], NULL))
+      return FALSE;
+  if (!der_take_optional (&tbs, 0x81) || !der_take_optional (&tbs, 0x82))
+    return FALSE;
+  if (tbs.length == 0)
+    return TRUE;
+
+  DerValue wrapper, extensions;
+  if (!der_take (&tbs, 0xa3, &wrapper) || tbs.length != 0
+      || !der_take (&wrapper, 0x30, &extensions) || wrapper.length != 0)
+    return FALSE;
+
+  gboolean saw_extended_key_usage = FALSE;
+  while (extensions.length != 0) {
+    DerValue extension, oid, value;
+    if (!der_take (&extensions, 0x30, &extension) || !der_take_oid (&extension, &oid)
+        || !der_take_optional (&extension, 0x01)
+        || !der_take (&extension, 0x04, &value) || extension.length != 0)
+      return FALSE;
+    if (oid.length == sizeof extended_key_usage_oid
+        && memcmp (oid.data, extended_key_usage_oid, sizeof extended_key_usage_oid) == 0) {
+      if (saw_extended_key_usage || !extended_key_usage_allows_client_auth (value))
+        return FALSE;
+      saw_extended_key_usage = TRUE;
+    }
+  }
+  return TRUE;
+}
+
 static gboolean
 data_accept_certificate (SoupServerMessage *msg, GTlsCertificate *peer,
     GTlsCertificateFlags errors, gpointer unused)
 {
   (void) msg;
   (void) unused;
-  return peer != NULL && errors == 0;
+  return peer != NULL && errors == 0 && data_certificate_allows_client_auth (peer);
 }
 
 static gboolean
@@ -301,7 +431,7 @@ wyl_daemon_http_remote_transport (SoupServer *server,
     if (peer == NULL || soup_server_message_get_tls_peer_certificate_errors (msg) != 0)
       return WYL_REMOTE_INGRESS_NONE;
     if (ingress->data_mtls)
-      return kind;
+      return data_certificate_allows_client_auth (peer) ? kind : WYL_REMOTE_INGRESS_NONE;
     if (ingress->mode != WYL_REMOTE_HUMAN_PROXY_MTLS
         || !g_tls_certificate_is_same (peer, ingress->proxy_identity))
       return WYL_REMOTE_INGRESS_NONE;
