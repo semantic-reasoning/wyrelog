@@ -444,7 +444,13 @@ answers as the receipt does, with `publication_eligible` false. A
 `WYRELOG_E_POLICY` or `WYRELOG_E_BUSY` refusal at bind-all or admission leaves
 the journal short of COMMIT and abortable (see the state table in "Restore
 replacement evidence"); an admission lost response answers `WYRELOG_E_IO` with
-COMMIT durable (`macos/tenant/admit/lost-response`). `macos/tenant/bind-all/*`,
+COMMIT durable (`macos/tenant/admit/lost-response`). A policy generation that
+drifts inside admission answers `WYRELOG_E_POLICY` with the journal
+byte-identical, and a failing admission callback answers `WYRELOG_E_IO` with no
+decision at the bound revision (`macos/tenant/admit/generation-drift` and
+`callback-failure`, the same checkpoint modes the Linux admission case runs,
+through the shared `tenant_commit_generation_read` and
+`tenant_commit_generation_restore`). `macos/tenant/bind-all/*`,
 `macos/tenant/admit/*` and `daemon-macos-tenant-commit/*` in
 `tests/test-fact-offline-backup-source.c` cover the path, the last over HTTP.
 `tests/test-darwin-restore-bind-wiring.py` pins bind-all's gate,
@@ -2649,8 +2655,8 @@ body; E_GRAPH_ADMIT_GATE gained the same 2, which this count omits), 4 under
 each of E_TENANT_BIND_ALL_GATE, E_TENANT_BIND_ALL_SHARED and
 E_TENANT_BIND_ALL_PROVE, and 8 under E_HTTP_TENANT_RESUME_ORDER. The comments
 in `tests/meson.build` record the suites on one Apple M2 Max:
-`fact-offline-restore-macos-tenant-admit` (`macos/tenant/admit`, 12 cases, 21.8
-seconds alone and 60.5 inside the full run),
+`fact-offline-restore-macos-tenant-admit` (`macos/tenant/admit`, 14 cases, 25.5
+seconds alone and 71.0 inside the full run),
 `fact-offline-restore-macos-tenant-bind-all` (`macos/tenant/bind-all`, 12
 cases, 18.8 and 46.3) and `fact-offline-restore-daemon-macos-tenant-commit` (5
 HTTP cases, 51.0 and 141.0); `fact-offline-restore-tenant-old-binding` and
@@ -2713,10 +2719,6 @@ Current limits of the macOS tenant commit path:
   degrades a promoted graph (see "Restore replacement evidence"), but a v8
   proof refused because the absorb's opener found the graph `DEGRADED` would
   persist, and the restore runbook escalates it (C3-crit-2).
-- The Linux admission case runs two checkpoint modes that the macOS admission
-  case does not: generation drift and callback failure
-  (`tests/test-fact-offline-backup-source.c:2117-2170`, which the macOS branch
-  skips with `continue` at :2059). They exercise shared code.
 
 ## Restore replacement evidence
 

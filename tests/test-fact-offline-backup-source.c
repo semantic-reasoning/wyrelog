@@ -1317,6 +1317,45 @@ tenant_commit_generation_drift (gpointer data)
   return drift->fired ? WYRELOG_E_OK : WYRELOG_E_IO;
 }
 
+/* Reads alpha's reconciliation_generation, which the drift above moves. */
+G_GNUC_UNUSED static sqlite3_int64
+tenant_commit_generation_read (BackupFixture *fixture)
+{
+  sqlite3_stmt *query = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db
+        (fixture->policy),
+      "SELECT reconciliation_generation FROM fact_graphs "
+      "WHERE tenant_id='tenant-a' AND graph_id='alpha';", -1, &query, NULL),
+      ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (query), ==, SQLITE_ROW);
+  sqlite3_int64 generation = sqlite3_column_int64 (query, 0);
+  g_assert_cmpint (sqlite3_finalize (query), ==, SQLITE_OK);
+  return generation;
+}
+
+/* Puts alpha's reconciliation_generation back with triggers disabled, as
+ * the drift moved it. */
+G_GNUC_UNUSED static void
+tenant_commit_generation_restore (BackupFixture *fixture,
+    sqlite3_int64 generation)
+{
+  sqlite3 *db = wyl_policy_store_get_db (fixture->policy);
+  gint previous = 0;
+  g_assert_cmpint (sqlite3_db_config (db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0,
+      &previous), ==, SQLITE_OK);
+  sqlite3_stmt *update = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (db,
+      "UPDATE fact_graphs SET reconciliation_generation=?1 "
+      "WHERE tenant_id='tenant-a' AND graph_id='alpha';", -1, &update, NULL),
+      ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_int64 (update, 1, generation), ==,
+      SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (update), ==, SQLITE_DONE);
+  g_assert_cmpint (sqlite3_finalize (update), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_db_config (db, SQLITE_DBCONFIG_ENABLE_TRIGGER,
+      previous, NULL), ==, SQLITE_OK);
+}
+
 static wyrelog_error_t
 tenant_commit_callback_failure (gpointer data)
 {
@@ -2115,16 +2154,8 @@ test_restore_begin_authenticated (void)
           WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
       wyl_fact_offline_restore_journal_clear (&committed);
 #ifdef WYL_TEST_HANDLE_SEAMS
-      sqlite3 *policy_db = wyl_policy_store_get_db (fixture.policy);
-      sqlite3_stmt *generation_query = NULL;
-      g_assert_cmpint (sqlite3_prepare_v2 (policy_db,
-          "SELECT reconciliation_generation FROM fact_graphs "
-          "WHERE tenant_id='tenant-a' AND graph_id='alpha';", -1,
-          &generation_query, NULL), ==, SQLITE_OK);
-      g_assert_cmpint (sqlite3_step (generation_query), ==, SQLITE_ROW);
-      sqlite3_int64 original_generation = sqlite3_column_int64
-            (generation_query, 0);
-      g_assert_cmpint (sqlite3_finalize (generation_query), ==, SQLITE_OK);
+      const sqlite3_int64 original_generation =
+          tenant_commit_generation_read (&fixture);
       TenantCommitPolicyDrift drift = { .fixture = &fixture };
       wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
         (tenant_commit_generation_drift, &drift);
@@ -2136,22 +2167,7 @@ test_restore_begin_authenticated (void)
           NULL);
       g_assert_null (committed.graphs);
       g_assert_true (drift.fired);
-      gint previous_triggers = 0;
-      g_assert_cmpint (sqlite3_db_config (policy_db,
-          SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, &previous_triggers), ==,
-          SQLITE_OK);
-      sqlite3_stmt *restore_generation = NULL;
-      g_assert_cmpint (sqlite3_prepare_v2 (policy_db,
-          "UPDATE fact_graphs SET reconciliation_generation=?1 "
-          "WHERE tenant_id='tenant-a' AND graph_id='alpha';", -1,
-          &restore_generation, NULL), ==, SQLITE_OK);
-      g_assert_cmpint (sqlite3_bind_int64 (restore_generation, 1,
-          original_generation), ==, SQLITE_OK);
-      g_assert_cmpint (sqlite3_step (restore_generation), ==, SQLITE_DONE);
-      g_assert_cmpint (sqlite3_finalize (restore_generation), ==, SQLITE_OK);
-      g_assert_cmpint (sqlite3_db_config (policy_db,
-          SQLITE_DBCONFIG_ENABLE_TRIGGER, previous_triggers, NULL), ==,
-          SQLITE_OK);
+      tenant_commit_generation_restore (&fixture, original_generation);
       g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
             (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
       g_assert_cmpint (committed.decision, ==,
@@ -25714,6 +25730,11 @@ darwin_tenant_admit (BackupFixture *fixture,
  *     the journal at that revision byte-identical
  *   bundle-missing
  *     alpha's bundle file moved away | POLICY | -
+ *   generation-drift
+ *     alpha's reconciliation generation moves at the checkpoint | POLICY |
+ *     -
+ *   callback-failure
+ *     the checkpoint fails | IO | the journal still has no decision at B
  *   cancelled
  *     a cancelled cancellable | CANCELLED | -
  *   missing-evidence, wrong-evidence
@@ -25828,6 +25849,38 @@ test_tenant_admit_macos (gconstpointer data)
     (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
         bound, NULL, WYRELOG_E_POLICY);
     g_assert_cmpint (g_rename (parked, path), ==, 0);
+  } else if (g_str_equal (mode, "generation-drift")) {
+    /* Alpha's reconciliation generation moves after the validation session
+     * opens and before the decision, so the guarded write refuses. */
+    const sqlite3_int64 original = tenant_commit_generation_read (&fixture);
+    TenantCommitPolicyDrift drift = { .fixture = &fixture };
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+      (tenant_commit_generation_drift, &drift);
+    (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
+        bound, NULL, WYRELOG_E_POLICY);
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_true (drift.fired);
+    tenant_commit_generation_restore (&fixture, original);
+  } else if (g_str_equal (mode, "callback-failure")) {
+    /* A failing checkpoint answers IO, which the helper does not compare
+     * with the journal, so the journal is loaded here: no decision, still
+     * at the bound revision. */
+    gboolean fired = FALSE;
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+      (tenant_commit_callback_failure, &fired);
+    (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
+        bound, NULL, WYRELOG_E_IO);
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_true (fired);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpint (journal.decision, ==,
+        WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+    g_assert_cmpuint (journal.revision, ==, bound);
+    wyl_fact_offline_restore_journal_clear (&journal);
   } else if (g_str_equal (mode, "cancelled")) {
     g_autoptr (GCancellable) cancelled = g_cancellable_new ();
     g_cancellable_cancel (cancelled);
@@ -35979,6 +36032,9 @@ main (int argc, char **argv)
     ("/fact-offline-backup-source/macos/tenant/admit/decided",
       "decided", test_tenant_admit_macos);
   g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/admit/generation-drift",
+      "generation-drift", test_tenant_admit_macos);
+  g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/admit/stale",
       "stale", test_tenant_admit_macos);
   g_test_add_data_func
@@ -35987,6 +36043,9 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/admit/bundle-missing",
       "bundle-missing", test_tenant_admit_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/admit/callback-failure",
+      "callback-failure", test_tenant_admit_macos);
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/admit/cancelled",
       "cancelled", test_tenant_admit_macos);
