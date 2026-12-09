@@ -316,6 +316,7 @@
 /fact-offline-backup-source/macos/commit-sync-staged-missing-evidence
 /fact-offline-backup-source/macos/commit-sync-staged-unknown-retry
 /fact-offline-backup-source/macos/commit-sync-staged-wrong-evidence
+/fact-offline-backup-source/macos/tenant/admit/active-drift
 /fact-offline-backup-source/macos/tenant/admit/bundle-missing
 /fact-offline-backup-source/macos/tenant/admit/callback-failure
 /fact-offline-backup-source/macos/tenant/admit/cancelled
