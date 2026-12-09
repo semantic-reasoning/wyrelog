@@ -542,7 +542,9 @@ if get_option('enable_fact_store').allowed() and \
   # end-to-end cases, each a whole two-graph tenant restore driven one
   # resume request per step, skipped elsewhere.  With four cases, 39.5
   # seconds alone and 98.9 inside the full run on one Apple M2 Max; with
-  # five, 51.0 alone and 141.0 inside the full run there.
+  # five, 51.0 alone and 141.0 inside the full run there.  After #1595 added
+  # a retry to promotion-v8-refused, 49.8 alone (the retry costs about
+  # nothing) and 206.6 inside one full run.
   test('fact-offline-restore-daemon-macos-tenant-commit',
     test_offline_backup_source,
     args : ['--tap',
@@ -551,11 +553,12 @@ if get_option('enable_fact_store').allowed() and \
     timeout : 300,
   )
   # The retried tenant v8 resume through the daemon (#1595), on Linux and
-  # macOS: one HTTP case, a whole two-graph tenant restore walked one resume
-  # request per step to a v8 terminal proof refused once, then retried to the
-  # receipt.  10.3 seconds alone and 33.5 inside the full run on one Apple
-  # M2 Max.  Linux is unmeasured here; CI runs it as a named step (ci-pr.yml
-  # and ci-main.yml) and the main run above excludes it.
+  # macOS: two HTTP cases, each a whole two-graph tenant restore walked one
+  # resume request per step to a v8 terminal proof refused once, then retried
+  # to the receipt, the second refusing the retry again first.  20.4
+  # seconds alone and 69.2 inside the full run on one Apple M2 Max.  Linux
+  # is unmeasured here; CI runs it as a named step (ci-pr.yml and
+  # ci-main.yml) and the main run above excludes it.
   test('fact-offline-restore-daemon-tenant-v8', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/daemon-tenant-v8'],
     protocol : 'tap',

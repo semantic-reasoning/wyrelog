@@ -34133,17 +34133,19 @@ daemon_tenant_busy_at_v8 (const gchar *point, gpointer data)
  *     receipt's body, as below; the same body from the receipt
  *   promotion-v8-refused
  *     the resumes to 38; resume at 38 with a stray placed beside zeta's
- *     main after the promotion; abort at 39; the stray removed; resume at
- *     39; status | 403 restore_refused with the journal published (v8) at
- *     39 and COMMIT, which status reads as committed and eligible for
- *     publication; 403 restore_refused; 200 committed at 39, not eligible:
- *     the retry's resume_one runs the v8 proof and terminalizes, and the
- *     handler, which runs the selected-cleanup call only in the request
- *     that promoted, answers with the receipt's body; the same body from
- *     the receipt
+ *     main after the promotion; abort at 39; resume at 39; the stray
+ *     removed; resume at 39; status | 403 restore_refused with the journal
+ *     published (v8) at 39 and COMMIT, which status reads as committed and
+ *     eligible for publication; 403 restore_refused; 403 restore_refused,
+ *     the journal unchanged, the stray being there; 200 committed at 39,
+ *     not eligible: the retry's resume_one runs the v8 proof and
+ *     terminalizes, and the handler, which runs the selected-cleanup call
+ *     only in the request that promoted, answers with the receipt's body;
+ *     the same body from the receipt
  *
  * The retried v8 resume is also covered on Linux and macOS by
- * daemon-tenant-v8/refused-retry (test_restore_daemon_http_tenant_v8),
+ * daemon-tenant-v8/refused-retry and refused-again
+ * (test_restore_daemon_http_tenant_v8),
  * which uses the platform-neutral part of this fixture and none of the
  * macOS provisioning evidence. */
 static void
@@ -34270,6 +34272,10 @@ test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
     daemon_commit_expect (&d, "abort", 39, 403, "restore_refused");
     assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
         published, 39);
+    /* The stray is still there, so the retry's proof refuses again. */
+    daemon_commit_expect (&d, "resume", 39, 403, "restore_refused");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        published, 39);
     darwin_tenant_stray (&d.f.fixture, "zeta", "facts.duckdb.stray", FALSE);
     /* The retry's resume_one runs the v8 proof and terminalizes; the
      * handler answers it from the receipt. */
@@ -34286,12 +34292,14 @@ test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
 
 #if (defined(__linux__) || defined(__APPLE__)) \
   && defined(WYL_TEST_HANDLE_SEAMS)
-/* The v8 terminal proof answers a scripted rc, rc, once, at its
- * "tenant-v8-before-unseal" checkpoint, after the promotion is durable.
- * Other points are not counted. */
+/* The v8 terminal proof answers the scripted rc's in order, one per visit
+ * to its "tenant-v8-before-unseal" checkpoint, after the promotion is
+ * durable, and WYRELOG_E_OK once they are used up.  Other points are not
+ * counted. */
 typedef struct
 {
-  wyrelog_error_t rc;
+  const wyrelog_error_t *script;
+  guint len;
   guint fired;
 } DaemonTenantV8Refuse;
 
@@ -34299,10 +34307,9 @@ static wyrelog_error_t
 daemon_tenant_v8_refuse (const gchar *point, gpointer data)
 {
   DaemonTenantV8Refuse *refuse = data;
-  if (refuse->fired == 0 && g_str_equal (point, "tenant-v8-before-unseal")) {
-    refuse->fired++;
-    return refuse->rc;
-  }
+  if (refuse->fired < refuse->len
+      && g_str_equal (point, "tenant-v8-before-unseal"))
+    return refuse->script[refuse->fired++];
   return WYRELOG_E_OK;
 }
 
@@ -34357,10 +34364,20 @@ daemon_tenant_walk_to_refusal (DaemonCommit *d, guint64 *revision)
  *     published (v8) at P with COMMIT, P one past the refused request's
  *     revision; committed and eligible at P; 200 committed, not eligible,
  *     the receipt's body, as status replays it; the same body again, with
- *     no journal, the receipt at P and both graphs ACTIVE, READY and OPEN */
+ *     no journal, the receipt at P and both graphs ACTIVE, READY and OPEN
+ *   refused-again
+ *     as above, then before the receipt the retry at P is refused again by
+ *     the proof: POLICY | 403 restore_refused; NOT_FOUND | 404
+ *     restore_not_found; BUSY | 409 restore_in_progress, the revision
+ *     being unmoved; each with the journal byte-identical at P, which status
+ *     reads as committed and eligible; then the retries above, the
+ *     checkpoint having answered four times */
 static void
-test_restore_daemon_http_tenant_v8 (void)
+test_restore_daemon_http_tenant_v8 (gconstpointer data)
 {
+  const gchar *mode = data;
+  const gboolean again = g_str_equal (mode, "refused-again");
+  g_assert_true (again || g_str_equal (mode, "refused-retry"));
   DaemonCommit d = { .tenant = TRUE };
   daemon_commit_init (&d);
   guint status = 0;
@@ -34371,7 +34388,12 @@ test_restore_daemon_http_tenant_v8 (void)
   guint64 revision = restore_http_revision (committed);
   g_assert_cmpuint (revision, >, 5);
 
-  DaemonTenantV8Refuse refuse = { .rc = WYRELOG_E_POLICY };
+  const wyrelog_error_t script[] = {
+    WYRELOG_E_POLICY, WYRELOG_E_POLICY, WYRELOG_E_NOT_FOUND, WYRELOG_E_BUSY,
+  };
+  DaemonTenantV8Refuse refuse = {
+    .script = script, .len = again ? G_N_ELEMENTS (script) : 1,
+  };
   wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
     (daemon_tenant_v8_refuse, &refuse);
   g_assert_cmpuint (daemon_tenant_walk_to_refusal (&d, &revision), ==, 403);
@@ -34394,6 +34416,35 @@ test_restore_daemon_http_tenant_v8 (void)
   daemon_commit_expect_state (&d, "status", 0, "committed", promoted);
   daemon_commit_expect (&d, "status", 0, 200,
       "\"publication_eligible\":true");
+
+  if (again) {
+    /* The retry's resume_one runs the proof from the v8 journal, which
+     * the refusals leave as it is. */
+    g_autoptr (GBytes) published = daemon_commit_journal_bytes (&d, promoted);
+    const struct
+    {
+      guint status;
+      const gchar *code;
+    } refusals[] = {
+      { 403, "restore_refused" },
+      { 404, "restore_not_found" },
+      { 409, "restore_in_progress" },
+    };
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (daemon_tenant_v8_refuse, &refuse);
+    for (guint i = 0; i < G_N_ELEMENTS (refusals); i++) {
+      daemon_commit_expect (&d, "resume", promoted, refusals[i].status,
+          refusals[i].code);
+      assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+          published, promoted);
+      daemon_commit_expect_state (&d, "status", 0, "committed", promoted);
+      daemon_commit_expect (&d, "status", 0, 200,
+          "\"publication_eligible\":true");
+    }
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+    g_assert_cmpuint (refuse.fired, ==, G_N_ELEMENTS (script));
+  }
 
   for (guint attempt = 0; attempt < 2; attempt++) {
     g_autofree gchar *resumed = daemon_commit_post (&d, "resume", promoted,
@@ -34434,8 +34485,9 @@ test_restore_daemon_http_tenant_v8 (void)
 }
 #else
 static void
-test_restore_daemon_http_tenant_v8 (void)
+test_restore_daemon_http_tenant_v8 (gconstpointer data)
 {
+  (void) data;
   g_test_skip ("tenant v8 restore over HTTP needs Linux or macOS handle "
       "seams");
 }
@@ -37093,8 +37145,12 @@ main (int argc, char **argv)
     g_test_add_data_func (path, daemon_macos_tenant_commit_modes[i],
         test_restore_daemon_http_tenant_commit_macos);
   }
-  g_test_add_func ("/fact-offline-backup-source/daemon-tenant-v8/refused-retry",
-      test_restore_daemon_http_tenant_v8);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/daemon-tenant-v8/refused-retry",
+      "refused-retry", test_restore_daemon_http_tenant_v8);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/daemon-tenant-v8/refused-again",
+      "refused-again", test_restore_daemon_http_tenant_v8);
   g_test_add_func
     ("/fact-offline-backup-source/restore-daemon-http-graph-lifecycle",
       test_restore_daemon_http_graph_lifecycle);
