@@ -483,6 +483,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/restore-unseal-recovery',
             '-x', '/fact-offline-backup-source/daemon-macos-commit',
             '-x', '/fact-offline-backup-source/daemon-macos-tenant-commit',
+            '-x', '/fact-offline-backup-source/daemon-tenant-v8',
             '-x', '/fact-offline-backup-source/macos/tenant'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
@@ -546,6 +547,17 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/daemon-macos-tenant-commit'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The retried tenant v8 resume through the daemon (#1595), on Linux and
+  # macOS: one HTTP case, a whole two-graph tenant restore walked one resume
+  # request per step to a v8 terminal proof refused once, then retried to the
+  # receipt.  10.3 seconds alone and 33.5 inside the full run on one Apple
+  # M2 Max.  Linux is unmeasured here; CI runs it as a named step (ci-pr.yml
+  # and ci-main.yml) and the main run above excludes it.
+  test('fact-offline-restore-daemon-tenant-v8', test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/daemon-tenant-v8'],
     protocol : 'tap',
     timeout : 300,
   )

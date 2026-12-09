@@ -33353,12 +33353,14 @@ test_graph_commit_admit_macos (gconstpointer data)
 #endif
 }
 
-#ifdef __APPLE__
-/* The macOS daemon commit fixture: the daemon-http session fixture served
- * by a handle, its HTTP server on a thread, a skip-MFA login, and a bundle
- * from which a graph restore of alpha is begun (1) and prepared (3) over
- * HTTP, or with tenant set a tenant restore of both graphs, prepared at
- * 5. */
+#if defined(__linux__) || defined(__APPLE__)
+/* The daemon commit fixture, on Linux and macOS: the daemon-http session
+ * fixture served by a handle, its HTTP server on a thread, a skip-MFA
+ * login, and a bundle from which a graph restore of alpha is begun (1) and
+ * prepared (3) over HTTP, or with tenant set a tenant restore of both
+ * graphs, prepared at 5.  The graph-only helpers after
+ * daemon_commit_clear read macOS provisioning evidence and are macOS
+ * only. */
 typedef struct
 {
   gboolean tenant;
@@ -33437,6 +33439,7 @@ daemon_commit_expect_state (DaemonCommit *d, const gchar *operation,
   g_assert_cmpuint (restore_http_revision (response), ==, expected_revision);
 }
 
+#ifdef __APPLE__
 /* The request with its response read and discarded. */
 static void
 daemon_commit_drop (DaemonCommit *d, const gchar *operation,
@@ -33450,6 +33453,7 @@ daemon_commit_drop (DaemonCommit *d, const gchar *operation,
   g_assert_true (restore_http_post_and_drop_response (d->base_url, d->token,
       operation, body, NULL, NULL));
 }
+#endif
 
 static GBytes *
 daemon_commit_journal_bytes (DaemonCommit *d, guint64 expected_revision)
@@ -33563,9 +33567,11 @@ daemon_commit_init (DaemonCommit *d)
   d->digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256, manifest_data,
           manifest_length);
   d->zeta_before = capture_dry_run_graph_namespace (&d->f.fixture, "zeta");
+#ifdef __APPLE__
   g_autofree gchar *alpha_main = graph_file_path (&d->f.fixture, "alpha",
           "facts.duckdb");
   d->alpha_main_before = darwin_file_identity (alpha_main);
+#endif
   d->session = soup_session_new ();
 
   const guint64 prepared = d->tenant ? 5 : 3;
@@ -33602,6 +33608,7 @@ daemon_commit_clear (DaemonCommit *d)
   session_fixture_clear (&d->f);
 }
 
+#ifdef __APPLE__
 /* alpha's runtime entry in the daemon's handle. */
 static void
 daemon_commit_runtime_status (DaemonCommit *d,
@@ -33742,6 +33749,7 @@ daemon_commit_assert_completed (DaemonCommit *d, const gchar *replacement)
   assert_dry_run_graph_namespace_unchanged (&d->f.fixture, "zeta",
       d->zeta_before);
 }
+#endif
 #endif
 
 #ifndef G_OS_WIN32
@@ -34134,9 +34142,10 @@ daemon_tenant_busy_at_v8 (const gchar *point, gpointer data)
  *     that promoted, answers with the receipt's body; the same body from
  *     the receipt
  *
- * The retried v8 resume shares the handler with Linux, but no Linux HTTP
- * case covers it: this fixture (DaemonCommit) is macOS-only, and no Linux
- * HTTP test walks a tenant restore past COMMIT. */
+ * The retried v8 resume is also covered on Linux and macOS by
+ * daemon-tenant-v8/refused-retry (test_restore_daemon_http_tenant_v8),
+ * which uses the platform-neutral part of this fixture and none of the
+ * macOS provisioning evidence. */
 static void
 test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
 {
@@ -34274,6 +34283,163 @@ test_restore_daemon_http_tenant_commit_macos (gconstpointer data)
   daemon_commit_clear (&d);
 #endif
 }
+
+#if (defined(__linux__) || defined(__APPLE__)) \
+  && defined(WYL_TEST_HANDLE_SEAMS)
+/* The v8 terminal proof answers a scripted rc, rc, once, at its
+ * "tenant-v8-before-unseal" checkpoint, after the promotion is durable.
+ * Other points are not counted. */
+typedef struct
+{
+  wyrelog_error_t rc;
+  guint fired;
+} DaemonTenantV8Refuse;
+
+static wyrelog_error_t
+daemon_tenant_v8_refuse (const gchar *point, gpointer data)
+{
+  DaemonTenantV8Refuse *refuse = data;
+  if (refuse->fired == 0 && g_str_equal (point, "tenant-v8-before-unseal")) {
+    refuse->fired++;
+    return refuse->rc;
+  }
+  return WYRELOG_E_OK;
+}
+
+/* The most resume requests a walk to the promotion may send. */
+#define DAEMON_TENANT_V8_WALK_CAP 64
+
+/* Resume requests at *revision, each next request sent at the revision the
+ * last 200 committing answered (which need not advance), until one is not
+ * answered 200.  Returns that answer's status and, in *revision, the
+ * revision it was sent at; a 403 must be restore_refused.  The walk fails
+ * with the revisions it saw if a 200 is not committing or the cap, which
+ * also bounds a walk that never advances, is reached. */
+static guint
+daemon_tenant_walk_to_refusal (DaemonCommit *d, guint64 *revision)
+{
+  g_autoptr (GString) trail = g_string_new (NULL);
+  for (guint requests = 0; requests < DAEMON_TENANT_V8_WALK_CAP;
+      requests++) {
+    guint status = 0;
+    g_autofree gchar *response = daemon_commit_post (d, "resume", *revision,
+            &status);
+    g_string_append_printf (trail, " %" G_GUINT64_FORMAT "=%u", *revision,
+        status);
+    if (status != 200) {
+      g_test_message ("walk refused at %" G_GUINT64_FORMAT ":%s: %s",
+          *revision, trail->str, response);
+      if (status == 403)
+        g_assert_nonnull (strstr (response, "restore_refused"));
+      return status;
+    }
+    if (strstr (response, "\"state\":\"committing\"") == NULL) {
+      g_test_message ("walk left committing:%s: %s", trail->str, response);
+      g_assert_not_reached ();
+    }
+    *revision = restore_http_revision (response);
+  }
+  g_test_message ("walk reached its cap:%s", trail->str);
+  g_assert_not_reached ();
+}
+
+/* A tenant restore of alpha and zeta committed through the daemon's HTTP
+ * routes, on Linux and macOS (#1595).  The promoting resume answers 403
+ * once from the v8 terminal proof, after the promotion moved the journal
+ * to P; its retry at P answers 200 from the receipt as not eligible for
+ * publication, as status then does.  No revision of the walk is assumed
+ * but the journal's own.
+ *
+ *   refused-retry
+ *     commit at 5; resume at each answered revision until the promotion;
+ *     status; resume at P; resume at P | 200 committing; 403
+ *     restore_refused from the checkpoint, fired once, with the journal
+ *     published (v8) at P with COMMIT, P one past the refused request's
+ *     revision; committed and eligible at P; 200 committed, not eligible,
+ *     the receipt's body, as status replays it; the same body again, with
+ *     no journal, the receipt at P and both graphs ACTIVE, READY and OPEN */
+static void
+test_restore_daemon_http_tenant_v8 (void)
+{
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  guint status = 0;
+  g_autofree gchar *committed = daemon_commit_post (&d, "commit", 5,
+          &status);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (committed, "\"state\":\"committing\""));
+  guint64 revision = restore_http_revision (committed);
+  g_assert_cmpuint (revision, >, 5);
+
+  DaemonTenantV8Refuse refuse = { .rc = WYRELOG_E_POLICY };
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (daemon_tenant_v8_refuse, &refuse);
+  g_assert_cmpuint (daemon_tenant_walk_to_refusal (&d, &revision), ==, 403);
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (NULL, NULL);
+  g_assert_cmpuint (refuse.fired, ==, 1);
+
+  /* The promotion moved the journal one past the request that carried it;
+   * the retry is sent at the journal's revision, not the request's. */
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.version, ==,
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION);
+  g_assert_cmpint (journal.decision, ==,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT);
+  const guint64 promoted = journal.revision;
+  g_assert_cmpuint (promoted, ==, revision + 1);
+
+  daemon_commit_expect_state (&d, "status", 0, "committed", promoted);
+  daemon_commit_expect (&d, "status", 0, 200,
+      "\"publication_eligible\":true");
+
+  for (guint attempt = 0; attempt < 2; attempt++) {
+    g_autofree gchar *resumed = daemon_commit_post (&d, "resume", promoted,
+            &status);
+    if (status != 200)
+      g_test_message ("resume at %" G_GUINT64_FORMAT " returned HTTP %u: %s",
+          promoted, status, resumed);
+    g_assert_cmpuint (status, ==, 200);
+    g_autofree gchar *replayed = daemon_commit_post (&d, "status", 0,
+            &status);
+    g_assert_cmpuint (status, ==, 200);
+    g_assert_cmpstr (resumed, ==, replayed);
+    g_assert_nonnull (strstr (resumed, "\"state\":\"committed\""));
+    g_assert_nonnull (strstr (resumed, "\"publication_eligible\":false"));
+    g_assert_cmpuint (restore_http_revision (resumed), ==, promoted);
+  }
+
+  g_auto (WylFactOfflineRestoreJournal) gone = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+      daemon_commit_operation, &gone), ==, WYRELOG_E_NOT_FOUND);
+  WylPolicyOfflineRestoreReceipt *receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (d.policy,
+      daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
+  g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+  g_assert_cmpuint (receipt->final_revision, ==, promoted);
+  g_assert_cmpuint (receipt->graph_count, ==, 2);
+  wyl_policy_offline_restore_receipt_free (receipt);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (d.policy,
+            graphs[i]);
+    g_assert_cmpint (authority->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+    wyl_policy_graph_authority_record_free (authority);
+    tenant_v8_assert_runtime (d.runtime, graphs[i], TRUE);
+  }
+  daemon_commit_clear (&d);
+}
+#else
+static void
+test_restore_daemon_http_tenant_v8 (void)
+{
+  g_test_skip ("tenant v8 restore over HTTP needs Linux or macOS handle "
+      "seams");
+}
+#endif
 #endif
 
 /* After the stage sync, RETAIN moves the evidenced old main to the
@@ -36927,6 +37093,8 @@ main (int argc, char **argv)
     g_test_add_data_func (path, daemon_macos_tenant_commit_modes[i],
         test_restore_daemon_http_tenant_commit_macos);
   }
+  g_test_add_func ("/fact-offline-backup-source/daemon-tenant-v8/refused-retry",
+      test_restore_daemon_http_tenant_v8);
   g_test_add_func
     ("/fact-offline-backup-source/restore-daemon-http-graph-lifecycle",
       test_restore_daemon_http_graph_lifecycle);
