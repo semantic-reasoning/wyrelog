@@ -860,7 +860,7 @@ if get_option('enable_fact_store').allowed() and \
   # The macOS tenant commit admission (#1303 U6-12), one child component of
   # the first suite above, which excludes it: each case binds a two-graph
   # tenant restore graph by graph and admits it, replaying both graphs.
-  # 12 cases: 21.8 seconds alone and 60.5 inside the full run on one
+  # 14 cases: 25.5 seconds alone and 71.0 inside the full run on one
   # Apple M2 Max; the macos-latest CI runner has not measured it yet.
   test('fact-offline-restore-macos-tenant-admit',
     test_offline_backup_source,
