@@ -450,7 +450,9 @@ byte-identical, and a failing admission callback answers `WYRELOG_E_IO` with no
 decision at the bound revision (`macos/tenant/admit/generation-drift` and
 `callback-failure`, the same checkpoint modes the Linux admission case runs,
 through the shared `tenant_commit_generation_read` and
-`tenant_commit_generation_restore`). `macos/tenant/bind-all/*`,
+`tenant_commit_generation_restore`). An `ACTIVE` operation replaced in SQL at
+that checkpoint answers `WYRELOG_E_POLICY` as well
+(`macos/tenant/admit/active-drift`). `macos/tenant/bind-all/*`,
 `macos/tenant/admit/*` and `daemon-macos-tenant-commit/*` in
 `tests/test-fact-offline-backup-source.c` cover the path, the last over HTTP.
 `tests/test-darwin-restore-bind-wiring.py` pins bind-all's gate,
@@ -2655,8 +2657,8 @@ body; E_GRAPH_ADMIT_GATE gained the same 2, which this count omits), 4 under
 each of E_TENANT_BIND_ALL_GATE, E_TENANT_BIND_ALL_SHARED and
 E_TENANT_BIND_ALL_PROVE, and 8 under E_HTTP_TENANT_RESUME_ORDER. The comments
 in `tests/meson.build` record the suites on one Apple M2 Max:
-`fact-offline-restore-macos-tenant-admit` (`macos/tenant/admit`, 14 cases, 25.5
-seconds alone and 71.0 inside the full run),
+`fact-offline-restore-macos-tenant-admit` (`macos/tenant/admit`, 15 cases, 26.9
+seconds alone and 74.0 inside the full run),
 `fact-offline-restore-macos-tenant-bind-all` (`macos/tenant/bind-all`, 12
 cases, 18.8 and 46.3) and `fact-offline-restore-daemon-macos-tenant-commit` (5
 HTTP cases, 51.0 and 141.0); `fact-offline-restore-tenant-old-binding` and
@@ -2675,8 +2677,16 @@ Current limits of the macOS tenant commit path:
   restore runbook documents the retry path and escalation.
 - A graph re-provisioned under another operation with valid evidence between
   the bind and admission is refused only by the store decide's pin of the bound
-  operation (`p.op_uuid=?8 AND p.phase='active'`,
-  `wyrelog/policy/store.c:43213`); no case on macOS or Linux reaches it (C2-1).
+  operation (`p.op_uuid=?8 AND p.phase='active'`, in the tenant admission's
+  decide in `wyrelog/policy/store.c`). The cases replace alpha's `ACTIVE`
+  provisioning operation in SQL at the admission checkpoint, with triggers off,
+  after the validation session has opened every graph; they do not re-provision
+  and the macOS evidence is not re-minted for the new operation, which cannot
+  be done while the graph is claimed. They refuse with `WYRELOG_E_POLICY`
+  through the pin alone and are `macos/tenant/admit/active-drift` and, on
+  Linux, the active-drift block of `test_restore_begin_authenticated` (CI log
+  message "tenant admission active-drift refused"); a real re-provisioning
+  between bind and admission is untested (C2-1).
 - E_TENANT_ADMIT_GATE and E_GRAPH_ADMIT_GATE reject any mention of
   `__APPLE__`, `__MACH__` or `TARGET_OS_*` in the body and any `__linux__`
   conditional. A project macro (for example `#ifdef WYL_SOMETHING_DARWIN`),

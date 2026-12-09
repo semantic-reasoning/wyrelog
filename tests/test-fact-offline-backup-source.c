@@ -1356,6 +1356,68 @@ tenant_commit_generation_restore (BackupFixture *fixture,
       previous, NULL), ==, SQLITE_OK);
 }
 
+/* A valid v7 operation UUID no real provisioning uses. */
+#define TENANT_COMMIT_FOREIGN_OPERATION "01900000-0000-7000-8000-000000000001"
+
+/* Moves alpha's ACTIVE provisioning record to operation TO with triggers
+ * disabled, and returns the operation it held.  The stage basename follows
+ * the operation by its CHECK, so both columns move together. */
+static gchar *
+tenant_commit_active_move (BackupFixture *fixture, const gchar *to)
+{
+  sqlite3 *db = wyl_policy_store_get_db (fixture->policy);
+  gint previous = 0;
+  if (sqlite3_db_config (db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0,
+      &previous) != SQLITE_OK)
+    return NULL;
+  gchar *from = NULL;
+  sqlite3_stmt *query = NULL;
+  if (sqlite3_prepare_v2 (db,
+      "SELECT op_uuid FROM fact_graph_provisioning WHERE "
+      "tenant_id='tenant-a' AND graph_id='alpha' AND phase='active';", -1,
+      &query, NULL) == SQLITE_OK && sqlite3_step (query) == SQLITE_ROW)
+    from = g_strdup ((const gchar *) sqlite3_column_text (query, 0));
+  sqlite3_finalize (query);
+  sqlite3_stmt *update = NULL;
+  gboolean moved = from != NULL && sqlite3_prepare_v2 (db,
+          "UPDATE fact_graph_provisioning SET op_uuid=?1, "
+          "stage_basename='provision-' || ?1 || '.sqlite' WHERE "
+          "tenant_id='tenant-a' AND graph_id='alpha' AND phase='active';", -1,
+          &update, NULL) == SQLITE_OK
+      && sqlite3_bind_text (update, 1, to, -1, SQLITE_STATIC) == SQLITE_OK
+      && sqlite3_step (update) == SQLITE_DONE;
+  sqlite3_finalize (update);
+  if (sqlite3_db_config (db, SQLITE_DBCONFIG_ENABLE_TRIGGER, previous,
+      NULL) != SQLITE_OK || !moved)
+    g_clear_pointer (&from, g_free);
+  return from;
+}
+
+typedef struct
+{
+  BackupFixture *fixture;
+  gchar *original;
+} TenantCommitActiveDrift;
+
+G_GNUC_UNUSED static wyrelog_error_t
+tenant_commit_active_drift (gpointer data)
+{
+  TenantCommitActiveDrift *drift = data;
+  drift->original = tenant_commit_active_move (drift->fixture,
+          TENANT_COMMIT_FOREIGN_OPERATION);
+  return drift->original != NULL ? WYRELOG_E_OK : WYRELOG_E_IO;
+}
+
+/* Puts alpha's ACTIVE record back on the operation the drift replaced. */
+G_GNUC_UNUSED static void
+tenant_commit_active_restore (TenantCommitActiveDrift *drift)
+{
+  g_autofree gchar *foreign = tenant_commit_active_move (drift->fixture,
+          drift->original);
+  g_assert_cmpstr (foreign, ==, TENANT_COMMIT_FOREIGN_OPERATION);
+  g_clear_pointer (&drift->original, g_free);
+}
+
 static wyrelog_error_t
 tenant_commit_callback_failure (gpointer data)
 {
@@ -2173,6 +2235,24 @@ test_restore_begin_authenticated (void)
       g_assert_cmpint (committed.decision, ==,
           WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
       wyl_fact_offline_restore_journal_clear (&committed);
+      TenantCommitActiveDrift active_drift = { .fixture = &fixture };
+      wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+        (tenant_commit_active_drift, &active_drift);
+      g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_admit_run
+            (fixture.policy, fixture.root, fixture.runtime, scheduler, bundle,
+          operation, decision_revision, 0, NULL, &committed), ==,
+          WYRELOG_E_POLICY);
+      wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
+          NULL);
+      g_assert_null (committed.graphs);
+      g_assert_nonnull (active_drift.original);
+      tenant_commit_active_restore (&active_drift);
+      g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+            (fixture.policy, operation, &committed), ==, WYRELOG_E_OK);
+      g_assert_cmpint (committed.decision, ==,
+          WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+      wyl_fact_offline_restore_journal_clear (&committed);
+      g_test_message ("tenant admission active-drift refused");
       gboolean callback_failure_fired = FALSE;
       wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
         (tenant_commit_callback_failure, &callback_failure_fired);
@@ -25730,6 +25810,9 @@ darwin_tenant_admit (BackupFixture *fixture,
  *     the journal at that revision byte-identical
  *   bundle-missing
  *     alpha's bundle file moved away | POLICY | -
+ *   active-drift
+ *     alpha's ACTIVE operation is replaced in SQL at the checkpoint |
+ *     POLICY | -
  *   generation-drift
  *     alpha's reconciliation generation moves at the checkpoint | POLICY |
  *     -
@@ -25849,6 +25932,20 @@ test_tenant_admit_macos (gconstpointer data)
     (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
         bound, NULL, WYRELOG_E_POLICY);
     g_assert_cmpint (g_rename (parked, path), ==, 0);
+  } else if (g_str_equal (mode, "active-drift")) {
+    /* Alpha's ACTIVE provisioning operation is replaced in SQL after the
+     * validation session opens and before the decision, so only the
+     * decision's operation pin refuses.  The macOS evidence is not
+     * re-minted for the foreign operation. */
+    TenantCommitActiveDrift drift = { .fixture = &fixture };
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+      (tenant_commit_active_drift, &drift);
+    (void) darwin_tenant_admit (&fixture, scheduler, bundle, operation,
+        bound, NULL, WYRELOG_E_POLICY);
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_nonnull (drift.original);
+    tenant_commit_active_restore (&drift);
   } else if (g_str_equal (mode, "generation-drift")) {
     /* Alpha's reconciliation generation moves after the validation session
      * opens and before the decision, so the guarded write refuses. */
@@ -36028,6 +36125,9 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/resume-one/mixed/retain-dir",
       "mixed/retain-dir", test_tenant_resume_one_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/admit/active-drift",
+      "active-drift", test_tenant_admit_macos);
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/admit/decided",
       "decided", test_tenant_admit_macos);
