@@ -206,10 +206,15 @@ unchanged. Repeat `resume` with each returned revision. The restore has
 finished only when the answer, or `status`, reports `COMMITTED` with
 `publication_eligible: false`: that is the terminal receipt. `COMMITTED`
 with `publication_eligible: true` is a live journal that is promoted but
-not finished; run `resume` again. `wyctl` prints `next_command=-` and
-exits `0` for both, so check `publication_eligible` rather than
-`next_command` or the exit code. A `resume` of an operation that has
-already finished answers `200` and replays its terminal receipt.
+not finished; run `resume` again. For the live tenant journal `wyctl` prints
+`next_command` as `resume` with `--revision` set to the journal revision and
+exits `8` (in progress). For the terminal receipt it prints `next_command=-`
+and exits `0`. A graph restore's `COMMITTED` answer is final even with
+`publication_eligible: true`, so it keeps `next_command=-` and exit `0`. If
+that `resume` is refused again with `403 restore_refused` (a persistent v8
+refusal, #1594), the command exits `4`: do not loop on it; the escalation
+below applies. A `resume` of an operation that has already finished answers
+`200` and replays its terminal receipt.
 
 ### macOS tenant restores after COMMIT
 

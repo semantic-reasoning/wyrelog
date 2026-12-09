@@ -4372,6 +4372,19 @@ fact_restore_append_execution_placeholders (GString *command)
   }
 }
 
+/* A tenant journal that answers COMMITTED with publication_eligible true is
+ * promoted but not finished (#1595): the operator must resume it.  The
+ * terminal receipt is not eligible, and a graph's COMMITTED is final even
+ * when eligible, so the scope check excludes it. */
+static gboolean
+fact_restore_is_live_promoted (const WylClientFactRestoreRequest *request,
+    const WylClientFactRestoreResult *result)
+{
+  return request->scope == WYL_CLIENT_FACT_RESTORE_SCOPE_TENANT
+         && result->state == WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED
+         && result->publication_eligible;
+}
+
 static gchar *
 fact_restore_next_command (const gchar *operation,
     const WylClientFactRestoreRequest *request,
@@ -4413,8 +4426,11 @@ fact_restore_next_command (const gchar *operation,
         verb = "resume"; revision = TRUE; break;
       case WYL_CLIENT_FACT_RESTORE_STATE_ABORTING:
         verb = "abort"; revision = TRUE; confirm = TRUE; break;
-      case WYL_CLIENT_FACT_RESTORE_STATE_ACTIVE:
       case WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED:
+        if (!fact_restore_is_live_promoted (request, result))
+          return g_strdup ("-");
+        verb = "resume"; revision = TRUE; break;
+      case WYL_CLIENT_FACT_RESTORE_STATE_ACTIVE:
       case WYL_CLIENT_FACT_RESTORE_STATE_ABORTED:
         return g_strdup ("-");
       case WYL_CLIENT_FACT_RESTORE_STATE_UNKNOWN:
@@ -4714,6 +4730,8 @@ run_fact_restore (const WyctlOptions *global_opts, const gchar *operation,
     fact_restore_print_result (operation, &request, &result, opts.format,
         rc == WYRELOG_E_OK, retry_begin);
   int exit_rc = fact_restore_exit (client, rc, result.outcome, mutation);
+  if (exit_rc == 0 && fact_restore_is_live_promoted (&request, &result))
+    exit_rc = 8;
   wyl_client_fact_restore_result_clear (&result);
   return exit_rc;
 }

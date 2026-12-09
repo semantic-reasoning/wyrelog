@@ -2723,10 +2723,13 @@ Current limits of the macOS tenant commit path:
   eligible, then the receipt. A real refusal of the retry is covered on macOS
   by `promotion-v8-refused`, which retries once more while the stray file is
   there. The Linux result is known only from CI.
-- `wyctl` prints `next_command=-` and exits `0` for `COMMITTED` whether
-  `publication_eligible` is true or false (`fact_restore_next_command` in
-  `wyrelog/wyctl/wyctl.c`); the restore runbook and the daemon API tell the
-  operator to read `publication_eligible` (C3-N1).
+- For a tenant restore `wyctl` prints `next_command` as `resume --revision N`
+  and exits `8` when a `status` or the promoting `resume` answers `COMMITTED`
+  with `publication_eligible` true (#1595; `fact_restore_is_live_promoted` in
+  `wyrelog/wyctl/wyctl.c`). The terminal receipt and any graph-scope `COMMITTED`
+  keep `next_command=-` and exit `0`. Only `wyctl` changed: the client library
+  still returns outcome `COMPLETE` for the live state, so other client callers
+  must read `publication_eligible` (C3-N1). A resume refused again exits `4`.
 - Request cost is measured only for two graphs with 2.8 MiB stages: 1.04
   seconds for the tenant commit, which hashes every stage once per graph plus
   once and replays each graph, and 0.26 seconds for the promoting resume. The

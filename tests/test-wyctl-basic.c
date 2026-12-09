@@ -5516,6 +5516,77 @@ run_fake_daemon_case (guint status, const gchar *body, const gchar *daemon_url,
   "\"state\":\"replay_failed\",\"queryable\":false," \
   "\"engine_generation\":0,\"last_error_class\":\"replay_failed\"}]}"
 
+/* #1595: a live tenant restore journal that status reports as COMMITTED
+ * with publication_eligible true is promoted but not finished.  wyctl
+ * suggests resume at its revision and exits 8 (in progress).  The terminal
+ * receipt and a graph-scope answer keep next_command "-" and exit 0.  The
+ * request scope and graph must match the body or the client refuses it. */
+static void
+run_restore_status_case (const gchar *scope, const gchar *graph,
+    const gchar *body, FactForgetRun *run)
+{
+  const gchar *const tenant_args[] = {
+    "fact", "restore", "status", "--scope", scope, "--tenant", "t",
+    "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057", "--format", "json",
+    "--access-token-file", "@TOKEN@", "--guard-timestamp", "1",
+    "--guard-loc-class", "trusted", "--guard-risk", "0", NULL,
+  };
+  const gchar *const graph_args[] = {
+    "fact", "restore", "status", "--scope", scope, "--tenant", "t",
+    "--graph", graph, "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057",
+    "--format", "json", "--access-token-file", "@TOKEN@",
+    "--guard-timestamp", "1", "--guard-loc-class", "trusted",
+    "--guard-risk", "0", NULL,
+  };
+  run_fake_daemon_case (200, body, NULL,
+      graph != NULL ? graph_args : tenant_args, FALSE, run);
+}
+
+static void
+test_fact_restore_status_live_promoted (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_status_case ("tenant", NULL,
+      "{\"scope\":\"tenant\",\"tenant_id\":\"t\",\"graph_id\":null,"
+      "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
+      "\"revision\":39,\"graph_count\":2,\"publication_eligible\":true,"
+      "\"state\":\"committed\",\"failure_code\":null}", &run);
+  assert_fact_forget_exit (&run, 8);
+  g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED\""));
+  g_assert_nonnull (strstr (run.out, "\"publication_eligible\":true"));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"wyctl "));
+  g_assert_nonnull (strstr (run.out, " fact restore resume --scope tenant "));
+  g_assert_nonnull (strstr (run.out, " --revision 39"));
+}
+
+static void
+test_fact_restore_status_tenant_receipt (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_status_case ("tenant", NULL,
+      "{\"scope\":\"tenant\",\"tenant_id\":\"t\",\"graph_id\":null,"
+      "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
+      "\"revision\":40,\"graph_count\":2,\"publication_eligible\":false,"
+      "\"state\":\"committed\",\"failure_code\":null}", &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_nonnull (strstr (run.out, "\"publication_eligible\":false"));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
+static void
+test_fact_restore_status_graph_committed (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_status_case ("graph", "g",
+      "{\"scope\":\"graph\",\"tenant_id\":\"t\",\"graph_id\":\"g\","
+      "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
+      "\"revision\":7,\"graph_count\":1,\"publication_eligible\":true,"
+      "\"state\":\"committed\",\"failure_code\":null}", &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED\""));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
 static void
 test_fact_status_anonymous (void)
 {
@@ -8342,6 +8413,12 @@ main (int argc, char **argv)
   g_test_add_func ("/wyctl/fact-put-gsettings-supplies-daemon-url",
       test_fact_put_gsettings_supplies_daemon_url);
   g_test_add_func ("/wyctl/fact-forget-success", test_fact_forget_success);
+  g_test_add_func ("/wyctl/fact-restore-status-live-promoted",
+      test_fact_restore_status_live_promoted);
+  g_test_add_func ("/wyctl/fact-restore-status-tenant-receipt",
+      test_fact_restore_status_tenant_receipt);
+  g_test_add_func ("/wyctl/fact-restore-status-graph-committed",
+      test_fact_restore_status_graph_committed);
   g_test_add_func ("/wyctl/fact-forget-audit-failed",
       test_fact_forget_audit_failed);
   g_test_add_func ("/wyctl/fact-forget-audit-failed-bare",

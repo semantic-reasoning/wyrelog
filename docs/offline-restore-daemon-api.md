@@ -135,8 +135,11 @@ step leaves unchanged, so repeat it with each returned revision. Only
 `committed` with `publication_eligible: false`, the terminal receipt, means a
 tenant restore finished: a live journal that is promoted but not finished also
 answers `committed`, with `publication_eligible: true`, and needs another
-`resume`; `wyctl`'s `next_command` and exit code do not distinguish the two, so
-check `publication_eligible`. A `resume` of a finished operation answers `200`
+`resume`: for the live journal `wyctl` prints `next_command` as `resume` at the
+journal revision and exits `8`, and for the receipt (and any graph restore,
+whose `COMMITTED` is final) it prints `next_command=-` and exits `0`. A
+`resume` refused again with `403 restore_refused` exits `4`; the runbook's
+escalation applies. A `resume` of a finished operation answers `200`
 and replays its receipt. Once commit has been decided, `abort --confirm` is
 refused with `403 restore_refused` and `resume` is the only forward action.
 Some macOS requests block the daemon's HTTP loop for a long time: a fresh graph
