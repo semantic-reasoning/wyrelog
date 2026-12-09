@@ -1964,7 +1964,7 @@ finished).
 The only production caller of the dispatcher is the daemon's tenant resume in
 `wyrelog/daemon/http.c`, which calls it only after
 `wyl_fact_offline_restore_tenant_commit_resume_one` promotes the journal to v8
-in the same request (`http.c:17706-17718`); after a `resume_one` that started
+in the same request (`http.c:17735-17752`); after a `resume_one` that started
 from a v8 journal, and so ran the v8 proof itself, it does not call the
 dispatcher. `resume_one` runs on macOS since #1303 U6-12
 (`offline-restore-resume-private.c:810`), and so do bind-all and tenant
@@ -2396,7 +2396,7 @@ daemon's tenant resume drives it with `resume_one`
 (`offline-restore-resume-private.c:810`) one step per request, through
 promotion, the v8 proof and their states; the handler calls the
 selected-cleanup dispatcher only after `resume_one` promotes the journal to v8
-in the same request (`wyrelog/daemon/http.c:17706-17718`). A promoting resume
+in the same request (`wyrelog/daemon/http.c:17735-17752`). A promoting resume
 whose v8 proof refuses answers 403 with the journal at P
 (`daemon-macos-tenant-commit/promotion-v8-refused`); one whose v8 proof answers
 `WYRELOG_E_BUSY` answers 409 `restore_conflict`, because the promotion moved
@@ -2408,7 +2408,8 @@ terminalizes; the handler does not call the dispatcher again and answers 200
 from the receipt (both cases). Before #1303 U6-12 C3b (`06967a8d`) the handler
 called the dispatcher on the removed journal, so that retry answered 404
 `restore_not_found` although the restore finished; the handler order is shared
-with Linux, which had the same 404 since af5cbd4c.
+with Linux, which had the same 404 since af5cbd4c, and
+`daemon-tenant-v8/refused-retry` runs the retry on both (#1595).
 
 The guard (`check_tenant_v8_rules`) pins the refusing gate with nothing
 read before it (E_TENANT_V8_GATE); for every graph, after its runtime
@@ -2660,8 +2661,10 @@ in `tests/meson.build` record the suites on one Apple M2 Max:
 `fact-offline-restore-macos-tenant-admit` (`macos/tenant/admit`, 15 cases, 26.9
 seconds alone and 74.0 inside the full run),
 `fact-offline-restore-macos-tenant-bind-all` (`macos/tenant/bind-all`, 12
-cases, 18.8 and 46.3) and `fact-offline-restore-daemon-macos-tenant-commit` (5
-HTTP cases, 51.0 and 141.0); `fact-offline-restore-tenant-old-binding` and
+cases, 18.8 and 46.3), `fact-offline-restore-daemon-macos-tenant-commit` (5
+HTTP cases, 51.0 and 141.0) and `fact-offline-restore-daemon-tenant-v8` (1
+HTTP case, on Linux too, 10.3 and 33.5);
+`fact-offline-restore-tenant-old-binding` and
 `fact-offline-restore-tenant-bound-abort` run on macOS too since U6-12. On the
 C3b tree a solo full local run passed 403 tests, failed none and skipped 4;
 inside it the HTTP suite took 140.06 seconds and the guard self-test 132.65,
@@ -2700,11 +2703,17 @@ Current limits of the macOS tenant commit path:
   store; no macOS case admits after a restart in the middle of a bind or after
   a lost bind response.
 - `resume-one/lost-response` stops one step after the lost response (N3).
-- No Linux test covers the C3b change on Linux: a retried tenant v8 resume
-  there now answers 200 `committed` with `publication_eligible` false where it
-  answered 404. The guard and the macOS HTTP cases cover it: their fixture is
-  macOS-only, and no Linux HTTP test walks a tenant restore past COMMIT
-  (C3b-F4).
+- The C3b change (a retried tenant v8 resume answers 200 `committed` with
+  `publication_eligible` false where it answered 404) is covered on Linux and
+  macOS by `daemon-tenant-v8/refused-retry` (suite
+  `fact-offline-restore-daemon-tenant-v8`, 10.3 seconds alone and 33.5 inside
+  the full run on one Apple M2 Max), which walks a tenant restore past COMMIT
+  over HTTP with no revision taken from the macOS walk table, refuses the
+  promoting resume once at `tenant-v8-before-unseal`, and retries at the
+  journal's revision after the refusal. It uses only the platform-neutral part
+  of the daemon commit fixture and reads no macOS provisioning evidence. The
+  Linux result is known only from CI, where the suite must report `ok`, not
+  `SKIP`.
 - No HTTP case retries a v8 resume whose proof refuses again; by the handler's
   code that retry answers 403 for a `WYRELOG_E_POLICY`, or 404 for a proof's
   `WYRELOG_E_NOT_FOUND`, with the journal at P.
