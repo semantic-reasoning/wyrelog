@@ -76,43 +76,49 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
 PY
 )
 mkdir -p "$PROFILE_TMPDIR/readiness"
-TMPDIR="$PROFILE_TMPDIR" "$WYRELOGD" --production --profile=system \
+if ! TMPDIR="$PROFILE_TMPDIR" "$PYTHON" - "$PORT" "$WYRELOGD" \
+  --production --profile=system \
   --template-dir "$TEMPLATE_DIR" \
   --policy-db "$PROFILE_TMPDIR/readiness/policy.sqlite" \
   --policy-keyprovider "$PROFILE_TMPDIR/system.key" \
   --audit-db "$PROFILE_TMPDIR/readiness/audit.duckdb" \
   $FACT_SYSTEM_ARGS --listen-port "$PORT" \
-  >"$PROFILE_TMPDIR/readiness.stdout" 2>"$PROFILE_TMPDIR/readiness.stderr" &
-READINESS_PID=$!
-ready=0
-i=0
-while [ "$i" -lt 50 ]; do
-  i=$((i + 1))
-  if "$PYTHON" - "$PORT" <<'PY'
+  >"$PROFILE_TMPDIR/readiness.stdout" 2>"$PROFILE_TMPDIR/readiness.stderr" <<'PY'
+import subprocess
 import sys
+import time
 import urllib.request
 
-try:
-    urllib.request.urlopen(
-        f"http://127.0.0.1:{sys.argv[1]}/healthz", timeout=1
-    ).read()
-except Exception:
-    sys.exit(1)
+url = f"http://127.0.0.1:{sys.argv[1]}/healthz"
+probe = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with subprocess.Popen(sys.argv[2:]) as daemon:
+    # Production startup can run concurrently with other tests on shared CI.
+    deadline = time.monotonic() + 30
+    last_error = None
+    try:
+        while time.monotonic() < deadline:
+            if daemon.poll() is not None:
+                raise SystemExit(f"production daemon exited with status {daemon.returncode}")
+            try:
+                with probe.open(url, timeout=1) as response:
+                    response.read()
+                break
+            except OSError as error:
+                last_error = error
+            time.sleep(0.1)
+        else:
+            raise SystemExit(f"production daemon did not become ready within 30s: {last_error}")
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                raise SystemExit("production daemon did not stop within 5s")
 PY
-  then
-    ready=1
-    break
-  fi
-  if ! kill -0 "$READINESS_PID" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
-kill "$READINESS_PID" 2>/dev/null || true
-wait "$READINESS_PID" 2>/dev/null || true
-if [ "$ready" -ne 1 ]; then
-  echo "production daemon did not become ready" >&2
-  cat "$PROFILE_TMPDIR/readiness.stderr" >&2
+then
+  cat "$PROFILE_TMPDIR/readiness.stdout" "$PROFILE_TMPDIR/readiness.stderr" >&2
   exit 1
 fi
 if find "$PROFILE_TMPDIR" -maxdepth 1 -name 'wyrelog-readiness-policy-*.sqlite.wyrelog-lock' \
