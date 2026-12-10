@@ -431,6 +431,28 @@ def verify_data_query(connection, human_connection, local_connection, local, dat
         return post(f'/datalog/{scope}/{graph}/query?{guard}',
                     json.dumps({'query': atom, 'limit': 10}).encode(), status, bearer)
 
+    def schema_list_path(scope):
+        params = urlencode({'tenant': scope, 'graph': 'demo', 'limit': 1,
+                            'guard_timestamp': time.time_ns() // 1000,
+                            'guard_loc_class': 'trusted', 'guard_risk': 0})
+        return f'/facts/schema/list?{params}'
+
+    schema_path = schema_list_path(tenant)
+    scoped_bearer = {'Authorization': 'Bearer ' + scoped.read_text(encoding='ascii').strip()}
+    status, body = request(human_connection(), schema_path, headers=scoped_bearer)
+    assert status == 200, (status, body)
+    page = json.loads(body)
+    assert page['tenant_id'] == tenant and page['graph_id'] == 'demo', page
+    assert len(page['relations']) == 1, page
+    relation = page['relations'][0]
+    assert relation['namespace_id'] == 'demo' and relation['relation_name'] == 'edge', page
+    assert relation['schemas'][0]['schema_version'] == 1, page
+    assert page['next'] == {'after_namespace': 'demo', 'after_relation': 'edge'}, page
+    assert request(human_connection(), schema_path)[0] == 401
+    status, body = request(human_connection(), schema_list_path(DEFAULT_TENANT),
+                           headers=scoped_bearer)
+    assert status == 403 and json.loads(body)['error'] == 'tenant_denied', (status, body)
+
     base_graph = ('--tenant', tenant, '--graph', 'raw')
     local.run('graph', 'create', *base_graph, token=scoped)
     edge = ('--namespace', 'demo', '--relation', 'edge', '--schema-version', '1')
@@ -447,6 +469,7 @@ def verify_data_query(connection, human_connection, local_connection, local, dat
     assert reader_file.stat().st_mode & 0o777 == 0o600
     reader = reader_file.read_text(encoding='ascii').strip()
     assert reader not in result.stdout + result.stderr and result.stdout == ''
+    assert request(connection(), schema_path, headers={'Authorization': f'Bearer {reader}'})[0] == 404
     if transport_check is not None:
         transport_check(reader_credential, tenant)
     base_rows = query(reader, 200, graph='raw', atom='edge(X,Y)')['rows']

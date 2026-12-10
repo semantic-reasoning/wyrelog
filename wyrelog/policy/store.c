@@ -26955,39 +26955,98 @@ wyl_policy_store_load_fact_rule_pack (wyl_policy_store_t *store,
   return WYRELOG_E_OK;
 }
 
+static wyrelog_error_t
+foreach_fact_relation_schema_key (wyl_policy_store_t *store,
+    const gchar *tenant_id, const gchar *graph_id,
+    const gchar *after_namespace, const gchar *after_relation, guint limit,
+    WylPolicyFactRelationSchemaKeyCb cb, gpointer user_data, gboolean *out_more)
+{
+  if (store == NULL || store->db == NULL || tenant_id == NULL
+      || graph_id == NULL || cb == NULL)
+    return WYRELOG_E_INVALID;
+  static const gchar *all_sql =
+      "SELECT namespace_id,relation_name,schema_version "
+      "FROM fact_relation_schemas WHERE tenant_id=? AND graph_id=? "
+      "ORDER BY namespace_id,relation_name,schema_version;";
+  static const gchar *after_sql =
+      "SELECT namespace_id,relation_name,schema_version "
+      "FROM fact_relation_schemas WHERE tenant_id=? AND graph_id=? "
+      "AND (namespace_id,relation_name)>(?,?) "
+      "ORDER BY namespace_id,relation_name,schema_version;";
+  sqlite3_stmt *stmt = NULL;
+  wyrelog_error_t rc = prepare_stmt (store->db,
+          after_namespace != NULL ? after_sql : all_sql, &stmt);
+  if (rc == WYRELOG_E_OK && (bind_text (stmt, 1, tenant_id) != WYRELOG_E_OK
+      || bind_text (stmt, 2, graph_id) != WYRELOG_E_OK
+      || (after_namespace != NULL && (bind_text (stmt, 3, after_namespace) != WYRELOG_E_OK
+      || bind_text (stmt, 4, after_relation) != WYRELOG_E_OK))))
+    rc = WYRELOG_E_IO;
+  g_autofree gchar *last_namespace = NULL;
+  g_autofree gchar *last_relation = NULL;
+  guint relations = 0;
+  gboolean more = FALSE;
+  int step = SQLITE_ERROR;
+  while (rc == WYRELOG_E_OK && (step = sqlite3_step (stmt)) == SQLITE_ROW) {
+    const gchar *namespace_id = (const gchar *) sqlite3_column_text (stmt, 0);
+    const gchar *relation_name = (const gchar *) sqlite3_column_text (stmt, 1);
+    gint64 version = sqlite3_column_int64 (stmt, 2);
+    if (namespace_id == NULL || relation_name == NULL || version <= 0
+        || version > G_MAXUINT32) {
+      rc = WYRELOG_E_POLICY;
+      break;
+    }
+    if (limit != 0 && (g_strcmp0 (namespace_id, last_namespace) != 0
+        || g_strcmp0 (relation_name, last_relation) != 0)) {
+      if (relations == limit) {
+        more = TRUE;
+        break;
+      }
+      relations++;
+      g_free (last_namespace);
+      g_free (last_relation);
+      last_namespace = g_strdup (namespace_id);
+      last_relation = g_strdup (relation_name);
+    }
+    rc = cb (namespace_id, relation_name, (guint32) version, user_data);
+  }
+  if (rc == WYRELOG_E_OK && step != SQLITE_DONE && !more)
+    rc = WYRELOG_E_IO;
+  sqlite3_finalize (stmt);
+  if (out_more != NULL)
+    *out_more = rc == WYRELOG_E_OK && more;
+  return rc;
+}
+
 wyrelog_error_t
 wyl_policy_store_foreach_fact_relation_schema_key (wyl_policy_store_t *store,
     const gchar *tenant_id, const gchar *graph_id,
     WylPolicyFactRelationSchemaKeyCb cb, gpointer user_data)
 {
-  if (store == NULL || store->db == NULL || tenant_id == NULL
-      || graph_id == NULL || cb == NULL)
+  return foreach_fact_relation_schema_key (store, tenant_id, graph_id, NULL,
+             NULL, 0, cb, user_data, NULL);
+}
+
+wyrelog_error_t
+wyl_policy_store_foreach_fact_relation_schema_page (wyl_policy_store_t *store,
+    const gchar *tenant_id, const gchar *graph_id,
+    const gchar *after_namespace, const gchar *after_relation, guint limit,
+    WylPolicyFactRelationSchemaKeyCb cb, gpointer user_data, gboolean *out_more)
+{
+  if (out_more == NULL)
     return WYRELOG_E_INVALID;
-  sqlite3_stmt *stmt = NULL;
-  wyrelog_error_t rc = prepare_stmt (store->db,
-          "SELECT namespace_id,relation_name,schema_version "
-          "FROM fact_relation_schemas WHERE tenant_id=? AND graph_id=? "
-          "ORDER BY namespace_id,relation_name,schema_version;", &stmt);
-  if (rc == WYRELOG_E_OK && (bind_text (stmt, 1, tenant_id) != WYRELOG_E_OK
-      || bind_text (stmt, 2, graph_id) != WYRELOG_E_OK))
-    rc = WYRELOG_E_IO;
-  int step = SQLITE_ERROR;
-  while (rc == WYRELOG_E_OK && (step = sqlite3_step (stmt)) == SQLITE_ROW) {
-    const gchar *namespace_id =
-        (const gchar *) sqlite3_column_text (stmt, 0);
-    const gchar *relation_name =
-        (const gchar *) sqlite3_column_text (stmt, 1);
-    gint64 version = sqlite3_column_int64 (stmt, 2);
-    if (namespace_id == NULL || relation_name == NULL || version <= 0
-        || version > G_MAXUINT32)
-      rc = WYRELOG_E_POLICY;
-    else
-      rc = cb (namespace_id, relation_name, (guint32) version, user_data);
-  }
-  if (rc == WYRELOG_E_OK && step != SQLITE_DONE)
-    rc = WYRELOG_E_IO;
-  sqlite3_finalize (stmt);
-  return rc;
+  *out_more = FALSE;
+  if (tenant_id == NULL || graph_id == NULL || limit == 0 || cb == NULL
+      || (after_namespace == NULL) != (after_relation == NULL))
+    return WYRELOG_E_INVALID;
+
+  gboolean exists = FALSE;
+  gboolean sealed = FALSE;
+  wyrelog_error_t rc = fact_graph_existing_sealed (store, tenant_id, graph_id,
+          &exists, &sealed);
+  if (rc != WYRELOG_E_OK || !exists)
+    return rc == WYRELOG_E_OK ? WYRELOG_E_NOT_FOUND : rc;
+  return foreach_fact_relation_schema_key (store, tenant_id, graph_id,
+             after_namespace, after_relation, limit, cb, user_data, out_more);
 }
 
 void wyl_policy_fact_relation_query_info_clear

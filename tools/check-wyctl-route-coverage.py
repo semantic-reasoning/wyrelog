@@ -128,7 +128,9 @@ HTTP_ONLY = {
 
 UNSUPPORTED: dict[str, str] = {}
 
-PENDING: dict[str, tuple[str, ...]] = {}
+PENDING: dict[str, tuple[str, ...]] = {
+    "/facts/schema/list": ("fact", "schema", "list"),
+}
 
 # The function in wyctl.c that dispatches the next step after each prefix.
 DISPATCHERS = {
