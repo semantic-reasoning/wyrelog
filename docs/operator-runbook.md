@@ -2118,6 +2118,25 @@ target option, `4` when the daemon denies the caller (`403 schema_denied`),
 (`401`). The HTTP route is `GET /facts/schema/status` with the same `tenant`,
 `graph`, `namespace` and `relation` query parameters as registration.
 
+Use `GET /facts/schema/list` to discover the registered relations of a graph.
+Supply `tenant`, `graph` and the same bearer and guard context as schema status.
+The route requires `wr.schema.manage` and is available through remote human ingress.
+
+The response contains `tenant_id`, `graph_id`, `relations` and `next`.
+Each item in `relations` has `namespace_id`, `relation_name` and `schemas`.
+The `schemas` array uses the status route's per-version objects and includes
+every registered version in ascending order, including hidden versions.
+
+Relations sort by namespace and then relation name in ascending order.
+`limit` sets the number of relations per page and accepts integers from 1
+through 100 (default 50). When `next` is an object, pass its
+`after_namespace` and `after_relation` values together to start after the
+last relation on the current page. `next` is `null` on the final page. Each
+page reflects its own read snapshot. An existing empty graph returns
+`relations: []` and `next: null`. After authorization, a missing graph returns
+`404 graph_not_found`. Builds with the fact store disabled return
+`503 fact_store_disabled`.
+
 ### Rule packs
 
 For reproducible acceptance commands, platform evidence and workload observations,
@@ -3907,6 +3926,9 @@ This route is reached only over HTTP:
 
 - `/profile/events`: event forwarding from the service profile to the system
   profile. It is traffic between the two daemons, not an operator action.
+
+`/facts/schema/list` is available through HTTP. The `wyctl fact schema list`
+command and C client API are follow-up work.
 
 `/service-principals` and `/service-credentials` each serve several
 operations, chosen by method and path. The gate counts each of them as one

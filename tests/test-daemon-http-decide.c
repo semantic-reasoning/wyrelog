@@ -1145,17 +1145,17 @@ check_exact_route_probe_framework (SoupServer *server, const gchar *base_url)
   wyl_daemon_http_route_registration_counts_for_test (server, &total,
       &prefixes, &raw_singletons, &exact_singletons);
 #if defined(WYL_HAS_AUDIT) && defined(WYL_HAS_FACT_STORE)
+  const guint expected_total = 50;
+  const guint expected_exact = 45;
+#elif defined(WYL_HAS_FACT_STORE)
   const guint expected_total = 49;
   const guint expected_exact = 44;
-#elif defined(WYL_HAS_FACT_STORE)
-  const guint expected_total = 48;
-  const guint expected_exact = 43;
 #elif defined(WYL_HAS_AUDIT)
+  const guint expected_total = 46;
+  const guint expected_exact = 41;
+#else
   const guint expected_total = 45;
   const guint expected_exact = 40;
-#else
-  const guint expected_total = 44;
-  const guint expected_exact = 39;
 #endif
   if (total != expected_total || prefixes != 5 || raw_singletons != 0
       || exact_singletons != expected_exact
@@ -1232,11 +1232,12 @@ check_exact_route_probe_framework (SoupServer *server, const gchar *base_url)
       return rc;
   }
   const gchar *ownership_paths[] = { "/tenants/show", "/tenants/transfer-owner",
-                                     "/facts/quota/physical/recompute" };
+                                     "/facts/quota/physical/recompute", "/facts/schema/list" };
   for (gsize i = 0; i < G_N_ELEMENTS (ownership_paths); i++) {
     guint canonical_status = 405;
 #ifndef WYL_HAS_FACT_STORE
-    if (g_strcmp0 (ownership_paths[i], "/facts/quota/physical/recompute") == 0)
+    if (g_strcmp0 (ownership_paths[i], "/facts/quota/physical/recompute") == 0
+        || g_strcmp0 (ownership_paths[i], "/facts/schema/list") == 0)
       canonical_status = 503;
 #endif
     gint rc = check_exact_route_shape (server, base_url, ownership_paths[i], canonical_status, 33000 + (gint) i * 13);
@@ -1248,6 +1249,14 @@ check_exact_route_probe_framework (SoupServer *server, const gchar *base_url)
   WylDaemonExactRouteStateSnapshot state_before = { 0 }, state_after = { 0 };
   guint status = 0;
   g_autofree gchar *body = NULL;
+#ifndef WYL_HAS_FACT_STORE
+  if (send_raw_path_probe (session, "GET", base_url,
+      "/facts/schema/list?tenant=__wr_default&graph=orders", NULL, NULL,
+      &status, &body) != 0 || status != 503
+      || g_strcmp0 (body, "{\"error\":\"fact_store_disabled\"}") != 0)
+    return 33052;
+  g_clear_pointer (&body, g_free);
+#endif
   if (!wyl_daemon_http_exact_route_probe_snapshot_for_test (server,
       "/healthz", &probe_before)
       || !wyl_daemon_http_exact_route_state_snapshot_for_test (server,

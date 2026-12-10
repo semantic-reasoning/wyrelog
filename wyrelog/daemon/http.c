@@ -16234,6 +16234,126 @@ schema_status_handler (SoupServer *server, SoupServerMessage *msg,
       SOUP_MEMORY_COPY, body->str, body->len);
 }
 
+typedef struct
+{
+  wyl_policy_store_t *store;
+  const gchar *tenant;
+  const gchar *graph;
+  GString *body;
+  gchar *namespace_id;
+  gchar *relation;
+} SchemaPage;
+
+static wyrelog_error_t
+append_schema_page_version (const gchar *namespace_id, const gchar *relation,
+    guint32 version, gpointer user_data)
+{
+  SchemaPage *page = user_data;
+  if (!fact_http_customer_name_is_valid (namespace_id)
+      || !fact_http_customer_name_is_valid (relation))
+    return WYRELOG_E_POLICY;
+
+  if (g_strcmp0 (page->namespace_id, namespace_id) != 0
+      || g_strcmp0 (page->relation, relation) != 0) {
+    if (page->relation != NULL)
+      g_string_append (page->body, "]},");
+    g_free (page->namespace_id);
+    g_free (page->relation);
+    page->namespace_id = g_strdup (namespace_id);
+    page->relation = g_strdup (relation);
+    g_string_append (page->body, "{\"namespace_id\":");
+    append_json_string (page->body, namespace_id);
+    g_string_append (page->body, ",\"relation_name\":");
+    append_json_string (page->body, relation);
+    g_string_append (page->body, ",\"schemas\":[");
+  } else {
+    g_string_append_c (page->body, ',');
+  }
+
+  wyrelog_error_t rc = append_schema_version_json (page->body, page->store,
+          page->tenant, page->graph, namespace_id, relation, version);
+  return rc == WYRELOG_E_NOT_FOUND ? WYRELOG_E_POLICY : rc;
+}
+
+static void
+schema_list_handler (SoupServer *server, SoupServerMessage *msg,
+    const char *path, GHashTable *query, gpointer user_data)
+{
+  (void) path;
+  if (!require_method (msg, "GET"))
+    return;
+
+  const gchar *tenant = lookup_required_query_string (query, "tenant");
+  const gchar *graph = lookup_required_query_string (query, "graph");
+  const gchar *after_namespace = query != NULL ? g_hash_table_lookup (query, "after_namespace") : NULL;
+  const gchar *after_relation = query != NULL ? g_hash_table_lookup (query, "after_relation") : NULL;
+  const gchar *limit_arg = query != NULL ? g_hash_table_lookup (query, "limit") : NULL;
+  guint64 limit = 50;
+  if (!wyl_policy_store_tenant_id_is_valid (tenant)
+      || !fact_http_customer_name_is_valid (graph)
+      || ((after_namespace == NULL) != (after_relation == NULL))
+      || (after_namespace != NULL && (!fact_http_customer_name_is_valid (after_namespace)
+      || !fact_http_customer_name_is_valid (after_relation)))
+      || (limit_arg != NULL && !g_ascii_string_to_unsigned (limit_arg, 10, 1, 100, &limit, NULL))) {
+    set_json_error (msg, 400, "invalid_schema_request");
+    return;
+  }
+
+  WylDaemonHttpContext *ctx = user_data;
+  if (!authorize_guarded_session_action (server, msg, query, ctx,
+      "wr.schema.manage", tenant, "schema_auth_required",
+      "invalid_schema_auth", "schema_denied", "schema_auth_failed", NULL))
+    return;
+
+  g_autoptr (GString) body = g_string_new ("{\"tenant_id\":");
+  append_json_string (body, tenant);
+  g_string_append (body, ",\"graph_id\":");
+  append_json_string (body, graph);
+  g_string_append (body, ",\"relations\":[");
+  wyl_policy_store_t *store = wyl_handle_get_policy_store (ctx->handle);
+  SchemaPage page = { .store = store, .tenant = tenant, .graph = graph, .body = body };
+  gboolean more = FALSE;
+  WylPolicyStoreReadSnapshot snapshot = { 0 };
+  wyrelog_error_t rc = wyl_policy_store_read_snapshot_begin (store, &snapshot);
+  if (rc == WYRELOG_E_OK) {
+    rc = wyl_policy_store_foreach_fact_relation_schema_page (store, tenant,
+            graph, after_namespace, after_relation, (guint) limit,
+            append_schema_page_version, &page, &more);
+    wyrelog_error_t finish = wyl_policy_store_read_snapshot_finish (&snapshot);
+    if (finish != WYRELOG_E_OK)
+      rc = finish;
+  }
+  g_autofree gchar *last_namespace = page.namespace_id;
+  g_autofree gchar *last_relation = page.relation;
+
+  if (rc == WYRELOG_E_NOT_FOUND) {
+    set_json_error (msg, 404, "graph_not_found");
+    return;
+  }
+  if (rc != WYRELOG_E_OK) {
+    set_json_error (msg, rc == WYRELOG_E_BUSY ? 503 : 500, "schema_list_failed");
+    return;
+  }
+
+  if (last_relation != NULL)
+    g_string_append (body, "]}");
+  g_string_append (body, "],\"next\":");
+  if (more) {
+    g_string_append (body, "{\"after_namespace\":");
+    append_json_string (body, last_namespace);
+    g_string_append (body, ",\"after_relation\":");
+    append_json_string (body, last_relation);
+    g_string_append_c (body, '}');
+  } else {
+    g_string_append (body, "null");
+  }
+  g_string_append_c (body, '}');
+  attach_request_id_header (msg);
+  soup_server_message_set_status (msg, 200, NULL);
+  soup_server_message_set_response (msg, "application/json",
+      SOUP_MEMORY_COPY, body->str, body->len);
+}
+
 typedef enum
 {
   FACT_HTTP_OP_APPEND = 0,
@@ -18597,6 +18717,17 @@ rule_pack_register_handler (SoupServer *server, SoupServerMessage *msg,
 
 static void
 schema_status_handler (SoupServer *server, SoupServerMessage *msg,
+    const char *path, GHashTable *query, gpointer user_data)
+{
+  (void) server;
+  (void) path;
+  (void) query;
+  (void) user_data;
+  set_json_error (msg, 503, "fact_store_disabled");
+}
+
+static void
+schema_list_handler (SoupServer *server, SoupServerMessage *msg,
     const char *path, GHashTable *query, gpointer user_data)
 {
   (void) server;
@@ -22650,7 +22781,7 @@ remote_human_route (const gchar *method, const gchar *path)
   };
   static const gchar *bearer_get[] = {
     "/users", "/tenants", "/tenants/show", "/graphs", "/facts/status",
-    "/facts/schema/status",
+    "/facts/schema/status", "/facts/schema/list",
   };
   static const gchar *bearer_post[] = {
     "/auth/logout", "/auth/mfa/enroll/start", "/auth/mfa/enroll/confirm",
@@ -22817,6 +22948,8 @@ wyl_daemon_start_http_server_with_runtime (const WylDaemonOptions *opts,
       schema_register_handler, ctx, NULL);
   wyl_daemon_http_add_exact_handler (server, "/facts/schema/status",
       schema_status_handler, ctx, NULL);
+  wyl_daemon_http_add_exact_handler (server, "/facts/schema/list",
+      schema_list_handler, ctx, NULL);
   wyl_daemon_http_add_exact_handler (server, "/facts/rule-pack/register",
       rule_pack_register_handler, ctx, NULL);
   wyl_daemon_http_add_prefix_handler (server, "/facts", facts_route_handler,

@@ -58,6 +58,7 @@ ROUTES = (
               "facts_quota_operation_status_handler"),
     RouteSpec("/facts/schema/register", "schema_register_handler"),
     RouteSpec("/facts/schema/status", "schema_status_handler"),
+    RouteSpec("/facts/schema/list", "schema_list_handler"),
     RouteSpec("/facts/rule-pack/register", "rule_pack_register_handler"),
     RouteSpec("/facts", "facts_route_handler"),
     RouteSpec("/datalog", "datalog_query_handler"),
@@ -126,8 +127,9 @@ ISSUE_1512_EXACT_PATHS = {
 PREEXISTING_EXACT_PATHS = {
     "/service-management-authority/arm",
 }
-ISSUE_1335_EXACT_PATHS = {
+SCHEMA_READ_EXACT_PATHS = {
     "/facts/schema/status",
+    "/facts/schema/list",
 }
 ISSUE_1213_EXACT_PATHS = {
     "/facts/rule-pack/register",
@@ -175,7 +177,7 @@ ISSUE_720_EXACT_PATHS = {
 PENDING_RAW_SINGLETONS = {
     spec.path for spec in ROUTES
     if spec.path not in PREFIX_PATHS | ISSUE_719_EXACT_PATHS
-    | PREEXISTING_EXACT_PATHS | ISSUE_720_EXACT_PATHS | ISSUE_1335_EXACT_PATHS
+    | PREEXISTING_EXACT_PATHS | ISSUE_720_EXACT_PATHS | SCHEMA_READ_EXACT_PATHS
     | ISSUE_1213_EXACT_PATHS | ISSUE_1474_EXACT_PATHS | ISSUE_1512_EXACT_PATHS
 }
 EXPECTED_BY_PATH = {spec.path: spec for spec in ROUTES}

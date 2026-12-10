@@ -3309,6 +3309,14 @@ typedef wyrelog_error_t (*WylPolicyFactRelationSchemaKeyCb)
 wyrelog_error_t wyl_policy_store_foreach_fact_relation_schema_key
   (wyl_policy_store_t *store, const gchar *tenant_id, const gchar *graph_id,
     WylPolicyFactRelationSchemaKeyCb cb, gpointer user_data);
+/* Visit all versions of up to limit distinct relations, ordered by namespace,
+ * relation and version. The optional name pair is exclusive. Hold a read
+ * snapshot across this call and any related version lookups in the callback.
+ * A missing graph returns WYRELOG_E_NOT_FOUND. */
+wyrelog_error_t wyl_policy_store_foreach_fact_relation_schema_page
+  (wyl_policy_store_t *store, const gchar *tenant_id, const gchar *graph_id,
+    const gchar *after_namespace, const gchar *after_relation, guint limit,
+    WylPolicyFactRelationSchemaKeyCb cb, gpointer user_data, gboolean *out_more);
 wyrelog_error_t wyl_policy_store_fact_replay_snapshot_begin
   (wyl_policy_store_t *store);
 wyrelog_error_t wyl_policy_store_fact_replay_snapshot_end

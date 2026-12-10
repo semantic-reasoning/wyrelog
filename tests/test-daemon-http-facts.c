@@ -1160,6 +1160,108 @@ check_schema_status (SoupSession *session, const gchar *base_url,
       FACT_GUARD, deny_token, 403, "{\"error\":\"schema_denied\"}");
 }
 
+static void
+schema_list_expect (SoupSession *session, const gchar *base_url,
+    const gchar *method, const gchar *query, const gchar *token,
+    guint expected_status, const gchar *expected_body)
+{
+  guint status = 0;
+  g_autofree gchar *body = NULL;
+  g_assert_cmpint (send_raw (session, method, base_url, "/facts/schema/list",
+      query, token, NULL, &status, &body), ==, 0);
+  if (status != expected_status || g_strcmp0 (body, expected_body) != 0)
+    g_printerr ("schema list response %u: %s\n", status, body);
+  g_assert_cmpuint (status, ==, expected_status);
+  g_assert_cmpstr (body, ==, expected_body);
+}
+
+static void
+check_schema_list (WylHandle *handle, SoupSession *session, const gchar *base_url,
+    const gchar *token, const gchar *deny_token)
+{
+  const gchar *target = "tenant=__wr_default&graph=schema_list&";
+  const gchar *query = "tenant=__wr_default&graph=schema_list&" FACT_GUARD;
+  tsv_post (session, base_url, token, "/graphs/create", query, "", 0, 200,
+      "\"created\":true");
+  const gchar *empty = "{\"tenant_id\":\"__wr_default\",\"graph_id\":\"schema_list\","
+      "\"relations\":[],\"next\":null}";
+  schema_list_expect (session, base_url, "GET", query, token, 200, empty);
+
+  const gchar *const registrations[] = {
+    "namespace=shop&relation=items&schema_version=1&max_rows=25&",
+    "namespace=alpha&relation=stock&schema_version=1&",
+    "namespace=alpha&relation=items&schema_version=2&relation_visible=false&",
+  };
+  const gchar *column = "name\tsymbol\tfalse\ttrue\n";
+  for (gsize i = 0; i < G_N_ELEMENTS (registrations); i++) {
+    g_autofree gchar *schema_query = g_strconcat (target, registrations[i], FACT_GUARD, NULL);
+    tsv_post (session, base_url, token, "/facts/schema/register", schema_query,
+        column, strlen (column), 200, "\"ok\":true");
+  }
+
+  /* Stored staged versions can coexist even when HTTP registration refuses
+   * adding another version of an existing relation. */
+  const wyl_policy_fact_relation_schema_column_t staged_column = {
+    .column_name = "name", .column_type = "symbol", .visible = TRUE,
+  };
+  const wyl_policy_fact_relation_schema_options_t staged = {
+    .tenant_id = WYL_TENANT_DEFAULT, .graph_id = "schema_list",
+    .namespace_id = "alpha", .relation_name = "items", .schema_version = 1,
+    .columns = &staged_column, .n_columns = 1,
+  };
+  g_assert_cmpint (wyl_policy_store_register_fact_relation_schema (
+        wyl_handle_get_policy_store (handle), &staged), ==, WYRELOG_E_OK);
+
+  const gchar *prefix = "{\"tenant_id\":\"__wr_default\",\"graph_id\":\"schema_list\",\"relations\":[";
+  const gchar *first = "{\"namespace_id\":\"alpha\",\"relation_name\":\"items\",\"schemas\":["
+      "{\"schema_version\":1,\"relation_visible\":false,\"max_rows\":null,"
+      "\"columns\":[{\"column_name\":\"name\",\"column_type\":\"symbol\",\"nullable\":false,\"visible\":true}]},"
+      "{\"schema_version\":2,\"relation_visible\":false,\"max_rows\":null,"
+      "\"columns\":[{\"column_name\":\"name\",\"column_type\":\"symbol\",\"nullable\":false,\"visible\":true}]}]}";
+  const gchar *second = "{\"namespace_id\":\"alpha\",\"relation_name\":\"stock\",\"schemas\":["
+      "{\"schema_version\":1,\"relation_visible\":true,\"max_rows\":1000,"
+      "\"columns\":[{\"column_name\":\"name\",\"column_type\":\"symbol\",\"nullable\":false,\"visible\":true}]}]}";
+  const gchar *third = "{\"namespace_id\":\"shop\",\"relation_name\":\"items\",\"schemas\":["
+      "{\"schema_version\":1,\"relation_visible\":true,\"max_rows\":25,"
+      "\"columns\":[{\"column_name\":\"name\",\"column_type\":\"symbol\",\"nullable\":false,\"visible\":true}]}]}";
+  g_autofree gchar *all = g_strconcat (prefix, first, ",", second, ",", third, "],\"next\":null}", NULL);
+  schema_list_expect (session, base_url, "GET", query, token, 200, all);
+
+  g_autofree gchar *page1 = g_strconcat (prefix, first,
+          "],\"next\":{\"after_namespace\":\"alpha\",\"after_relation\":\"items\"}}", NULL);
+  schema_list_expect (session, base_url, "GET", "tenant=__wr_default&graph=schema_list&limit=1&" FACT_GUARD,
+      token, 200, page1);
+  g_autofree gchar *page2 = g_strconcat (prefix, second,
+          "],\"next\":{\"after_namespace\":\"alpha\",\"after_relation\":\"stock\"}}", NULL);
+  schema_list_expect (session, base_url, "GET", "tenant=__wr_default&graph=schema_list&limit=1&"
+      "after_namespace=alpha&after_relation=items&" FACT_GUARD, token, 200, page2);
+  g_autofree gchar *page3 = g_strconcat (prefix, third, "],\"next\":null}", NULL);
+  schema_list_expect (session, base_url, "GET", "tenant=__wr_default&graph=schema_list&limit=1&"
+      "after_namespace=alpha&after_relation=stock&" FACT_GUARD, token, 200, page3);
+  schema_list_expect (session, base_url, "GET", "tenant=__wr_default&graph=schema_list&limit=1&"
+      "after_namespace=alpha&after_relation=zzzz&" FACT_GUARD, token, 200, page3);
+  schema_list_expect (session, base_url, "GET", "tenant=__wr_default&graph=schema_list&"
+      "after_namespace=shop&after_relation=items&" FACT_GUARD, token, 200, empty);
+
+  const gchar *const malformed[] = {
+    "limit=0&", "limit=101&", "limit=1x&", "limit=&",
+    "after_namespace=alpha&", "after_relation=items&", "after_namespace=&after_relation=items&",
+    "after_namespace=alpha&after_relation=%2F&",
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (malformed); i++) {
+    g_autofree gchar *bad_query = g_strconcat (target, malformed[i], FACT_GUARD, NULL);
+    schema_list_expect (session, base_url, "GET", bad_query, token, 400,
+        "{\"error\":\"invalid_schema_request\"}");
+  }
+  schema_list_expect (session, base_url, "POST", query, token, 405, "{\"error\":\"method_not_allowed\"}");
+  schema_list_expect (session, base_url, "GET", query, NULL, 401, "{\"error\":\"schema_auth_required\"}");
+  schema_list_expect (session, base_url, "GET", query, deny_token, 403, "{\"error\":\"schema_denied\"}");
+  schema_list_expect (session, base_url, "GET", "tenant=__wr_default&graph=nograph&" FACT_GUARD,
+      token, 404, "{\"error\":\"graph_not_found\"}");
+  schema_list_expect (session, base_url, "GET", "tenant=__wr_default&graph=nograph&" FACT_GUARD,
+      deny_token, 403, "{\"error\":\"schema_denied\"}");
+}
+
 #ifdef WYL_HAS_SECURE_DUCKDB_BRIDGE
 /* The physical bytes charged so far to a default-tenant graph (#1509); 0 for
  * a graph never settled. */
@@ -3234,6 +3336,7 @@ check_fact_http_contract (WylHandle *handle, SoupServer *server,
   check_graph_create_tenant_restore_fence (handle, session, base_url,
       admin_token);
   check_schema_status (session, base_url, admin_token, deny_token);
+  check_schema_list (handle, session, base_url, admin_token, deny_token);
 
   g_autofree gchar *graphs_query = g_strdup_printf ("tenant=%s&%s",
           WYL_TENANT_DEFAULT, FACT_GUARD);
