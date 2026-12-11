@@ -7,6 +7,12 @@
 
 G_BEGIN_DECLS;
 
+#define WYL_FACT_DATALOG_MAX_ARGS 32
+
+/* A query cannot expose a hidden column or a session-local compound handle. */
+gboolean wyl_fact_graph_program_query_column_is_visible (const gchar *type,
+    gboolean visible);
+
 /* One declared relation of a fact graph's wirelog program, in customer names.
  * The renderer hex-encodes every name, so no customer byte reaches the
  * program text unencoded. */

@@ -974,7 +974,7 @@ static wyrelog_error_t
 replay_relation_into_engine (WylFactReplayStore *store,
     const wyl_policy_fact_graph_info_t *graph, ReplayRelation *rel,
     WylEngine *engine, GHashTable *compound_handles,
-    WylFactReplayJobContext *job_context)
+    WylFactReplayJobContext *job_context, GBytes **out_stored_rows)
 {
   if (store == NULL || graph == NULL || rel == NULL || engine == NULL
       || compound_handles == NULL)
@@ -1044,16 +1044,29 @@ replay_relation_into_engine (WylFactReplayStore *store,
   }
   if (rc != WYRELOG_E_OK)
     return rc;
+  g_clear_pointer (&owned_rows, g_ptr_array_unref);
 
   g_autofree gchar *input_relation = wyl_engine_has_fact_rule_pack (engine)
       ? g_strdup_printf ("%s_input", rel->wirelog_relation)
       : g_strdup (rel->wirelog_relation);
+  /* Copy only the live, deduplicated lanes of query-visible schemas.
+   * The bytes and their symbol IDs belong to this candidate generation. */
+  g_autofree guint8 *stored_rows = NULL;
+  gsize stored_size = 0;
+  gsize row_size = sizeof (gint64) * rel->n_columns;
+  if (out_stored_rows != NULL) {
+    if (!g_size_checked_mul (&stored_size, g_hash_table_size (current_rows),
+        row_size))
+      return WYRELOG_E_NOMEM;
+    stored_rows = g_try_malloc (stored_size);
+    if (stored_size != 0 && stored_rows == NULL)
+      return WYRELOG_E_NOMEM;
+  }
+  guint8 *dest = stored_rows;
   GHashTableIter iter;
-  gpointer key = NULL;
   gpointer value = NULL;
   g_hash_table_iter_init (&iter, current_rows);
-  while (g_hash_table_iter_next (&iter, &key, &value)) {
-    (void) key;
+  while (g_hash_table_iter_next (&iter, NULL, &value)) {
     if (job_context != NULL) {
       rc = wyl_fact_replay_job_context_checkpoint (job_context);
       if (rc != WYRELOG_E_OK)
@@ -1063,23 +1076,61 @@ replay_relation_into_engine (WylFactReplayStore *store,
             (const gint64 *) value, rel->n_columns);
     if (rc != WYRELOG_E_OK)
       return rc;
+    if (dest != NULL) {
+      memcpy (dest, value, row_size);
+      dest += row_size;
+    }
   }
+  if (out_stored_rows != NULL)
+    *out_stored_rows = g_bytes_new_take (g_steal_pointer (&stored_rows),
+            stored_size);
   return WYRELOG_E_OK;
+}
+
+static gboolean
+replay_relation_has_queryable_schema (const ReplayRelation *rel)
+{
+  if (!rel->relation_visible || rel->n_columns > WYL_FACT_DATALOG_MAX_ARGS)
+    return FALSE;
+  for (gsize i = 0; i < rel->n_columns; i++) {
+    if (!wyl_fact_graph_program_query_column_is_visible (
+          rel->columns[i].column_type, rel->columns[i].visible))
+      return FALSE;
+  }
+  return TRUE;
 }
 
 static wyrelog_error_t
 replay_relations_into_engine (WylFactReplayStore *store,
     const wyl_policy_fact_graph_info_t *graph, GPtrArray *relations,
-    WylEngine *engine, WylFactReplayJobContext *job_context)
+    WylEngine *engine, WylFactReplayJobContext *job_context,
+    gboolean capture_stored_rows)
 {
   g_autoptr (GHashTable) compound_handles =
       g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
   for (guint i = 0; relations != NULL && i < relations->len; i++) {
-    wyrelog_error_t rc = replay_relation_into_engine (store, graph,
-            g_ptr_array_index (relations, i), engine, compound_handles,
-            job_context);
-    if (rc != WYRELOG_E_OK)
-      return rc;
+    ReplayRelation *rel = g_ptr_array_index (relations, i);
+    gboolean capture = capture_stored_rows
+        && replay_relation_has_queryable_schema (rel);
+    g_autoptr (GBytes) stored_rows = NULL;
+    if (store != NULL) {
+      wyrelog_error_t rc = replay_relation_into_engine (store, graph, rel,
+              engine, compound_handles, job_context,
+              capture ? &stored_rows : NULL);
+      if (rc != WYRELOG_E_OK)
+        return rc;
+    }
+    if (capture && stored_rows == NULL)
+      stored_rows = g_bytes_new_static ("", 0);
+    const wyl_fact_graph_program_relation_t schema = {
+      rel->namespace_id, rel->relation_name, rel->columns, rel->n_columns,
+    };
+    g_autoptr (GBytes) identity = wyl_fact_graph_program_schema_identity (
+      &schema, rel->schema_version);
+    g_autofree gchar *observed = g_strdup_printf ("%s_observed",
+            rel->wirelog_relation);
+    wyl_engine_set_fact_relation_schema (engine, observed, identity,
+        (guint) rel->n_columns, stored_rows);
   }
   return WYRELOG_E_OK;
 }
@@ -1203,7 +1254,8 @@ replay_with_replay_store_and_snapshot (wyl_policy_store_t *policy,
     WylFactReplayStore *replay_store,
     const wyl_policy_fact_graph_info_t *graph_info,
     const ReplayPolicyGraphSnapshot *policy_snapshot,
-    WylFactReplayJobContext *job_context, WylEngine **out_engine)
+    WylFactReplayJobContext *job_context, gboolean capture_stored_rows,
+    WylEngine **out_engine)
 {
   if (out_engine != NULL)
     *out_engine = NULL;
@@ -1216,7 +1268,8 @@ replay_with_replay_store_and_snapshot (wyl_policy_store_t *policy,
           (policy, graph_info, job_context, &captured);
     if (captured_rc == WYRELOG_E_OK)
       captured_rc = replay_with_replay_store_and_snapshot (policy,
-              replay_store, &captured.info, &captured, job_context, out_engine);
+              replay_store, &captured.info, &captured, job_context,
+              capture_stored_rows, out_engine);
     replay_policy_graph_snapshot_clear (&captured);
     return captured_rc;
   }
@@ -1243,21 +1296,9 @@ replay_with_replay_store_and_snapshot (wyl_policy_store_t *policy,
     wyl_engine_set_fact_rule_pack (engine,
         policy_snapshot->rule_pack.pack_version,
         policy_snapshot->rule_pack.digest);
-    for (guint i = 0; i < relations->len; i++) {
-      ReplayRelation *rel = g_ptr_array_index (relations, i);
-      const wyl_fact_graph_program_relation_t schema = {
-        rel->namespace_id, rel->relation_name, rel->columns, rel->n_columns,
-      };
-      g_autoptr (GBytes) identity = wyl_fact_graph_program_schema_identity (
-        &schema, rel->schema_version);
-      g_autofree gchar *observed = g_strdup_printf ("%s_observed",
-              rel->wirelog_relation);
-      wyl_engine_set_fact_relation_schema (engine, observed, identity);
-    }
     wyl_engine_set_owner (engine, WYL_ENGINE_OWNER_READ);
-    if (replay_store != NULL)
-      rc = replay_relations_into_engine (replay_store, graph_info, relations,
-              engine, job_context);
+    rc = replay_relations_into_engine (replay_store, graph_info, relations,
+            engine, job_context, capture_stored_rows);
   }
   if (rc != WYRELOG_E_OK) {
     g_clear_object (&engine);
@@ -1315,7 +1356,7 @@ replay_store_with_snapshot (wyl_policy_store_t *policy,
   }
 
   rc = replay_with_replay_store_and_snapshot (policy, replay_store,
-          graph_info, policy_snapshot, job_context, out_engine);
+          graph_info, policy_snapshot, job_context, TRUE, out_engine);
   if (replay_store != NULL) {
     wyrelog_error_t close_rc = wyl_fact_replay_store_close_checked
           (replay_store);
@@ -1912,7 +1953,7 @@ validate_replay_store_with_snapshot (wyl_policy_store_t *policy,
 {
   WylEngine *engine = NULL;
   wyrelog_error_t rc = replay_with_replay_store_and_snapshot (policy, store,
-          &snapshot->info, snapshot, job_context, &engine);
+          &snapshot->info, snapshot, job_context, FALSE, &engine);
   g_clear_object (&engine);
   g_autofree gchar *validated_digest = NULL;
   if (rc == WYRELOG_E_OK) {

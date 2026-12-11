@@ -440,12 +440,15 @@ wyrelog_error_t wyl_handle_snapshot_fact_graph_relations_guarded (
   wyl_fact_graph_tuple_cb cb, gpointer user_data,
   gboolean allow_inference, gboolean *out_inference_required);
 /* External query path: additionally bind its decoder to the pinned engine.
- * Mismatch refuses before evaluation and never requests inference retry. */
+ * Mismatch refuses before reading rows and never requests inference retry.
+ * Stored-only mode visits replayed input rows without calling the evaluator.
+ * A stored-row callback can set *stop to end the scan. */
 wyrelog_error_t wyl_handle_snapshot_fact_graph_relation_checked (
   WylHandle *self, const gchar *tenant_id, const gchar *graph_id,
   const gchar *relation, GBytes *schema_identity,
   wyl_fact_graph_tuple_cb cb, gpointer user_data,
-  gboolean allow_inference, gboolean *out_inference_required);
+  gboolean allow_inference, gboolean *out_inference_required,
+  gboolean stored_only, const gboolean *stop);
 typedef wyrelog_error_t (*wyl_fact_graph_status_cb) (const
     wyl_fact_graph_status_t * status, gpointer user_data);
 wyrelog_error_t wyl_handle_foreach_fact_graph_status (WylHandle * self,

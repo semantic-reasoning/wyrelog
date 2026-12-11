@@ -161,10 +161,14 @@ permission the existing route already checks:
 | Operation | Permission | Routes |
 |---|---|---|
 | `query` | `wr.datalog.query`, `wr.fact.read` | `POST /datalog/...`; `GET /facts/verify` |
-| `infer` | `wr.datalog.infer` | Datalog queries on graphs with a published rule pack (including base relations); also requires `query` |
+| `infer` | `wr.datalog.infer` | Inference-enabled Datalog queries on graphs with a published rule pack, including base relations. Also requires `query`. |
 | `insert` | `wr.fact.append` | the facts `:append` route |
 | `delete` | `wr.fact.retract` | the facts `:retract` route |
 | `update` | `wr.fact.update` | the facts `:update` routes |
+
+With `"infer":false`, a Datalog query uses the `query` operation and reads
+stored rows without evaluating rules. Tenant, graph, guard and visibility
+checks apply in both modes.
 
 The check is per operation. An `insert`-only credential is refused on retract
 and update, although all three are fact mutations.
