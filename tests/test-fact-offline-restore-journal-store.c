@@ -266,6 +266,58 @@ offline_restore_schema_migration_rejects_other_partial_shapes (void)
   }
 }
 
+static gchar *schema_object_sql (sqlite3 *db, const gchar *name);
+
+/* Receipts as they were after the graph_count migration and before #1594
+ * added terminal_proof. */
+#define GRAPH_COUNT_RECEIPTS_SQL \
+  "CREATE TABLE fact_offline_restore_receipts (" \
+  "operation_uuid TEXT PRIMARY KEY,tenant_id TEXT NOT NULL," \
+  "scope TEXT NOT NULL CHECK(scope IN ('tenant','graph'))," \
+  "selected_graph_id TEXT,manifest_sha256 BLOB NOT NULL CHECK(" \
+  "typeof(manifest_sha256)='blob' AND length(manifest_sha256)=32)," \
+  "final_revision INTEGER NOT NULL CHECK(typeof(final_revision)='integer' " \
+  "AND final_revision>=1)," \
+  "terminal_state TEXT NOT NULL CHECK(terminal_state IN " \
+  "('aborted','committed'))," \
+  "completed_at INTEGER NOT NULL CHECK(typeof(completed_at)='integer' " \
+  "AND completed_at>=0)," \
+  "graph_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_count)=" \
+  "'integer' AND graph_count BETWEEN 0 AND 1024)," \
+  "CHECK((scope='tenant' AND selected_graph_id IS NULL) OR " \
+  "(scope='graph' AND selected_graph_id IS NOT NULL)));"
+
+static gchar *
+strip_sql_whitespace (const gchar *sql)
+{
+  GString *stripped = g_string_new (NULL);
+  for (const gchar * cursor = sql; *cursor != '\0'; cursor++) {
+    if (!g_ascii_isspace (*cursor))
+      g_string_append_c (stripped, *cursor);
+  }
+  return g_string_free (stripped, FALSE);
+}
+
+/* A migrated receipts table stores the same SQL as a fresh store's, apart
+ * from whitespace. */
+static void
+assert_receipts_sql_matches_fresh (sqlite3 *db)
+{
+  g_autoptr (wyl_policy_store_t) fresh = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &fresh), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (fresh), ==, WYRELOG_E_OK);
+  g_autofree gchar *fresh_sql = schema_object_sql (wyl_policy_store_get_db
+            (fresh), "fact_offline_restore_receipts");
+  g_autofree gchar *migrated_sql = schema_object_sql (db,
+          "fact_offline_restore_receipts");
+  g_autofree gchar *fresh_stripped = strip_sql_whitespace (fresh_sql);
+  g_autofree gchar *migrated_stripped = strip_sql_whitespace (migrated_sql);
+  g_assert_cmpstr (migrated_stripped, ==, fresh_stripped);
+  g_assert_nonnull (strstr (fresh_stripped, "graph_count"));
+  g_assert_nonnull (strstr (fresh_stripped,
+      "terminal_proofTEXTNOTNULLDEFAULT'proved'"));
+}
+
 static void
 offline_restore_receipt_graph_count_migration (void)
 {
@@ -327,7 +379,13 @@ offline_restore_receipt_graph_count_migration (void)
   g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (store,
       "legacy-commit", &receipt), ==, WYRELOG_E_OK);
   g_assert_cmpuint (receipt->graph_count, ==, 1);
+  g_assert_false (receipt->terminal_proof_forced);
   wyl_policy_offline_restore_receipt_free (receipt);
+  /* One create_schema carries a legacy table through graph_count and then
+   * terminal_proof, and every row reads as proved. */
+  g_assert_cmpint (row_count (store,
+      "fact_offline_restore_receipts WHERE terminal_proof='proved'"), ==, 3);
+  assert_receipts_sql_matches_fresh (db);
   g_clear_pointer (&store, wyl_policy_store_close);
   g_assert_cmpint (open_encrypted_store (store_path, key_path, &store), ==,
       WYRELOG_E_OK);
@@ -336,6 +394,7 @@ offline_restore_receipt_graph_count_migration (void)
   g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (store,
       "legacy-commit", &receipt), ==, WYRELOG_E_OK);
   g_assert_cmpuint (receipt->graph_count, ==, 1);
+  g_assert_false (receipt->terminal_proof_forced);
   wyl_policy_offline_restore_receipt_free (receipt);
   g_clear_pointer (&store, wyl_policy_store_close);
   remove_test_directory (directory);
@@ -492,6 +551,191 @@ offline_restore_receipt_graph_count_migration_rolls_back (void)
   g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
   g_assert_cmpint (sqlite3_column_int (stmt, 0), ==, 1);
   sqlite3_finalize (stmt);
+}
+
+/* Receipts gained terminal_proof (#1594): whether the terminal proof was
+ * forced.  Every receipt written before the column existed was written by
+ * a terminalize or abort that proved its outcome, so the default 'proved'
+ * is true for all of them and no backfill is needed. */
+static void
+offline_restore_receipt_terminal_proof_migration (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *directory = g_dir_make_tmp
+        ("wyl-restore-receipt-proof-migration-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (directory);
+  g_autofree gchar *store_path = g_build_filename (directory,
+          "policy.store", NULL);
+  g_autofree gchar *key_path = g_build_filename (directory,
+          "policy.key", NULL);
+  g_assert_true (write_policy_key (key_path));
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  g_assert_cmpint (open_encrypted_store (store_path, key_path, &store), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  g_assert_cmpint (row_count (store,
+      "pragma_table_info('fact_offline_restore_receipts') "
+      "WHERE name='terminal_proof'"), ==, 1);
+  const gchar *graph_count_schema =
+      "DROP TABLE fact_offline_restore_receipts;"
+      GRAPH_COUNT_RECEIPTS_SQL
+      "INSERT INTO fact_offline_restore_receipts(operation_uuid,tenant_id,"
+      "scope,selected_graph_id,manifest_sha256,final_revision,"
+      "terminal_state,completed_at,graph_count) VALUES"
+      "('old-abort','tenant-a','tenant',NULL,zeroblob(32),1,'aborted',100,0),"
+      "('old-graph-abort','tenant-a','graph','alpha',zeroblob(32),1,"
+      "'aborted',100,1),"
+      "('old-commit','tenant-a','tenant',NULL,zeroblob(32),2,'committed',"
+      "101,1);"
+      "INSERT INTO fact_offline_restore_terminal_history(operation_uuid,"
+      "tenant_id,scope,graph_id,replacement_uuid,old_provisioning_uuid,"
+      "store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,attempt,created_at,updated_at) VALUES"
+      "('old-commit','tenant-a','tenant','alpha','replacement','old',"
+      "'store',1,1,1,1,2,'alpha.db','verified',0,100,101);";
+  g_assert_cmpint (sqlite3_exec (db, graph_count_schema, NULL, NULL, NULL),
+      ==, SQLITE_OK);
+  g_assert_cmpint (row_count (store,
+      "pragma_table_info('fact_offline_restore_receipts') "
+      "WHERE name='terminal_proof'"), ==, 0);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (row_count (store,
+      "fact_offline_restore_receipts WHERE terminal_proof='proved'"), ==, 3);
+  static const gchar *const operations[] = {
+    "old-abort", "old-graph-abort", "old-commit",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (operations); i++) {
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (store,
+        operations[i], &receipt), ==, WYRELOG_E_OK);
+    g_assert_false (receipt->terminal_proof_forced);
+    wyl_policy_offline_restore_receipt_free (receipt);
+  }
+  assert_receipts_sql_matches_fresh (db);
+  g_clear_pointer (&store, wyl_policy_store_close);
+  g_assert_cmpint (open_encrypted_store (store_path, key_path, &store), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (row_count (store,
+      "fact_offline_restore_receipts WHERE terminal_proof='proved'"), ==, 3);
+  g_clear_pointer (&store, wyl_policy_store_close);
+  remove_test_directory (directory);
+}
+
+/* The column is added inside create_schema's offline-restore savepoint.
+ * Every offline-restore object is present, so the DDL step is skipped; the
+ * receipts table matches the graph_count form, so the ALTER runs; then
+ * validation finds the forged no-delete guard and answers POLICY.  The
+ * savepoint rolls the ALTER back and the store is left as it was. */
+static void
+offline_restore_receipt_terminal_proof_migration_rolls_back (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  const gchar *graph_count_schema =
+      "DROP TABLE fact_offline_restore_receipts;"
+      GRAPH_COUNT_RECEIPTS_SQL
+      "INSERT INTO fact_offline_restore_receipts(operation_uuid,tenant_id,"
+      "scope,selected_graph_id,manifest_sha256,final_revision,"
+      "terminal_state,completed_at,graph_count) VALUES"
+      "('old-abort','tenant-a','tenant',NULL,zeroblob(32),1,'aborted',100,0);"
+      "DROP TRIGGER fact_offline_restore_terminal_history_no_delete;"
+      "CREATE TRIGGER fact_offline_restore_terminal_history_no_delete "
+      "BEFORE DELETE ON fact_offline_restore_terminal_history BEGIN "
+      "SELECT RAISE(ABORT,'forged'); END;";
+  g_assert_cmpint (sqlite3_exec (db, graph_count_schema, NULL, NULL, NULL),
+      ==, SQLITE_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==,
+      WYRELOG_E_POLICY);
+  g_assert_cmpint (row_count (store,
+      "pragma_table_info('fact_offline_restore_receipts') "
+      "WHERE name='terminal_proof'"), ==, 0);
+  g_assert_cmpint (row_count (store,
+      "fact_offline_restore_receipts WHERE operation_uuid='old-abort'"), ==,
+      1);
+}
+
+/* Only a committed tenant restore may record a forced proof, both in the
+ * column CHECK and in create_schema's content validation. */
+static void
+offline_restore_receipt_terminal_proof_check (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  g_assert_cmpint (wyl_policy_store_open (NULL, &store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  static const gchar *const refused[] = {
+    "('forced-abort','tenant-a','tenant',NULL,zeroblob(32),1,'aborted',100,"
+    "0,'forced');",
+    "('forced-graph','tenant-a','graph','alpha',zeroblob(32),2,'committed',"
+    "100,1,'forced');",
+    "('forced-graph-abort','tenant-a','graph','alpha',zeroblob(32),1,"
+    "'aborted',100,1,'forced');",
+    "('unknown-proof','tenant-a','tenant',NULL,zeroblob(32),1,'aborted',100,"
+    "0,'assumed');",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (refused); i++) {
+    g_autofree gchar *insert = g_strconcat
+          ("INSERT INTO fact_offline_restore_receipts(operation_uuid,"
+            "tenant_id,scope,selected_graph_id,manifest_sha256,final_revision,"
+            "terminal_state,completed_at,graph_count,terminal_proof) VALUES",
+            refused[i], NULL);
+    g_assert_cmpint (sqlite3_exec (db, insert, NULL, NULL, NULL) & 0xff, ==,
+        SQLITE_CONSTRAINT);
+  }
+  g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==, 0);
+  g_assert_cmpint (sqlite3_exec (db,
+      "INSERT INTO fact_offline_restore_receipts(operation_uuid,tenant_id,"
+      "scope,selected_graph_id,manifest_sha256,final_revision,"
+      "terminal_state,completed_at,graph_count,terminal_proof) VALUES"
+      "('forced-commit','tenant-a','tenant',NULL,zeroblob(32),2,"
+      "'committed',100,1,'forced');"
+      "INSERT INTO fact_offline_restore_terminal_history(operation_uuid,"
+      "tenant_id,scope,graph_id,replacement_uuid,old_provisioning_uuid,"
+      "store_uuid,tenant_lifecycle_generation,"
+      "tenant_reconciliation_generation,graph_lifecycle_generation,"
+      "graph_reconciliation_generation,journal_revision,companion_basename,"
+      "phase,attempt,created_at,updated_at,terminal_lifecycle_state) VALUES"
+      "('forced-commit','tenant-a','tenant','alpha','replacement','old',"
+      "'store',1,1,1,1,2,'alpha.db','verified',0,100,100,'sealed');",
+      NULL, NULL, NULL), ==, SQLITE_OK);
+  /* A valid forced committed tenant receipt passes the open-time check and
+   * reads back as forced. */
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==, WYRELOG_E_OK);
+  WylPolicyOfflineRestoreReceipt *receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (store,
+      "forced-commit", &receipt), ==, WYRELOG_E_OK);
+  g_assert_true (receipt->terminal_proof_forced);
+  g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+  wyl_policy_offline_restore_receipt_free (receipt);
+  /* A row that slipped past the CHECK is refused at the next open. */
+  g_assert_cmpint (sqlite3_exec (db,
+      "PRAGMA ignore_check_constraints=ON;"
+      "INSERT INTO fact_offline_restore_receipts(operation_uuid,tenant_id,"
+      "scope,selected_graph_id,manifest_sha256,final_revision,"
+      "terminal_state,completed_at,graph_count,terminal_proof) VALUES"
+      "('forced-abort','tenant-a','tenant',NULL,zeroblob(32),1,'aborted',"
+      "100,0,'forced');"
+      "INSERT INTO fact_offline_restore_receipts(operation_uuid,tenant_id,"
+      "scope,selected_graph_id,manifest_sha256,final_revision,"
+      "terminal_state,completed_at,graph_count,terminal_proof) VALUES"
+      "('unknown-proof','tenant-a','tenant',NULL,zeroblob(32),1,'aborted',"
+      "100,0,'assumed');"
+      "PRAGMA ignore_check_constraints=OFF;", NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  /* The lookup accepts only the two known proofs. */
+  receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (store,
+      "unknown-proof", &receipt), ==, WYRELOG_E_POLICY);
+  g_assert_null (receipt);
+  g_assert_cmpint (wyl_policy_store_create_schema (store), ==,
+      WYRELOG_E_POLICY);
 }
 
 static GBytes *
@@ -2264,6 +2508,13 @@ tenant_published_forward_movement (gconstpointer data)
     g_assert_cmpstr (zeta, ==, "active");
     g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==,
         1);
+    g_assert_cmpint (row_count (store, "fact_offline_restore_receipts WHERE "
+        "terminal_proof='proved'"), ==, 1);
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (store,
+        record->operation_uuid, &receipt), ==, WYRELOG_E_OK);
+    g_assert_false (receipt->terminal_proof_forced);
+    wyl_policy_offline_restore_receipt_free (receipt);
     g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==,
         0);
     g_assert_cmpint (row_count (store, "fact_tenant_restore_replacements"),
@@ -3294,6 +3545,12 @@ main (int argc, char **argv)
       offline_restore_receipt_graph_count_migration);
   g_test_add_func ("/fact/offline-restore-journal-store/receipt-graph-count-migration-rollback",
       offline_restore_receipt_graph_count_migration_rolls_back);
+  g_test_add_func ("/fact/offline-restore-journal-store/receipt-terminal-proof-migration",
+      offline_restore_receipt_terminal_proof_migration);
+  g_test_add_func ("/fact/offline-restore-journal-store/receipt-terminal-proof-migration-rollback",
+      offline_restore_receipt_terminal_proof_migration_rolls_back);
+  g_test_add_func ("/fact/offline-restore-journal-store/receipt-terminal-proof-check",
+      offline_restore_receipt_terminal_proof_check);
   static const struct
   {
     const gchar *name;
