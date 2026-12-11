@@ -26,7 +26,6 @@ wyl_fact_datalog_query_set_pre_snapshot_hook_for_test (
 #endif
 
 #define WYL_FACT_DATALOG_QUERY_MAX_LEN 512
-#define WYL_FACT_DATALOG_MAX_ARGS 32
 
 typedef enum
 {
@@ -389,9 +388,8 @@ schema_is_query_visible (const wyl_policy_fact_relation_schema_column_info_t
     *cols, gsize n_cols)
 {
   for (gsize i = 0; i < n_cols; i++) {
-    if (!cols[i].visible)
-      return FALSE;
-    if (g_strcmp0 (cols[i].column_type, "compound_ref") == 0)
+    if (!wyl_fact_graph_program_query_column_is_visible (cols[i].column_type,
+        cols[i].visible))
       return FALSE;
   }
   return TRUE;
@@ -499,7 +497,8 @@ wyl_fact_datalog_query_json (WylHandle *handle,
     rc = wyl_handle_snapshot_fact_graph_relation_checked (handle,
             opts->tenant_id, opts->graph_id,
             snapshot_relation, schema_identity, collect_tuple, &ctx,
-            opts->allow_inference, opts->out_inference_required);
+            opts->allow_inference, opts->out_inference_required,
+            opts->stored_only, &ctx.truncated);
 
   if (rc == WYRELOG_E_OK) {
     g_autoptr (GString) body = g_string_new ("{\"ok\":true,\"tenant_id\":");
@@ -523,8 +522,11 @@ wyl_fact_datalog_query_json (WylHandle *handle,
     }
     g_string_append (body, "],\"rows\":[");
     g_string_append_len (body, rows->str, rows->len);
-    g_string_append_printf (body, "],\"row_count\":%u,\"truncated\":%s}",
+    g_string_append_printf (body, "],\"row_count\":%u,\"truncated\":%s",
         ctx.row_count, ctx.truncated ? "true" : "false");
+    if (opts->stored_only)
+      g_string_append (body, ",\"inferred\":false");
+    g_string_append_c (body, '}');
     *out_json = g_string_free (g_steal_pointer (&body), FALSE);
     if (out_truncated != NULL)
       *out_truncated = ctx.truncated;

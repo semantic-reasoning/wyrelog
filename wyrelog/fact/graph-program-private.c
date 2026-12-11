@@ -39,6 +39,13 @@ wyl_fact_graph_program_wire_type (const gchar *column_type)
   return NULL;
 }
 
+gboolean
+wyl_fact_graph_program_query_column_is_visible (const gchar *type,
+    gboolean visible)
+{
+  return visible && g_strcmp0 (type, "compound_ref") != 0;
+}
+
 GBytes *
 wyl_fact_graph_program_schema_identity (
   const wyl_fact_graph_program_relation_t *relation, guint32 version)

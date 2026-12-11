@@ -323,14 +323,14 @@ count_i64 (wyl_fact_store_t *store, const gchar *sql, gint64 *out_value)
 
 #ifdef WYL_HAS_AUDIT
 /* The control-plane record for a fact lifecycle operation.  Matched on the
- * four fields the emitter fills; deny_origin and request_id are checked
- * separately where they matter. */
+ * fields supplied by the test. */
 typedef struct
 {
   const gchar *subject_id;
   const gchar *action;
   const gchar *resource_id;
   const gchar *deny_reason;
+  const gchar *deny_origin;
   const gchar *request_id;
   gboolean require_allow;
   guint matches;
@@ -344,13 +344,14 @@ lifecycle_audit_probe_cb (const gchar *id, gint64 created_at_us,
 {
   (void) id;
   (void) created_at_us;
-  (void) deny_origin;
   LifecycleAuditProbe *probe = user_data;
   if (g_strcmp0 (subject_id, probe->subject_id) == 0
       && g_strcmp0 (action, probe->action) == 0
       && g_strcmp0 (resource_id, probe->resource_id) == 0
       && (probe->deny_reason == NULL
       || g_strcmp0 (deny_reason, probe->deny_reason) == 0)
+      && (probe->deny_origin == NULL
+      || g_strcmp0 (deny_origin, probe->deny_origin) == 0)
       && (probe->request_id == NULL
       || g_strcmp0 (request_id, probe->request_id) == 0)
       && (!probe->require_allow || decision == WYL_DECISION_ALLOW))
@@ -1792,13 +1793,47 @@ check_rule_pack_http_contract (WylHandle *handle, SoupSession *session,
   g_assert_cmpuint (status, ==, 200);
   const gchar *query_path = "/datalog/__wr_default/rule-packs/query";
   const gchar *derived_query = "{\"query\":\"big(O)\",\"limit\":10}";
+  const gchar *stored_query = "{\"infer\":false,\"query\":\"big(O)\"}";
+  g_assert_cmpint (send_raw (session, "POST", base_url,
+      "/facts/__wr_default/rule-packs/big:append",
+      "tenant=__wr_default&namespace=shop&schema_version=1&batch_id=big-seed&"
+      "idempotency_key=big-seed&" FACT_GUARD, admin_token,
+      "order_id\nstored\n", &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  gint before = wyl_engine_fact_snapshot_count_for_test ();
+  g_clear_pointer (&request_id, g_free);
+  g_assert_cmpint (send_raw_with_request_id (session, "POST", base_url,
+      query_path, "tenant=__wr_default&" FACT_GUARD, admin_token, stored_query,
+      &status, &body, &request_id, NULL), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (body, "\"inferred\":false"));
+  g_assert_nonnull (strstr (body, "\"rows\":[{\"O\":\"stored\"}]"));
+  g_assert_cmpint (wyl_engine_fact_snapshot_count_for_test (), ==, before);
+#ifdef WYL_HAS_AUDIT
+  LifecycleAuditProbe stored_audit = {
+    .subject_id = "facts-admin",
+    .action = "datalog_query",
+    .resource_id = "__wr_default/rule-packs/big",
+    .deny_reason = "allow",
+    .deny_origin = "rows=1 truncated=false mode=stored",
+    .request_id = request_id,
+    .require_allow = TRUE,
+  };
+  g_assert_true (is_request_id_shape (request_id));
+  g_assert_cmpint (wyl_policy_store_foreach_audit_event (policy,
+      lifecycle_audit_probe_cb, &stored_audit), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (stored_audit.matches, ==, 1);
+#endif
   rc = send_raw (session, "POST", base_url, query_path,
           "tenant=__wr_default&" FACT_GUARD, admin_token, derived_query,
           &status, &body);
   g_assert_cmpint (rc, ==, 0);
   g_assert_cmpuint (status, ==, 200);
-  g_assert_nonnull (strstr (body, "\"row_count\":1"));
-  g_assert_nonnull (strstr (body, "large"));
+  g_assert_nonnull (strstr (body, "\"row_count\":2"));
+  g_assert_nonnull (strstr (body, "{\"O\":\"large\"}"));
+  g_assert_nonnull (strstr (body, "{\"O\":\"stored\"}"));
+  g_assert_null (strstr (body, "\"inferred\""));
+  g_assert_cmpint (wyl_engine_fact_snapshot_count_for_test (), >, before);
 
   /* Query-only and infer-only subjects cannot evaluate a packed graph.
    * Base relation snapshots also evaluate the whole program. */
@@ -1819,7 +1854,14 @@ check_rule_pack_http_contract (WylHandle *handle, SoupSession *session,
         WYRELOG_E_OK);
     wyl_handle_set_login_skip_mfa_allowed (handle, FALSE);
     g_autofree gchar *token = wyl_client_dup_access_token (client);
-    const gchar *queries[] = { derived_query, "{\"query\":\"orders(O,A)\"}" };
+    g_assert_cmpint (send_raw (session, "POST", base_url, query_path,
+        "tenant=__wr_default&" FACT_GUARD, token, stored_query, &status,
+        &body), ==, 0);
+    g_assert_cmpuint (status, ==, i == 0 ? 200 : 403);
+    if (i == 0)
+      g_assert_nonnull (strstr (body, "\"rows\":[{\"O\":\"stored\"}]"));
+    const gchar *queries[] = { derived_query, "{\"query\":\"orders(O,A)\"}",
+                               "{\"query\":\"big(O)\",\"infer\":true}" };
     for (guint q = 0; q < G_N_ELEMENTS (queries); q++) {
       gint before = wyl_engine_fact_snapshot_count_for_test ();
       g_assert_cmpint (send_raw (session, "POST", base_url, query_path,
@@ -1830,6 +1872,17 @@ check_rule_pack_http_contract (WylHandle *handle, SoupSession *session,
       g_assert_cmpint (wyl_engine_fact_snapshot_count_for_test (), ==, before);
     }
   }
+  g_assert_cmpint (send_raw (session, "POST", base_url,
+      "/facts/__wr_default/rule-packs/big:retract",
+      "tenant=__wr_default&namespace=shop&schema_version=1&batch_id=big-retract&"
+      "idempotency_key=big-retract&" FACT_GUARD, admin_token,
+      "order_id\nstored\n", &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_cmpint (send_raw (session, "POST", base_url, query_path,
+      "tenant=__wr_default&" FACT_GUARD, admin_token, stored_query,
+      &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (body, "\"rows\":[]"));
 
   /* Refused: the reason, the rule and the atom; nothing is stored. */
   rc = send_raw (session, "POST", base_url, "/facts/rule-pack/register",
@@ -4335,6 +4388,25 @@ check_fact_http_contract (WylHandle *handle, SoupServer *server,
       return 340 + (gint) i;
   }
 
+  const gchar *invalid_infer_bodies[] = {
+    "{\"query\":\"orders(O,A)\",\"infer\":null}",
+    "{\"query\":\"orders(O,A)\",\"infer\":\"false\"}",
+    "{\"query\":\"orders(O,A)\",\"infer\":0}",
+    "{\"query\":\"orders(O,A)\",\"infer\":{}}",
+    "{\"query\":\"orders(O,A)\",\"infer\":[]}",
+    "{\"query\":\"orders(O,A)\",\"infer\":falsejunk}",
+    "{\"query\":\"orders(O,A)\",\"infer\":false,\"in\\u0066er\":true}",
+    "{\"query\":\"orders(O,A)\",\"infer\":false} false",
+    "{\"query\":\"orders(O,A)\",\"unknown\":[1e+2,{\"bad\":}]}",
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (invalid_infer_bodies); i++) {
+    g_assert_cmpint (send_raw (session, "POST", base_url,
+        "/datalog/__wr_default/orders/query", datalog_query, admin_token,
+        invalid_infer_bodies[i], &status, &body), ==, 0);
+    g_assert_cmpuint (status, ==, 400);
+    g_assert_nonnull (strstr (body, "\"invalid_datalog_request\""));
+  }
+
   g_clear_pointer (&body, g_free);
   rc = send_raw (session, "POST", base_url,
           "/datalog/__wr_default/orders/query", datalog_query, admin_token,
@@ -4359,6 +4431,27 @@ check_fact_http_contract (WylHandle *handle, SoupServer *server,
         (guint) path_absent, error_code != NULL ? error_code : "(none)");
     return 332;
   }
+
+  g_assert_cmpint (send_raw (session, "POST", base_url,
+      "/datalog/__wr_default/orders/query", datalog_query, admin_token,
+      "{\"query\":\"orders(O,42)\",\"in\\u0066er\":false,\"limit\":1.0,"
+      "\"client_context\":[-1.5e+2,{\"infer\":true},null]}",
+      &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (body, "\"columns\":[\"O\"],\"rows\":[{\"O\":\"o-1\"}]"));
+  g_assert_nonnull (strstr (body, "\"truncated\":false,\"inferred\":false"));
+  g_assert_cmpint (send_raw (session, "POST", base_url,
+      "/datalog/__wr_default/orders/query", datalog_query, admin_token,
+      "{\"query\":\"orders(O,_)\",\"client_context\":{\"infer\":false},\"limit\":1.0}",
+      &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (body, "\"rows\":[{\"O\":\"o-1\"}]"));
+  g_assert_null (strstr (body, "\"inferred\""));
+  g_assert_cmpint (send_raw (session, "POST", base_url,
+      "/datalog/__wr_default/orders/query", datalog_query, admin_token,
+      "{\"query\":\"orders(O,_)\",\"infer\":true}", &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (body, "\"columns\":[\"O\"],\"rows\":[{\"O\":\"o-1\"}]"));
 
   g_clear_pointer (&body, g_free);
   rc = send_raw (session, "POST", base_url,
@@ -4466,6 +4559,12 @@ check_fact_http_contract (WylHandle *handle, SoupServer *server,
   if (status != 200 || strstr (body, "\"row_count\":1100") == NULL ||
       strstr (body, "\"truncated\":true") == NULL)
     return 354;
+  g_assert_cmpint (send_raw (session, "POST", base_url,
+      "/datalog/__wr_default/bulk/query", bulk_datalog_query, admin_token,
+      "{\"query\":\"orders(O,_)\",\"infer\":false,\"limit\":1101}",
+      &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (body, "\"row_count\":1100,\"truncated\":true,"));
 
   g_clear_pointer (&body, g_free);
   g_autofree gchar *create_null_bulk_query = g_strdup_printf
@@ -6205,6 +6304,9 @@ check_live_empty_schema (WylHandle *handle, SoupServer *server,
       "schema_version=1&relation_visible=false&" FACT_GUARD, schema, NULL);
   identity_http_post (session, base_url, reader_token, query_path, guard,
       "{\"query\":\"hidden(O,A)\",\"output\":\"json\"}", 403,
+      "datalog_relation_denied");
+  identity_http_post (session, base_url, reader_token, query_path, guard,
+      "{\"query\":\"hidden(O,A)\",\"infer\":false}", 403,
       "datalog_relation_denied");
 
   g_autoptr (WylFactGraphRuntimeManager) manager =

@@ -1971,8 +1971,8 @@ permissions: a service principal cannot hold them.
 | `wr.fact.update` | `fact update` (the `:update` routes), an atomic retract and assert in one relation or across a graph's relations |
 | `wr.fact.forget` | `fact forget` (the `:forget` route), which erases a batch irreversibly |
 | `wr.fact.repair` | the `:repair` route for orphaned rows |
-| `wr.datalog.query` | `datalog query` (`POST /datalog/...`) over stored relations |
-| `wr.datalog.infer` | every Datalog query against a graph whose published engine contains a rule pack, in addition to `wr.datalog.query` |
+| `wr.datalog.query` | `datalog query` (`POST /datalog/...`) over registered queries |
+| `wr.datalog.infer` | inference-enabled Datalog queries against a graph whose published engine contains a rule pack, in addition to `wr.datalog.query` |
 | `wr.schema.manage` | schema and rule-pack registration and schema status |
 
 `wr.system_admin` and `wr.service_admin` hold all of them, `wr.svc_agent` holds
@@ -2137,6 +2137,30 @@ page reflects its own read snapshot. An existing empty graph returns
 `404 graph_not_found`. Builds with the fact store disabled return
 `503 fact_store_disabled`.
 
+### Read stored rows over HTTP
+
+Send `{"query":"reach(X,Y)","infer":false}` to
+`POST /datalog/<tenant>/<graph>/query` with the usual bearer and guard
+parameters. The endpoint is also available on remote human ingress. It reads
+the live stored rows of the pinned graph generation without evaluating rules,
+including for a relation that is a rule head. The response adds
+`"inferred":false` and the `datalog_query` audit detail includes `mode=stored`.
+These reads use `wr.datalog.query` and the existing relation and column
+visibility checks. Data credentials use the `query` operation.
+
+Omitting `infer` or passing `true` selects the existing behavior. Specify
+`infer` at most once as a top-level JSON boolean. Invalid values and duplicate
+`infer` members return `400 invalid_datalog_request`. Both modes use the
+same atom filters and response limit, including the schema's `max_rows` cap.
+Row order is unspecified.
+
+The published engine retains a packed copy of live input rows for
+query-visible schemas. This lets a stored read use the same schema and
+generation as an inference-enabled read during refresh or replay. The stored
+row payload uses eight bytes per column per live row. One million live rows
+with 32 columns use about 244 MiB for this payload, and a refresh can retain
+both generations while readers still hold the previous one.
+
 ### Rule packs
 
 For reproducible acceptance commands, platform evidence and workload observations,
@@ -2152,12 +2176,13 @@ other graphs remain available.
 Rules execute when a Datalog query snapshots the engine. Derived rows are
 query results, not new durable fact batches. Appends, retractions and forgets rebuild
 the engine so subsequent queries derive from the current facts. A query still
-accepts one allowlisted relation atom; it cannot supply inline rules. Both
+accepts one allowlisted relation atom. When inference is enabled, both
 `wr.datalog.query` and `wr.datalog.infer` are required for a packed graph,
-including queries of base relations, because Wirelog evaluates the whole
-program when a snapshot needs evaluation; unchanged reads can reuse its model. Data credentials need both `query` and `infer`
-operations and their issuer's corresponding permissions. Graphs without a
-pack retain the existing query-only permission behavior.
+including queries of base relations. Wirelog evaluates the whole program when
+a snapshot needs evaluation. Unchanged reads can reuse its model. In this mode,
+data credentials need both `query` and `infer` operations and their issuer's
+corresponding permissions. Queries against graphs without a pack need only the
+query permission.
 
 **There is no end-to-end per-query work/time/cancellation guarantee.** The
 pinned evaluator has memory admission and join-output controls, but Wyrelog's
@@ -3083,7 +3108,7 @@ rotated, and again on every use:
 | Operation | Owner must hold | Routes it opens |
 | --- | --- | --- |
 | `query` | `wr.datalog.query` and `wr.fact.read` | `POST /datalog/<tenant>/<graph>/query`, `GET /facts/verify` |
-| `infer` | `wr.datalog.infer` | Datalog queries on graphs with a published rule pack; also needs `query` |
+| `infer` | `wr.datalog.infer` | Inference-enabled Datalog queries on graphs with a published rule pack. Also needs `query`. |
 | `insert` | `wr.fact.append` | `POST /facts/<tenant>/<graph>/<relation>:append` |
 | `delete` | `wr.fact.retract` | the facts `:retract` route |
 | `update` | `wr.fact.update` | the facts `:update` routes |

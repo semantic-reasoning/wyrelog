@@ -77,7 +77,7 @@ struct _WylEngine
   /* Immutable before publication; authorization follows the pinned engine. */
   guint32 fact_rule_pack_version;
   guint8 fact_rule_pack_digest[32];
-  /* Owned query-decoder identities captured with this graph's program. */
+  /* Owned query-decoder identities and stored rows of this generation. */
   GHashTable *fact_relation_schemas;
 };
 
@@ -189,9 +189,12 @@ void wyl_engine_set_fact_rule_pack (WylEngine *engine, guint32 version,
     const guint8 digest[32]);
 gboolean wyl_engine_has_fact_rule_pack (WylEngine *engine);
 void wyl_engine_set_fact_relation_schema (WylEngine *engine,
-    const gchar *relation, GBytes *identity);
+    const gchar *relation, GBytes *identity, guint width, GBytes *rows);
 gboolean wyl_engine_fact_relation_schema_matches (WylEngine *engine,
     const gchar *relation, GBytes *identity);
+wyrelog_error_t wyl_engine_visit_fact_relation_rows (WylEngine *engine,
+    const gchar *relation, WylTupleCallback cb, gpointer user_data,
+    const gboolean *stop);
 
 #ifdef WYL_TEST_HANDLE_SEAMS
 gint wyl_engine_fact_snapshot_count_for_test (void);

@@ -329,7 +329,7 @@ class Workflow:
         listing = self.run('tenant', 'list', token=admin).stdout
         assert 'tenant=alice-delete ' not in listing, listing
 
-    def verify_lifecycle(self, admin_totp, verify_data=None):
+    def verify_lifecycle(self, admin_totp, human_connection, verify_data=None):
         admin = self.login('admin', admin_totp)
         self.session('refresh', admin)
         self.run('user', 'create', '--subject', 'alice', token=admin[0])
@@ -343,7 +343,7 @@ class Workflow:
         tenant, graph = 'alice-tenant', 'demo'
         self.run('tenant', 'create', '--name', tenant, token=alice[0])
         for permission in ('wr.graph.manage', 'wr.schema.manage', 'wr.fact.append',
-                           'wr.datalog.query', 'wr.datalog.infer'):
+                           'wr.datalog.query'):
             self.arm(permission, tenant, alice[0])
         scoped = self.login('alice', code, tenant)
         target = ('--tenant', tenant, '--graph', graph)
@@ -364,6 +364,22 @@ class Workflow:
                          encoding='ascii')
         self.run('fact', 'rule-pack', 'register', *target, '--file', str(rules),
                  token=scoped[0])
+        headers = {'Authorization': 'Bearer ' + scoped[0].read_text(encoding='ascii').strip(),
+                   'Content-Type': 'application/json'}
+        guard = urlencode({'tenant': tenant, 'guard_timestamp': time.time_ns() // 1000,
+                           'guard_loc_class': 'trusted', 'guard_risk': 0})
+        path = f'/datalog/{tenant}/{graph}/query?{guard}'
+        status, body = request(human_connection(), path, 'POST',
+                               body=b'{"query":"edge(X,Y)","infer":false}', headers=headers)
+        assert status == 200, (status, body)
+        stored = json.loads(body)
+        assert stored['inferred'] is False, stored
+        assert {(row['X'], row['Y']) for row in stored['rows']} == {('a', 'b'), ('b', 'c')}
+        status, body = request(human_connection(), path, 'POST',
+                               body=b'{"query":"edge(X,Y)"}', headers=headers)
+        assert status == 403 and json.loads(body)['error'] == 'datalog_inference_denied', (
+            status, body)
+        self.arm('wr.datalog.infer', tenant, alice[0])
         result = self.run('datalog', 'query', *target, '--query', 'reachable(X,Y)',
                           '--output', 'json', '--limit', '10', token=scoped[0])
         rows = {(row['X'], row['Y']) for row in json.loads(result.stdout)['rows']}
@@ -425,11 +441,11 @@ def verify_data_query(connection, human_connection, local_connection, local, dat
         assert secret not in result.stdout and secret not in result.stderr, 'credential issue leaked a secret'
         return path.read_bytes()
 
-    def query(bearer, status, scope=tenant, graph='demo', atom='reachable(X,Y)'):
+    def query(bearer, status, scope=tenant, graph='demo', atom='reachable(X,Y)', **options):
         guard = urlencode({'tenant': scope, 'guard_timestamp': time.time_ns() // 1000,
                            'guard_loc_class': 'trusted', 'guard_risk': 0})
         return post(f'/datalog/{scope}/{graph}/query?{guard}',
-                    json.dumps({'query': atom, 'limit': 10}).encode(), status, bearer)
+                    json.dumps({'query': atom, 'limit': 10, **options}).encode(), status, bearer)
 
     def schema_list_path(scope):
         params = urlencode({'tenant': scope, 'graph': 'demo', 'limit': 1,
@@ -553,6 +569,9 @@ def verify_data_query(connection, human_connection, local_connection, local, dat
     bearer = result['access_token']
     assert query(bearer, 200)['rows'] == [{'X': 'a', 'Y': 'b'}]
     assert query(query_only, 403)['error'] == 'data_credential_operation_denied'
+    stored = query(query_only, 200, atom='edge(X,Y)', infer=False)
+    assert stored['inferred'] is False and stored['rows'] == [{'X': 'a', 'Y': 'b'}], stored
+    assert query(query_only, 403, scope=DEFAULT_TENANT, infer=False)['error'] == 'tenant_denied'
     assert query(bearer, 403, graph='other')['error'] == 'data_credential_graph_denied'
     assert query(bearer, 403, scope=DEFAULT_TENANT)['error'] == 'tenant_denied'
     assert query(scoped.read_text(encoding='ascii').strip(), 401)['error'] == 'datalog_auth_required'
@@ -861,7 +880,7 @@ def exercise(mode, daemon, cli, templates, root, certs, address, writes, plainte
                                  local, data_cli,
                                  service_fixture=mode == 'tls' and writes, writes=writes,
                                  transport_check=transport_check)
-        remote.verify_lifecycle(admin_totp, data_check)
+        remote.verify_lifecycle(admin_totp, partial(connect, public_port, tls), data_check)
 
     with disposable_daemon(daemon, templates, root, mode, args, local_port), ExitStack() as stack:
         if plaintext_data:

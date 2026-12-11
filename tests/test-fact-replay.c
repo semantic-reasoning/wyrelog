@@ -7703,10 +7703,27 @@ recursive_forget (RecursiveFixture *f, const gchar *batch, const gchar *relation
 }
 
 static void
+assert_stored_reachable (WylHandle *handle, const gchar *rows)
+{
+  const wyl_fact_datalog_query_options_t opts = {
+    .tenant_id = "tenant-a", .graph_id = "recursive", .query = "reachable(X,Y)",
+    .stored_only = TRUE,
+  };
+  g_autofree gchar *json = NULL;
+  gint before = wyl_engine_fact_snapshot_count_for_test ();
+  g_assert_cmpint (wyl_fact_datalog_query_json (handle, &opts, &json,
+      NULL, NULL, NULL), ==, WYRELOG_E_OK);
+  g_assert_nonnull (strstr (json, rows));
+  g_assert_nonnull (strstr (json, "\"inferred\":false"));
+  g_assert_cmpint (wyl_engine_fact_snapshot_count_for_test (), ==, before);
+}
+
+static void
 test_recursive_durable_lifecycle (void)
 {
   RecursiveFixture f;
   recursive_init (&f, recursive_linear);
+  assert_stored_reachable (f.handle, "\"rows\":[]");
   recursive_assert_closure (&f); /* empty seed */
   g_autofree gchar *ab = recursive_mutate (&f, "tenant-a", "recursive",
           "edge", WYL_FACT_STORE_OP_ASSERT, 0, 1);
@@ -7728,12 +7745,16 @@ test_recursive_durable_lifecycle (void)
   recursive_assert_closure (&f); /* alternate a->d->c remains */
   g_autofree gchar *ac = recursive_mutate (&f, "tenant-a", "recursive",
           "reachable", WYL_FACT_STORE_OP_ASSERT, 0, 2);
+  assert_stored_reachable (f.handle, "\"rows\":[{\"X\":\"v0\",\"Y\":\"v2\"}]");
+  recursive_restart (&f);
+  assert_stored_reachable (f.handle, "\"rows\":[{\"X\":\"v0\",\"Y\":\"v2\"}]");
   recursive_assert_closure (&f); /* same derived and durable tuple emitted once */
   recursive_forget (&f, dc, "edge");
   f.edges[3][2] = FALSE;
   recursive_assert_closure (&f); /* durable head outlives derived support */
   recursive_forget (&f, ac, "reachable");
   f.durable[0][2] = FALSE;
+  assert_stored_reachable (f.handle, "\"rows\":[]");
   recursive_assert_closure (&f);
   recursive_forget (&f, ab, "edge");
   f.edges[0][1] = FALSE;
@@ -7837,6 +7858,7 @@ typedef struct
 {
   WylHandle *handle;
   const gchar *query;
+  gboolean stored_only;
   gboolean allow;
   gboolean required;
   wyrelog_error_t rc;
@@ -7849,7 +7871,8 @@ recursive_query_thread (gpointer data)
   RecursiveQuery *q = data;
   const wyl_fact_datalog_query_options_t opts = {
     .tenant_id = "tenant-a", .graph_id = "recursive", .query = q->query,
-    .allow_inference = q->allow, .out_inference_required = &q->required,
+    .stored_only = q->stored_only, .allow_inference = q->allow,
+    .out_inference_required = &q->required,
   };
   q->rc = wyl_fact_datalog_query_json (q->handle, &opts, &q->json,
           NULL, NULL, NULL);
@@ -7893,6 +7916,7 @@ test_recursive_generation_races (void)
   /* The old two-symbol decoder pauses before pinning; publish an int64
    * one-column version with a different pack while it is paused. */
   q.query = "reachable(X,Y)";
+  q.stored_only = TRUE;
   recursive_barrier_init (&barrier);
   wyl_fact_datalog_query_set_pre_snapshot_hook_for_test (
     recursive_barrier_enter, &barrier);
@@ -7938,6 +7962,11 @@ test_recursive_generation_races (void)
   g_assert_null (q.json);
   g_assert_cmpint (wyl_engine_fact_snapshot_count_for_test (), ==, before);
   q.query = "reachable_v2(V)";
+  recursive_query_thread (&q);
+  g_assert_cmpint (q.rc, ==, WYRELOG_E_OK);
+  g_assert_nonnull (strstr (q.json, "\"rows\":[]"));
+  g_clear_pointer (&q.json, g_free);
+  q.stored_only = FALSE;
   recursive_query_thread (&q);
   g_assert_cmpint (q.rc, ==, WYRELOG_E_OK);
   g_assert_nonnull (strstr (q.json, "\"row_count\":1"));
