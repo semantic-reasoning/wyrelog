@@ -993,7 +993,30 @@ static const gchar offline_restore_graph_claims_sql[] =
     "PRIMARY KEY(tenant_id,graph_id),FOREIGN KEY(tenant_id,graph_id) "
     "REFERENCES fact_graphs(tenant_id,graph_id),FOREIGN KEY(operation_uuid) "
     "REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT);";
+#define OFFLINE_RESTORE_TERMINAL_PROOF_COLUMN \
+  "terminal_proof TEXT NOT NULL DEFAULT 'proved' " \
+  "CHECK(terminal_proof IN ('proved','forced') AND " \
+  "(terminal_proof='proved' OR " \
+  "(terminal_state='committed' AND scope='tenant')))"
+/* terminal_proof says whether a receipt's terminal outcome was proved or
+ * forced (#1594); only a committed tenant restore can be forced.  It sits
+ * where ALTER TABLE ADD COLUMN puts it, after graph_count and before the
+ * table constraint, so a migrated store and a fresh one store the same SQL
+ * apart from whitespace. */
 static const gchar offline_restore_receipts_sql[] =
+    "CREATE TABLE IF NOT EXISTS fact_offline_restore_receipts ("
+    "operation_uuid TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,"
+    "scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')),"
+    "selected_graph_id TEXT,manifest_sha256 BLOB NOT NULL CHECK("
+    "typeof(manifest_sha256)='blob' AND length(manifest_sha256)=32),"
+    "final_revision INTEGER NOT NULL CHECK(typeof(final_revision)='integer' AND final_revision>=1),"
+    "terminal_state TEXT NOT NULL CHECK(terminal_state IN ('aborted','committed')),"
+    "completed_at INTEGER NOT NULL CHECK(typeof(completed_at)='integer' AND completed_at>=0),"
+    "graph_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_count)='integer' AND graph_count BETWEEN 0 AND 1024),"
+    OFFLINE_RESTORE_TERMINAL_PROOF_COLUMN ","
+    "CHECK((scope='tenant' AND selected_graph_id IS NULL) OR "
+    "(scope='graph' AND selected_graph_id IS NOT NULL)));";
+static const gchar offline_restore_receipts_graph_count_sql[] =
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_receipts ("
     "operation_uuid TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,"
     "scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')),"
@@ -1596,7 +1619,7 @@ static const gchar offline_restore_schema_ddl[] =
     "FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id),FOREIGN KEY(tenant_id,selected_graph_id) REFERENCES fact_graphs(tenant_id,graph_id));"
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_tenant_claims (tenant_id TEXT PRIMARY KEY,operation_uuid TEXT NOT NULL UNIQUE,FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id),FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT);"
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_graph_claims (tenant_id TEXT NOT NULL,graph_id TEXT NOT NULL,operation_uuid TEXT NOT NULL UNIQUE,PRIMARY KEY(tenant_id,graph_id),FOREIGN KEY(tenant_id,graph_id) REFERENCES fact_graphs(tenant_id,graph_id),FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_journals(operation_uuid) ON DELETE RESTRICT);"
-    "CREATE TABLE IF NOT EXISTS fact_offline_restore_receipts (operation_uuid TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')),selected_graph_id TEXT,manifest_sha256 BLOB NOT NULL CHECK(typeof(manifest_sha256)='blob' AND length(manifest_sha256)=32),final_revision INTEGER NOT NULL CHECK(typeof(final_revision)='integer' AND final_revision>=1),terminal_state TEXT NOT NULL CHECK(terminal_state IN ('aborted','committed')),completed_at INTEGER NOT NULL CHECK(typeof(completed_at)='integer' AND completed_at>=0),graph_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_count)='integer' AND graph_count BETWEEN 0 AND 1024),CHECK((scope='tenant' AND selected_graph_id IS NULL) OR (scope='graph' AND selected_graph_id IS NOT NULL)));"
+    "CREATE TABLE IF NOT EXISTS fact_offline_restore_receipts (operation_uuid TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')),selected_graph_id TEXT,manifest_sha256 BLOB NOT NULL CHECK(typeof(manifest_sha256)='blob' AND length(manifest_sha256)=32),final_revision INTEGER NOT NULL CHECK(typeof(final_revision)='integer' AND final_revision>=1),terminal_state TEXT NOT NULL CHECK(terminal_state IN ('aborted','committed')),completed_at INTEGER NOT NULL CHECK(typeof(completed_at)='integer' AND completed_at>=0),graph_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_count)='integer' AND graph_count BETWEEN 0 AND 1024)," OFFLINE_RESTORE_TERMINAL_PROOF_COLUMN ",CHECK((scope='tenant' AND selected_graph_id IS NULL) OR (scope='graph' AND selected_graph_id IS NOT NULL)));"
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history (operation_uuid TEXT NOT NULL,tenant_id TEXT NOT NULL,scope TEXT NOT NULL CHECK(scope IN ('tenant','graph')) ,graph_id TEXT NOT NULL,replacement_uuid TEXT NOT NULL,old_provisioning_uuid TEXT NOT NULL,store_uuid TEXT NOT NULL,tenant_lifecycle_generation INTEGER NOT NULL,tenant_reconciliation_generation INTEGER NOT NULL,graph_lifecycle_generation INTEGER NOT NULL,graph_reconciliation_generation INTEGER NOT NULL,journal_revision INTEGER NOT NULL,companion_basename TEXT NOT NULL,phase TEXT NOT NULL,attempt INTEGER NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL," OFFLINE_RESTORE_TERMINAL_LIFECYCLE_COLUMN ",PRIMARY KEY(operation_uuid,graph_id),FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid) DEFERRABLE INITIALLY DEFERRED);"
     "CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_guard (operation_uuid TEXT PRIMARY KEY,FOREIGN KEY(operation_uuid) REFERENCES fact_offline_restore_receipts(operation_uuid));"
     "CREATE TRIGGER IF NOT EXISTS fact_offline_restore_terminal_history_no_update BEFORE UPDATE ON fact_offline_restore_terminal_history BEGIN SELECT RAISE(ABORT,'restore terminal history is immutable'); END;"
@@ -12880,6 +12903,10 @@ migrate_offline_restore_receipt_graph_count (sqlite3 *db)
 {
   wyrelog_error_t rc = graph_authority_object_matches (db, "table",
           "fact_offline_restore_receipts", offline_restore_receipts_sql);
+  if (rc == WYRELOG_E_POLICY)
+    rc = graph_authority_object_matches (db, "table",
+            "fact_offline_restore_receipts",
+            offline_restore_receipts_graph_count_sql);
   if (rc == WYRELOG_E_OK)
     return WYRELOG_E_OK;
   if (rc != WYRELOG_E_POLICY)
@@ -12949,6 +12976,27 @@ migrate_offline_restore_terminal_history_lifecycle (sqlite3 *db)
              "ADD COLUMN " OFFLINE_RESTORE_TERMINAL_LIFECYCLE_COLUMN ";");
 }
 
+/* Receipts from before #1594 have no terminal_proof.  Every such row was
+ * written by an abort or a terminalize that proved its outcome, so the
+ * column's default 'proved' is true for all of them.  An older binary
+ * refuses the migrated table, as it does after the earlier migrations. */
+static wyrelog_error_t
+migrate_offline_restore_receipt_terminal_proof (sqlite3 *db)
+{
+  wyrelog_error_t rc = graph_authority_object_matches (db, "table",
+          "fact_offline_restore_receipts", offline_restore_receipts_sql);
+  if (rc != WYRELOG_E_POLICY)
+    return rc;
+  rc = graph_authority_object_matches (db, "table",
+          "fact_offline_restore_receipts",
+          offline_restore_receipts_graph_count_sql);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  return exec_sql (db,
+             "ALTER TABLE main.fact_offline_restore_receipts "
+             "ADD COLUMN " OFFLINE_RESTORE_TERMINAL_PROOF_COLUMN ";");
+}
+
 static wyrelog_error_t
 validate_offline_restore_schema (sqlite3 *db)
 {
@@ -13003,7 +13051,9 @@ validate_offline_restore_schema (sqlite3 *db)
       "r.graph_count!=(SELECT count(*) FROM fact_offline_restore_terminal_history h "
       "WHERE h.operation_uuid=r.operation_uuid))) OR "
       "(r.terminal_state='aborted' AND r.scope='graph' AND r.graph_count!=1) "
-      "LIMIT 1;";
+      "OR r.terminal_proof NOT IN ('proved','forced') OR "
+      "(r.terminal_proof='forced' AND (r.terminal_state!='committed' OR "
+      "r.scope!='tenant')) LIMIT 1;";
   sqlite3_stmt *receipt_stmt = NULL;
   if (sqlite3_prepare_v2 (db, invalid_receipt_sql, -1, &receipt_stmt, NULL)
       != SQLITE_OK)
@@ -13207,6 +13257,8 @@ migrate_offline_restore_schema (sqlite3 *db)
     rc = migrate_offline_restore_receipt_graph_count (db);
   if (rc == WYRELOG_E_OK)
     rc = migrate_offline_restore_terminal_history_lifecycle (db);
+  if (rc == WYRELOG_E_OK)
+    rc = migrate_offline_restore_receipt_terminal_proof (db);
   return rc == WYRELOG_E_OK ? validate_offline_restore_schema (db) : rc;
 }
 
@@ -43812,7 +43864,8 @@ wyl_policy_store_offline_restore_release (wyl_policy_store_t *store,
   rc = prepare_stmt (store->db,
           "INSERT INTO main.fact_offline_restore_receipts(operation_uuid,tenant_id,"
           "scope,selected_graph_id,manifest_sha256,final_revision,terminal_state,"
-          "graph_count,completed_at) VALUES(?,?,?,?,?,?,'aborted',?,unixepoch());",
+          "graph_count,terminal_proof,completed_at) VALUES(?,?,?,?,?,?,'aborted',?,"
+          "'proved',unixepoch());",
           &receipt);
   if (rc == WYRELOG_E_OK)
     rc = bind_text (receipt, 1, expected->operation_uuid);
@@ -43940,14 +43993,17 @@ wyl_policy_store_offline_restore_receipt_lookup (wyl_policy_store_t *store,
   if (rc == WYRELOG_E_OK)
     rc = prepare_stmt (store->db,
             "SELECT tenant_id,scope,selected_graph_id,manifest_sha256,"
-            "final_revision,terminal_state,graph_count "
+            "final_revision,terminal_state,graph_count,terminal_proof "
             "FROM main.fact_offline_restore_receipts WHERE operation_uuid=?;", &stmt);
   if (rc == WYRELOG_E_OK)
     rc = bind_text (stmt, 1, operation_uuid);
   int step = rc == WYRELOG_E_OK ? sqlite3_step (stmt) : SQLITE_ERROR;
   if (rc == WYRELOG_E_OK && step == SQLITE_ROW) {
     const guint8 *digest = sqlite3_column_blob (stmt, 3);
-    if (sqlite3_column_bytes (stmt, 3) != 32 || digest == NULL) {
+    const gchar *proof = (const gchar *) sqlite3_column_text (stmt, 7);
+    gboolean forced = g_strcmp0 (proof, "forced") == 0;
+    if (sqlite3_column_bytes (stmt, 3) != 32 || digest == NULL
+        || (!forced && g_strcmp0 (proof, "proved") != 0)) {
       rc = WYRELOG_E_POLICY;
     } else {
       WylPolicyOfflineRestoreReceipt *receipt = g_new0
@@ -43965,6 +44021,7 @@ wyl_policy_store_offline_restore_receipt_lookup (wyl_policy_store_t *store,
       receipt->graph_count = (guint) sqlite3_column_int (stmt, 6);
       receipt->terminal_state = g_strdup
             ((const gchar *) sqlite3_column_text (stmt, 5));
+      receipt->terminal_proof_forced = forced;
       *out_receipt = receipt;
     }
   } else if (rc == WYRELOG_E_OK && step != SQLITE_DONE) {
@@ -47956,7 +48013,8 @@ offline_restore_commit_terminalize_locked (wyl_policy_store_t *store,
     rc = prepare_stmt (store->db,
             "INSERT INTO main.fact_offline_restore_receipts(operation_uuid,tenant_id,"
             "scope,selected_graph_id,manifest_sha256,final_revision,terminal_state,"
-            "graph_count,completed_at) VALUES(?,?,?,?,?,?,'committed',?,unixepoch());",
+            "graph_count,completed_at,terminal_proof) "
+            "VALUES(?,?,?,?,?,?,'committed',?,unixepoch(),'proved');",
             &stmt);
   if (rc == WYRELOG_E_OK)
     rc = bind_text (stmt, 1, expected->operation_uuid);

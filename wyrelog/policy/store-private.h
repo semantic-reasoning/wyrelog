@@ -3876,6 +3876,7 @@ typedef struct
   guint64 final_revision;
   guint graph_count;
   gchar *terminal_state;
+  gboolean terminal_proof_forced;
 } WylPolicyOfflineRestoreReceipt;
 void wyl_policy_offline_restore_receipt_free
   (WylPolicyOfflineRestoreReceipt *receipt);

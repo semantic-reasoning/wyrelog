@@ -2131,6 +2131,7 @@ CREATE TABLE IF NOT EXISTS fact_offline_restore_receipts (
     terminal_state TEXT NOT NULL CHECK(terminal_state IN ('aborted','committed')),
     completed_at INTEGER NOT NULL CHECK(typeof(completed_at)='integer' AND completed_at>=0),
     graph_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(graph_count)='integer' AND graph_count BETWEEN 0 AND 1024),
+    terminal_proof TEXT NOT NULL DEFAULT 'proved' CHECK(terminal_proof IN ('proved','forced') AND (terminal_proof='proved' OR (terminal_state='committed' AND scope='tenant'))),
     CHECK((scope='tenant' AND selected_graph_id IS NULL) OR (scope='graph' AND selected_graph_id IS NOT NULL))
 );
 CREATE TABLE IF NOT EXISTS fact_offline_restore_terminal_history (
