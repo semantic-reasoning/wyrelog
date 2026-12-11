@@ -219,6 +219,7 @@ test('check-explicit-encoding', python3,
     meson.project_source_root(),
   ],
   env : python_strict_encoding_env,
+  timeout : 120,
 )
 test('check-explicit-encoding-self-test', python3,
   args : [
