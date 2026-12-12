@@ -569,6 +569,14 @@
 /fact-offline-backup-source/macos/tenant/v7/shape-busy
 /fact-offline-backup-source/macos/tenant/v7/sibling-artifact
 /fact-offline-backup-source/macos/tenant/v8/recovery/divergence
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-busy
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-gone
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-interloped
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-lost-answer
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-proved
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-refusals
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-substituted
+/fact-offline-backup-source/macos/tenant/v8/recovery/force-wal-left
 /fact-offline-backup-source/macos/tenant/v8/recovery/lost-terminalize
 /fact-offline-backup-source/macos/tenant/v8/recovery/no-runtime-entry
 /fact-offline-backup-source/macos/tenant/v8/recovery/sealed-at-unseal
@@ -637,6 +645,7 @@
 /fact-offline-backup-source/restore-unseal-recovery/published-receipt-sealed-open
 /fact-offline-backup-source/restore-unseal-recovery/published-receipt-sealed-since
 /fact-offline-backup-source/restore-unseal-recovery/tenant-published-degraded
+/fact-offline-backup-source/restore-unseal-recovery/tenant-published-force-substituted
 /fact-offline-backup-source/restore-unseal-recovery/tenant-published-graph-create
 /fact-offline-backup-source/restore-unseal-recovery/tenant-published-seal-before-terminalize
 /fact-offline-backup-source/restore-unseal-recovery/tenant-published-seal-in-window

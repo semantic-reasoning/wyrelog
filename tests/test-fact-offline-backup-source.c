@@ -46,6 +46,7 @@
 #include "wyrelog/fact/offline-restore-stage-private.h"
 #include "wyrelog/fact/offline-restore-validation-session-private.h"
 #include "wyrelog/fact/provisioning-run-private.h"
+#include "wyrelog/fact/replay-private.h"
 #include "wyrelog/fact/root-writer-lease-private.h"
 #include "wyrelog/fact/store-open-private.h"
 #include "wyrelog/fact/store-private.h"
@@ -9268,15 +9269,17 @@ tenant_v8_assert_wal_row (BackupFixture *fixture, const gchar *graph)
   wyl_fact_store_close (store);
 }
 
+/* The terminal lifecycle state operation's history recorded for graph. */
 static gchar *
-tenant_v8_history (wyl_policy_store_t *policy, const gchar *graph)
+tenant_v8_history (wyl_policy_store_t *policy, const gchar *operation,
+    const gchar *graph)
 {
   sqlite3_stmt *stmt = NULL;
   g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (policy),
       "SELECT terminal_lifecycle_state FROM "
       "fact_offline_restore_terminal_history WHERE operation_uuid=?1 "
       "AND graph_id=?2;", -1, &stmt, NULL), ==, SQLITE_OK);
-  g_assert_cmpint (sqlite3_bind_text (stmt, 1, session_operation, -1,
+  g_assert_cmpint (sqlite3_bind_text (stmt, 1, operation, -1,
       SQLITE_STATIC), ==, SQLITE_OK);
   g_assert_cmpint (sqlite3_bind_text (stmt, 2, graph, -1, SQLITE_STATIC), ==,
       SQLITE_OK);
@@ -9285,6 +9288,56 @@ tenant_v8_history (wyl_policy_store_t *policy, const gchar *graph)
   sqlite3_finalize (stmt);
   return state;
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+static gint
+graph_name_compare (gconstpointer a, gconstpointer b)
+{
+  return g_strcmp0 (*(const gchar *const *) a, *(const gchar *const *) b);
+}
+
+/* Every name in graph_id's directory, one line each in name order, with
+ * its inode, size, modification time and, for a regular file, the SHA-256
+ * of its bytes (#1594). */
+static gchar *
+graph_directory_snapshot (BackupFixture *fixture, const gchar *graph_id)
+{
+  g_autofree gchar *main_path = graph_file_path (fixture, graph_id,
+          "facts.duckdb");
+  g_autofree gchar *directory = g_path_get_dirname (main_path);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GDir) dir = g_dir_open (directory, 0, &error);
+  g_assert_no_error (error);
+  g_autoptr (GPtrArray) lines = g_ptr_array_new_with_free_func (g_free);
+  const gchar *name = NULL;
+  while ((name = g_dir_read_name (dir)) != NULL) {
+    g_autofree gchar *path = g_build_filename (directory, name, NULL);
+    GStatBuf st = { 0 };
+    g_assert_cmpint (g_lstat (path, &st), ==, 0);
+#ifdef __APPLE__
+    long mtime_ns = st.st_mtimensec;
+#else
+    long mtime_ns = st.st_mtim.tv_nsec;
+#endif
+    g_autofree gchar *digest = NULL;
+    if (S_ISREG (st.st_mode)) {
+      g_autofree gchar *contents = NULL;
+      gsize length = 0;
+      g_assert_true (g_file_get_contents (path, &contents, &length, &error));
+      g_assert_no_error (error);
+      digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
+              (const guchar *) contents, length);
+    }
+    g_ptr_array_add (lines, g_strdup_printf ("%s %" G_GUINT64_FORMAT
+        " %" G_GINT64_FORMAT " %" G_GINT64_FORMAT ".%09ld %s", name,
+        (guint64) st.st_ino, (gint64) st.st_size, (gint64) st.st_mtime,
+        mtime_ns, digest != NULL ? digest : "-"));
+  }
+  g_ptr_array_sort (lines, graph_name_compare);
+  g_ptr_array_add (lines, NULL);
+  return g_strjoinv ("\n", (gchar **) lines->pdata);
+}
+#endif
 
 static void
 tenant_v8_assert_runtime (WylFactGraphRuntimeManager *runtime,
@@ -9454,7 +9507,8 @@ tenant_v8_verify (SessionFixture *f, TenantV8Expect *expect)
     g_assert_true (expect->move.fired);
   for (guint i = 0; i < 2; i++) {
     const gchar *graph = tenant_v8_graphs[i];
-    g_autofree gchar *history = tenant_v8_history (f->fixture.policy, graph);
+    g_autofree gchar *history = tenant_v8_history (f->fixture.policy,
+            session_operation, graph);
     g_assert_cmpstr (history, ==, expect->history[i]);
     WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
           (f->fixture.policy, graph);
@@ -9706,9 +9760,9 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
     g_assert_cmpuint (receipt->graph_count, ==, 2);
     wyl_policy_offline_restore_receipt_free (receipt);
     g_autofree gchar *alpha_history = tenant_v8_history (f.fixture.policy,
-            "alpha");
+            session_operation, "alpha");
     g_autofree gchar *zeta_history = tenant_v8_history (f.fixture.policy,
-            "zeta");
+            session_operation, "zeta");
     g_assert_cmpstr (alpha_history, ==, "sealed");
     g_assert_cmpstr (zeta_history, ==, "active");
     g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
@@ -9755,6 +9809,72 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
   }
 #endif
 #ifdef WYL_TEST_HANDLE_SEAMS
+  if (g_str_equal (mode, "published-force-substituted")) {
+    /* #1594 on Linux: alpha's main replaced by a copy on a new inode is no
+     * TERMINAL selected-cleanup shape, so the v8 proof refuses with POLICY
+     * for good.  The forced clear seals both graphs, writes a forced
+     * receipt and changes no name in either graph directory. */
+    g_autofree gchar *main_path = graph_file_path (&f.fixture, "alpha",
+            "facts.duckdb");
+    g_autofree gchar *copy_path = graph_file_path (&f.fixture, "alpha",
+            "substitute");
+    g_autofree gchar *bytes = NULL;
+    gsize length = 0;
+    g_assert_true (g_file_get_contents (main_path, &bytes, &length, NULL));
+    g_assert_true (g_file_set_contents (copy_path, bytes, length, NULL));
+    g_assert_cmpint (g_chmod (copy_path, 0600), ==, 0);
+    g_assert_cmpint (g_rename (copy_path, main_path), ==, 0);
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, revision, 0, &f.committed), ==, WYRELOG_E_POLICY);
+    g_assert_null (f.committed.graphs);
+#if defined(__linux__) || defined(__APPLE__)
+    gchar *snapshots[G_N_ELEMENTS (graphs)];
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+      snapshots[i] = graph_directory_snapshot (&f.fixture, graphs[i]);
+#endif
+    gboolean forced = FALSE;
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, revision, 0, &forced, &f.committed), ==,
+        WYRELOG_E_OK);
+    g_assert_true (forced);
+    g_assert_cmpuint (f.committed.revision, ==, revision);
+    wyl_fact_offline_restore_journal_clear (&f.committed);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (f.fixture.policy, session_operation, &f.committed), ==,
+        WYRELOG_E_NOT_FOUND);
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+          (f.fixture.policy, session_operation, &receipt), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+    g_assert_true (receipt->terminal_proof_forced);
+    g_assert_cmpuint (receipt->final_revision, ==, revision);
+    wyl_policy_offline_restore_receipt_free (receipt);
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+            (f.fixture.policy, graphs[i]);
+      g_assert_cmpint (authority->lifecycle_state, ==,
+          WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+      wyl_policy_graph_authority_record_free (authority);
+      g_autofree gchar *history = tenant_v8_history (f.fixture.policy,
+              session_operation, graphs[i]);
+      g_assert_cmpstr (history, ==, "sealed");
+      tenant_v8_assert_runtime (f.fixture.runtime, graphs[i], FALSE);
+    }
+#if defined(__linux__) || defined(__APPLE__)
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      g_autofree gchar *after = graph_directory_snapshot (&f.fixture,
+              graphs[i]);
+      g_assert_cmpstr (after, ==, snapshots[i]);
+      g_free (snapshots[i]);
+    }
+#endif
+    g_clear_pointer (&f.journal_before, g_bytes_unref);
+    session_fixture_clear (&f);
+    return;
+  }
   TenantV8Expect tenant_v8 = { 0 };
   if (tenant_v8_mode)
     tenant_v8_prepare (&f, mode, revision, &tenant_v8);
@@ -22601,6 +22721,187 @@ darwin_tenant_v8 (BackupFixture *fixture, DarwinTenantCompanionProbe *probe,
     darwin_tenant_provisioning_unchanged (fixture, provisioning);
   }
 }
+
+/* The forced clear at revision (#1594), with probe, which may be NULL, as
+ * the finalize checkpoint, answering expected and reporting forced.  A
+ * success returns the stored journal byte for byte, published at
+ * revision, and leaves no journal stored; the caller checks the terminal
+ * state.  A refusal reports nothing forced and leaves the output cleared
+ * and the journal as it was. */
+static void
+darwin_tenant_force (BackupFixture *fixture,
+    DarwinTenantCompanionProbe *probe, const gchar *operation,
+    guint64 revision, wyrelog_error_t expected, gboolean forced)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_OK);
+  const guint64 current = journal.revision;
+  g_autoptr (GBytes) before = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+      &before), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_journal_clear (&journal);
+  if (probe != NULL) {
+    g_ptr_array_set_size (probe->seen, 0);
+    probe->calls = 0;
+    probe->acted = 0;
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (darwin_tenant_companion_probe, probe);
+  }
+  gboolean out_forced = !forced;
+  wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
+        (fixture->policy, fixture->root, fixture->runtime, operation,
+          revision, 0, &out_forced, &journal);
+  if (probe != NULL)
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+  g_assert_cmpint (rc, ==, expected);
+  g_assert_cmpint (out_forced, ==, forced);
+  if (expected == WYRELOG_E_OK) {
+    g_autoptr (GBytes) out = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &out), ==, WYRELOG_E_OK);
+    g_assert_true (g_bytes_equal (out, before));
+    g_assert_cmpuint (journal.revision, ==, revision);
+    wyl_fact_offline_restore_journal_clear (&journal);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture->policy, operation, &journal), ==, WYRELOG_E_NOT_FOUND);
+  } else {
+    g_assert_null (journal.operation_uuid);
+    assert_restore_journal_unchanged (fixture->policy, operation, before,
+        current);
+  }
+}
+
+typedef enum
+{
+  DARWIN_FORCE_STEP_INTERLOPE,
+  DARWIN_FORCE_STEP_LEASE,
+  DARWIN_FORCE_STEP_TERMINALIZE,
+  DARWIN_FORCE_STEP_LOSE_COMMIT,
+} DarwinForceStepAction;
+
+/* At the forced clear's checkpoint point, once: alpha's ACTIVE record
+ * moved to another operation, as a graph-scoped operation taking alpha
+ * over would leave it, keeping the operation it held in original; the root
+ * writer lease taken, kept in lease, as a concurrent writer would hold it;
+ * or the record terminalized, as a concurrent proof that finished would
+ * leave it.  A v8 record never changes otherwise: its replacement rows pin
+ * its revision, so the only change another caller can make is to remove
+ * it. */
+typedef struct
+{
+  BackupFixture *fixture;
+  const gchar *operation;
+  const gchar *point;
+  DarwinForceStepAction action;
+  gchar *original;
+  WylFactRootWriterLease *lease;
+  guint fired;
+} DarwinForceStep;
+
+static wyrelog_error_t
+darwin_force_step (const gchar *point, gpointer data)
+{
+  DarwinForceStep *step = data;
+  if (!g_str_equal (point, step->point) || step->fired++ > 0)
+    return WYRELOG_E_OK;
+  if (step->action == DARWIN_FORCE_STEP_INTERLOPE) {
+    step->original = tenant_commit_active_move (step->fixture,
+            TENANT_COMMIT_FOREIGN_OPERATION);
+    return step->original != NULL ? WYRELOG_E_OK : WYRELOG_E_IO;
+  }
+  if (step->action == DARWIN_FORCE_STEP_LEASE)
+    return wyl_fact_root_writer_lease_acquire (step->fixture->root,
+               &step->lease);
+  if (step->action == DARWIN_FORCE_STEP_LOSE_COMMIT) {
+    wyl_policy_store_offline_restore_fail_once (step->fixture->policy,
+        WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+    return WYRELOG_E_OK;
+  }
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_load
+        (step->fixture->policy, step->operation, &record), ==, WYRELOG_E_OK);
+  wyrelog_error_t rc = wyl_policy_store_offline_restore_commit_terminalize
+        (step->fixture->policy, record);
+  wyl_policy_offline_restore_record_free (record);
+  return rc;
+}
+
+/* graph's runtime admission, or -1 while the runtime holds no entry. */
+static gint
+darwin_runtime_admission (WylFactGraphRuntimeManager *runtime,
+    const gchar *graph)
+{
+  WylFactGraphKey key = { 0 };
+  g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", graph), ==,
+      WYRELOG_E_OK);
+  WylFactGraphRuntimeStatus status = { 0 };
+  wyrelog_error_t rc = wyl_fact_graph_runtime_manager_get_status (runtime,
+          &key, &status);
+  wyl_fact_graph_key_clear (&key);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    return -1;
+  g_assert_cmpint (rc, ==, WYRELOG_E_OK);
+  gint admission = status.admission;
+  wyl_fact_graph_runtime_status_clear (&status);
+  return admission;
+}
+
+/* The restore force-cleared at revision (#1594): no journal, a committed
+ * receipt at revision for both graphs whose terminal proof is forced, the
+ * tenant ACTIVE, and each graph but live SEALED in policy, recorded sealed
+ * in the terminal history, with its runtime closed.  live, which may be
+ * NULL, names a graph another operation took over: the force left it
+ * ACTIVE, recorded active, with its runtime admission reopened. */
+static void
+darwin_tenant_forced (BackupFixture *fixture, const gchar *operation,
+    guint64 revision, const gchar *live)
+{
+  WylFactOfflineRestoreJournal journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (fixture->policy, operation, &journal), ==, WYRELOG_E_NOT_FOUND);
+  WylPolicyOfflineRestoreReceipt *receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+        (fixture->policy, operation, &receipt), ==, WYRELOG_E_OK);
+  g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+  g_assert_true (receipt->terminal_proof_forced);
+  g_assert_cmpuint (receipt->final_revision, ==, revision);
+  g_assert_cmpuint (receipt->graph_count, ==, 2);
+  wyl_policy_offline_restore_receipt_free (receipt);
+  WylPolicyTenantAuthorityRecord *tenant = NULL;
+  g_assert_cmpint (wyl_policy_store_read_tenant_authority (fixture->policy,
+      "tenant-a", &tenant), ==, WYRELOG_E_OK);
+  g_assert_cmpint (tenant->lifecycle_state, ==,
+      WYL_POLICY_TENANT_LIFECYCLE_ACTIVE);
+  wyl_policy_tenant_authority_record_free (tenant);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    gboolean sealed = g_strcmp0 (graphs[i], live) != 0;
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+          (fixture->policy, graphs[i]);
+    g_assert_cmpint (authority->lifecycle_state, ==, sealed
+        ? WYL_POLICY_GRAPH_LIFECYCLE_SEALED
+        : WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+    wyl_policy_graph_authority_record_free (authority);
+    g_autofree gchar *history = tenant_v8_history (fixture->policy,
+            operation, graphs[i]);
+    g_assert_cmpstr (history, ==, sealed ? "sealed" : "active");
+    if (sealed) {
+      tenant_v8_assert_runtime (fixture->runtime, graphs[i], FALSE);
+      continue;
+    }
+    WylFactGraphKey key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", graphs[i]),
+        ==, WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus status = { 0 };
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+          (fixture->runtime, &key, &status), ==, WYRELOG_E_OK);
+    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+    wyl_fact_graph_runtime_status_clear (&status);
+    wyl_fact_graph_key_clear (&key);
+  }
+}
 #endif
 
 /* macOS (#1303 U6-8): with every graph reserved, the tenant companion
@@ -25398,6 +25699,361 @@ test_tenant_v8_macos (gconstpointer data)
     darwin_tenant_companion_force_row (&fixture, "zeta", "verified", zeta);
     assert_restore_journal_unchanged (fixture.policy, operation, published,
         p);
+  } else if (g_str_equal (mode, "force-substituted")
+      || g_str_equal (mode, "force-wal-left")) {
+    /* A cause the proof refuses for good, zeta's main substituted or a
+     * WAL-family name the absorb cannot clear beside alpha's: the forced
+     * clear (#1594) runs the proof again, which refuses, then seals both
+     * graphs and writes a forced receipt, and no name in either graph
+     * directory changes. */
+    gboolean substituted = g_str_equal (mode, "force-substituted");
+    if (substituted)
+      darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+          FALSE, NULL);
+    else
+      darwin_tenant_stray (&fixture, "alpha", "facts.duckdb.wal.checkpoint",
+          TRUE);
+    darwin_tenant_v8 (&fixture, &probe, operation, p, 0, WYRELOG_E_POLICY);
+    g_autofree gchar *alpha_before = graph_directory_snapshot
+          (&fixture, "alpha");
+    g_autofree gchar *zeta_before = graph_directory_snapshot
+          (&fixture, "zeta");
+    darwin_tenant_force (&fixture, &probe, operation, p, WYRELOG_E_OK, TRUE);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_V8_LOADED), ==, 1);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_PUBLISHED_TERMINAL), ==, substituted ? 1 : 0);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_V8_BEFORE_UNSEAL), ==, 0);
+    g_autofree gchar *alpha_after = graph_directory_snapshot
+          (&fixture, "alpha");
+    g_autofree gchar *zeta_after = graph_directory_snapshot
+          (&fixture, "zeta");
+    g_assert_cmpstr (alpha_after, ==, alpha_before);
+    g_assert_cmpstr (zeta_after, ==, zeta_before);
+    if (!substituted) {
+      g_autofree gchar *left = graph_file_path (&fixture, "alpha",
+              "facts.duckdb.wal.checkpoint");
+      g_autofree gchar *contents = NULL;
+      g_assert_true (g_file_get_contents (left, &contents, NULL, NULL));
+      g_assert_cmpstr (contents, ==, "stray");
+    }
+    darwin_tenant_forced (&fixture, operation, p, NULL);
+    /* The journal is gone: a retry answers NOT_FOUND. */
+    WylFactOfflineRestoreJournal journal = { 0 };
+    gboolean forced = TRUE;
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
+          (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
+        &forced, &journal), ==, WYRELOG_E_NOT_FOUND);
+    g_assert_false (forced);
+    g_assert_null (journal.operation_uuid);
+    if (substituted) {
+      /* After a restart of the policy store and the runtime, the boot
+       * pass keeps both graphs closed from the durable seal. */
+      darwin_policy_reopen (&fixture);
+      g_clear_pointer (&fixture.runtime,
+          wyl_fact_graph_runtime_manager_unref);
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_new (&fixture.runtime),
+          ==, WYRELOG_E_OK);
+      wyl_fact_replay_summary_t summary = { 0 };
+      g_assert_cmpint (wyl_fact_replay_policy_graphs (fixture.policy,
+          fixture.root, fixture.runtime, &summary), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (summary.graphs_sealed, ==, 2);
+      darwin_tenant_forced (&fixture, operation, p, NULL);
+      const gchar *graphs[] = { "alpha", "zeta" };
+      for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+        WylFactGraphKey key = { 0 };
+        g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a",
+            graphs[i]), ==, WYRELOG_E_OK);
+        WylFactGraphSnapshot *snapshot = NULL;
+        g_assert_cmpint (wyl_fact_graph_runtime_manager_acquire_snapshot
+              (fixture.runtime, &key, &snapshot), ==, WYRELOG_E_BUSY);
+        g_assert_null (snapshot);
+        wyl_fact_graph_key_clear (&key);
+      }
+    }
+    control = FALSE;
+  } else if (g_str_equal (mode, "force-interloped")) {
+    /* zeta's main substituted refuses the proof.  alpha's ACTIVE record
+     * moved to another operation before the force fails every load of the
+     * v8 record: POLICY, nothing closed or sealed.  Moved between the
+     * force's reload and its store call, the store seals zeta only, and
+     * the force leaves alpha ACTIVE for its new owner with its runtime
+     * admission reopened, touching no name in either directory. */
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        FALSE, NULL);
+    darwin_tenant_v8 (&fixture, &probe, operation, p, 0, WYRELOG_E_POLICY);
+    const gint alpha_admission = darwin_runtime_admission (fixture.runtime,
+            "alpha");
+    const gint zeta_admission = darwin_runtime_admission (fixture.runtime,
+            "zeta");
+    g_autofree gchar *original = tenant_commit_active_move (&fixture,
+            TENANT_COMMIT_FOREIGN_OPERATION);
+    g_assert_nonnull (original);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    gboolean forced = TRUE;
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
+          (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
+        &forced, &journal), ==, WYRELOG_E_POLICY);
+    g_assert_false (forced);
+    g_assert_null (journal.operation_uuid);
+    g_assert_cmpint (darwin_runtime_admission (fixture.runtime, "alpha"), ==,
+        alpha_admission);
+    g_assert_cmpint (darwin_runtime_admission (fixture.runtime, "zeta"), ==,
+        zeta_admission);
+    g_autofree gchar *restored = tenant_commit_active_move (&fixture,
+            original);
+    g_assert_cmpstr (restored, ==, TENANT_COMMIT_FOREIGN_OPERATION);
+    for (guint i = 0; i < 2; i++) {
+      WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+            (fixture.policy, i == 0 ? "alpha" : "zeta");
+      g_assert_cmpint (authority->lifecycle_state, ==,
+          WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+      wyl_policy_graph_authority_record_free (authority);
+    }
+    g_autofree gchar *alpha_before = graph_directory_snapshot
+          (&fixture, "alpha");
+    g_autofree gchar *zeta_before = graph_directory_snapshot
+          (&fixture, "zeta");
+    DarwinForceStep move = {
+      .fixture = &fixture, .operation = operation,
+      .point = "tenant-v8-force-before-terminalize",
+      .action = DARWIN_FORCE_STEP_INTERLOPE,
+    };
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+      (darwin_force_step, &move);
+    darwin_tenant_force (&fixture, &probe, operation, p, WYRELOG_E_OK, TRUE);
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpuint (move.fired, ==, 1);
+    g_assert_cmpstr (move.original, ==, original);
+    g_free (move.original);
+    /* alpha's entry was the restore's own, CLOSED and without an engine
+     * at P, so reopening it leaves what a refresh builds into: OPEN, EMPTY
+     * and not yet queryable. */
+    g_assert_cmpint (alpha_admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    WylFactGraphKey key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "alpha"), ==,
+        WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus status = { 0 };
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+          (fixture.runtime, &key, &status), ==, WYRELOG_E_OK);
+    g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_EMPTY);
+    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+    g_assert_false (status.queryable);
+    wyl_fact_graph_runtime_status_clear (&status);
+    wyl_fact_graph_key_clear (&key);
+    g_autofree gchar *alpha_after = graph_directory_snapshot
+          (&fixture, "alpha");
+    g_autofree gchar *zeta_after = graph_directory_snapshot
+          (&fixture, "zeta");
+    g_assert_cmpstr (alpha_after, ==, alpha_before);
+    g_assert_cmpstr (zeta_after, ==, zeta_before);
+    darwin_tenant_forced (&fixture, operation, p, "alpha");
+    control = FALSE;
+  } else if (g_str_equal (mode, "force-refusals")) {
+    /* The force's own refusals, with zeta's main substituted so the proof
+     * refuses: a stale revision is BUSY before anything is read; a root
+     * writer lease another holder takes after the proof refused is
+     * returned as is, before any graph is closed; and a restore another
+     * caller terminalized after every graph was drained answers the
+     * reload's NOT_FOUND with nothing forced or sealed and, the restore
+     * being finished, its ACTIVE graphs reopened.  None touches a name in
+     * either graph directory. */
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        FALSE, NULL);
+    darwin_tenant_v8 (&fixture, &probe, operation, p, 0, WYRELOG_E_POLICY);
+    const gchar *graphs[] = { "alpha", "zeta" };
+    gchar *snapshots[G_N_ELEMENTS (graphs)];
+    gint admissions[G_N_ELEMENTS (graphs)];
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      snapshots[i] = graph_directory_snapshot (&fixture, graphs[i]);
+      admissions[i] = darwin_runtime_admission (fixture.runtime, graphs[i]);
+    }
+    darwin_tenant_force (&fixture, &probe, operation, p - 1, WYRELOG_E_BUSY,
+        FALSE);
+    g_assert_cmpuint (seen->len, ==, 0);
+    DarwinForceStep lease = {
+      .fixture = &fixture, .operation = operation,
+      .point = "tenant-v8-force-before-lease",
+      .action = DARWIN_FORCE_STEP_LEASE,
+    };
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+      (darwin_force_step, &lease);
+    darwin_tenant_force (&fixture, &probe, operation, p, WYRELOG_E_BUSY,
+        FALSE);
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpuint (lease.fired, ==, 1);
+    g_assert_nonnull (lease.lease);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        DARWIN_PUBLISHED_TERMINAL), ==, 1);
+    wyl_fact_root_writer_lease_release (lease.lease);
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+      g_assert_cmpint (darwin_runtime_admission (fixture.runtime,
+          graphs[i]), ==, admissions[i]);
+    DarwinForceStep finished = {
+      .fixture = &fixture, .operation = operation,
+      .point = "tenant-v8-force-before-reload",
+      .action = DARWIN_FORCE_STEP_TERMINALIZE,
+    };
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+      (darwin_force_step, &finished);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    gboolean forced = TRUE;
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
+          (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
+        &forced, &journal), ==, WYRELOG_E_NOT_FOUND);
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpuint (finished.fired, ==, 1);
+    g_assert_false (forced);
+    g_assert_null (journal.operation_uuid);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &journal), ==, WYRELOG_E_NOT_FOUND);
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+          (fixture.policy, operation, &receipt), ==, WYRELOG_E_OK);
+    g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+    g_assert_false (receipt->terminal_proof_forced);
+    wyl_policy_offline_restore_receipt_free (receipt);
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+            (fixture.policy, graphs[i]);
+      g_assert_cmpint (authority->lifecycle_state, ==,
+          WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+      wyl_policy_graph_authority_record_free (authority);
+      g_assert_cmpint (darwin_runtime_admission (fixture.runtime,
+          graphs[i]), ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+      g_autofree gchar *after = graph_directory_snapshot (&fixture,
+              graphs[i]);
+      g_assert_cmpstr (after, ==, snapshots[i]);
+      g_free (snapshots[i]);
+    }
+    control = FALSE;
+  } else if (g_str_equal (mode, "force-lost-answer")) {
+    /* The force commits and its answer is lost: the store reports IO after
+     * the forced receipt is durable and is terminal afterwards, so the
+     * reload cannot tell the force happened.  The clear answers IO with
+     * *out_forced FALSE and leaves both runtimes closed, which is
+     * fail-closed; a reopened store shows the force durable. */
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        FALSE, NULL);
+    darwin_tenant_v8 (&fixture, &probe, operation, p, 0, WYRELOG_E_POLICY);
+    DarwinForceStep lost = {
+      .fixture = &fixture, .operation = operation,
+      .point = "tenant-v8-force-before-terminalize",
+      .action = DARWIN_FORCE_STEP_LOSE_COMMIT,
+    };
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+      (darwin_force_step, &lost);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    gboolean forced = FALSE;
+    wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
+          (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
+            &forced, &journal);
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpint (rc, ==, WYRELOG_E_IO);
+    g_assert_cmpuint (lost.fired, ==, 1);
+    g_assert_false (forced);
+    g_assert_null (journal.operation_uuid);
+    g_assert_cmpint (darwin_runtime_admission (fixture.runtime, "alpha"), ==,
+        WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    g_assert_cmpint (darwin_runtime_admission (fixture.runtime, "zeta"), ==,
+        WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    g_clear_pointer (&fixture.policy, wyl_policy_store_close);
+    g_autofree gchar *policy_path = g_build_filename (fixture.root,
+            "policy.db", NULL);
+    g_assert_cmpint (wyl_policy_store_open (policy_path, &fixture.policy), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpint (wyl_policy_store_create_schema (fixture.policy), ==,
+        WYRELOG_E_OK);
+    darwin_tenant_forced (&fixture, operation, p, NULL);
+    control = FALSE;
+  } else if (g_str_equal (mode, "force-gone")) {
+    /* A restore another caller terminalized after the proof refused and
+     * before the force takes the root lease: the reload under the lease,
+     * before any graph is closed, answers NOT_FOUND, and every runtime
+     * admission stays as it was. */
+    darwin_tenant_damage (&fixture, operation, "zeta", "substituted-main",
+        FALSE, NULL);
+    darwin_tenant_v8 (&fixture, &probe, operation, p, 0, WYRELOG_E_POLICY);
+    const gchar *graphs[] = { "alpha", "zeta" };
+    gint admissions[G_N_ELEMENTS (graphs)];
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+      admissions[i] = darwin_runtime_admission (fixture.runtime, graphs[i]);
+    DarwinForceStep finished = {
+      .fixture = &fixture, .operation = operation,
+      .point = "tenant-v8-force-before-lease",
+      .action = DARWIN_FORCE_STEP_TERMINALIZE,
+    };
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+      (darwin_force_step, &finished);
+    WylFactOfflineRestoreJournal journal = { 0 };
+    gboolean forced = TRUE;
+    wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
+          (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
+            &forced, &journal);
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpint (rc, ==, WYRELOG_E_NOT_FOUND);
+    g_assert_cmpuint (finished.fired, ==, 1);
+    g_assert_false (forced);
+    g_assert_null (journal.operation_uuid);
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+      g_assert_cmpint (darwin_runtime_admission (fixture.runtime,
+          graphs[i]), ==, admissions[i]);
+    control = FALSE;
+  } else if (g_str_equal (mode, "force-proved")) {
+    /* With no cause the forced clear's proof finishes the restore:
+     * nothing is forced, both graphs are live and the receipt proved. */
+    darwin_tenant_force (&fixture, &probe, operation, p, WYRELOG_E_OK,
+        FALSE);
+    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+        TENANT_V8_BEFORE_TERMINALIZE), ==, 1);
+    darwin_tenant_terminal (&fixture, operation, p, alpha, zeta, NULL);
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+          (fixture.policy, operation, &receipt), ==, WYRELOG_E_OK);
+    g_assert_false (receipt->terminal_proof_forced);
+    wyl_policy_offline_restore_receipt_free (receipt);
+    control = FALSE;
+  } else if (g_str_equal (mode, "force-busy")) {
+    /* A BUSY out of the forced clear's proof is returned as is: nothing
+     * is forced or sealed, and the proof then finishes the restore. */
+    const gchar *graphs[] = { "alpha", "zeta" };
+    gchar *snapshots[G_N_ELEMENTS (graphs)];
+    gint admissions[G_N_ELEMENTS (graphs)];
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      snapshots[i] = graph_directory_snapshot (&fixture, graphs[i]);
+      admissions[i] = darwin_runtime_admission (fixture.runtime, graphs[i]);
+    }
+    probe.act_at = TENANT_V8_BEFORE_UNSEAL;
+    probe.action = DARWIN_TENANT_COMPANION_RETURN_BUSY;
+    darwin_tenant_force (&fixture, &probe, operation, p, WYRELOG_E_BUSY,
+        FALSE);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    probe.act_at = NULL;
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      g_autofree gchar *after = graph_directory_snapshot (&fixture,
+              graphs[i]);
+      g_assert_cmpstr (after, ==, snapshots[i]);
+      g_free (snapshots[i]);
+      g_assert_cmpint (darwin_runtime_admission (fixture.runtime,
+          graphs[i]), ==, admissions[i]);
+    }
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+            (fixture.policy, graphs[i]);
+      g_assert_cmpint (authority->lifecycle_state, ==,
+          WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+      wyl_policy_graph_authority_record_free (authority);
+    }
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+          (fixture.policy, operation, &receipt), ==, WYRELOG_E_OK);
+    g_assert_null (receipt);
   } else {
     g_assert_not_reached ();
   }
@@ -34950,6 +35606,7 @@ main (int argc, char **argv)
       "published-seal-before-terminalize",
       "published-degraded",
       "published-graph-create",
+      "published-force-substituted",
     };
     for (guint i = 0; i < G_N_ELEMENTS (tenant_v8_modes); i++) {
       g_autofree gchar *path = g_strconcat
@@ -36298,6 +36955,30 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/v8/recovery/divergence",
       "divergence", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-substituted",
+      "force-substituted", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-interloped",
+      "force-interloped", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-refusals",
+      "force-refusals", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-gone",
+      "force-gone", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-lost-answer",
+      "force-lost-answer", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-wal-left",
+      "force-wal-left", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-proved",
+      "force-proved", test_tenant_v8_macos);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/macos/tenant/v8/recovery/force-busy",
+      "force-busy", test_tenant_v8_macos);
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/selected-cleanup/from-selected",
       "from-selected", test_tenant_selected_cleanup_macos);

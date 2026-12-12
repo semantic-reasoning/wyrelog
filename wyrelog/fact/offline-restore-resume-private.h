@@ -84,4 +84,46 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_commit_resume_one
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed);
 
+/* Forced clear of a published v8 tenant COMMIT whose terminal proof
+ * refuses (#1594).  The journal must be a tenant COMMIT at v8 (else
+ * POLICY) at expected_revision (else BUSY).  It runs the v8 terminal proof
+ * first: OK finishes the restore normally with *out_forced FALSE, and any
+ * refusal other than POLICY is returned as is.  Only after POLICY does it
+ * take the root writer lease and bind the fact root, either refusal
+ * returned as is; require the record to keep the revision and journal
+ * bytes of the first load (else BUSY) before it closes any graph; close
+ * and drain every graph's runtime against one deadline (BUSY on timeout);
+ * require the same record again; and force-terminalize it in one policy
+ * transaction, which seals the graphs and writes a receipt whose terminal
+ * proof is forced.  It then reopens the admission of each graph the store
+ * left ACTIVE because another operation owns it and evicts the runtime of
+ * every other graph.  A refusal after it closed graphs reopens the ACTIVE
+ * ones only when the journal is gone or changed, and with it gone evicts
+ * the others as after the force; with the journal still at P it leaves
+ * them closed, which is fail-closed.  A failed reopen is ignored: the
+ * next boot sets admission from the durable state.  Beyond the proof it
+ * does no file I/O and it never moves or deletes a file.  *out_forced
+ * TRUE means the force committed: with OK the output is the committed
+ * journal; with an error only the runtime eviction or the decode of the
+ * output failed, or the store's answer was lost after it committed (the
+ * journal gone and its receipt forced), the output is empty, and a reload
+ * answers NOT_FOUND.  Any other error leaves *out_forced FALSE and the
+ * output empty.  Linux and macOS. */
+wyrelog_error_t wyl_fact_offline_restore_tenant_commit_v8_force_clear
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    gboolean *out_forced, WylFactOfflineRestoreJournal *out_committed);
+
+#ifdef WYL_TEST_HANDLE_SEAMS
+/* The forced clear's checkpoint, called at three points after the proof
+ * refused: tenant-v8-force-before-lease, before the root writer lease is
+ * taken; tenant-v8-force-before-reload, after every graph is drained and
+ * before the record is reloaded; and tenant-v8-force-before-terminalize,
+ * after that reload and before the store call.  Non-OK fails the force at
+ * that point; NULL clears it. */
+void wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+  (wyrelog_error_t (*checkpoint)(const gchar *, gpointer), gpointer data);
+#endif
+
 G_END_DECLS
