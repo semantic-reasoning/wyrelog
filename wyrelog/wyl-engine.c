@@ -1839,23 +1839,61 @@ wyl_engine_has_fact_rule_pack (WylEngine *engine)
   return engine->fact_rule_pack_version != 0;
 }
 
+typedef struct
+{
+  GBytes *identity;
+  GBytes *rows;
+  guint width;
+} FactRelationSchema;
+
+static void
+fact_relation_schema_free (gpointer data)
+{
+  FactRelationSchema *schema = data;
+  g_bytes_unref (schema->identity);
+  g_clear_pointer (&schema->rows, g_bytes_unref);
+  g_free (schema);
+}
+
 void
 wyl_engine_set_fact_relation_schema (WylEngine *engine,
-    const gchar *relation, GBytes *identity)
+    const gchar *relation, GBytes *identity, guint width, GBytes *rows)
 {
   if (engine->fact_relation_schemas == NULL)
     engine->fact_relation_schemas = g_hash_table_new_full (g_str_hash,
-            g_str_equal, g_free, (GDestroyNotify) g_bytes_unref);
+            g_str_equal, g_free, fact_relation_schema_free);
+  FactRelationSchema *schema = g_new (FactRelationSchema, 1);
+  *schema = (FactRelationSchema) {
+    .identity = g_bytes_ref (identity),
+    .rows = rows != NULL ? g_bytes_ref (rows) : NULL,
+    .width = width,
+  };
   g_hash_table_insert (engine->fact_relation_schemas, g_strdup (relation),
-      g_bytes_ref (identity));
+      schema);
 }
 
 gboolean
 wyl_engine_fact_relation_schema_matches (WylEngine *engine,
     const gchar *relation, GBytes *identity)
 {
-  GBytes *captured = engine->fact_relation_schemas != NULL
+  const FactRelationSchema *captured = engine->fact_relation_schemas != NULL
       ? g_hash_table_lookup (engine->fact_relation_schemas, relation) : NULL;
   return captured != NULL && identity != NULL
-         && g_bytes_equal (captured, identity);
+         && g_bytes_equal (captured->identity, identity);
+}
+
+wyrelog_error_t
+wyl_engine_visit_fact_relation_rows (WylEngine *engine, const gchar *relation,
+    WylTupleCallback cb, gpointer user_data, const gboolean *stop)
+{
+  const FactRelationSchema *schema = engine->fact_relation_schemas != NULL
+      ? g_hash_table_lookup (engine->fact_relation_schemas, relation) : NULL;
+  if (schema == NULL || schema->rows == NULL || schema->width == 0)
+    return WYRELOG_E_POLICY;
+  gsize size = 0;
+  const gint64 *rows = g_bytes_get_data (schema->rows, &size);
+  const gsize n_cells = size / sizeof (*rows);
+  for (gsize i = 0; i < n_cells && (stop == NULL || !*stop); i += schema->width)
+    cb (relation, &rows[i], schema->width, user_data);
+  return WYRELOG_E_OK;
 }

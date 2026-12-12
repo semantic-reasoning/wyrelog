@@ -16687,15 +16687,16 @@ static wyrelog_error_t
 emit_datalog_query_audit (WylDaemonHttpContext *ctx, const gchar *actor,
     const gchar *issuer, const gchar *tenant, const gchar *graph,
     const gchar *query_name, const gchar *decision, guint row_count,
-    gboolean truncated, const gchar *request_id)
+    gboolean truncated, gboolean stored_only, const gchar *request_id)
 {
 #ifdef WYL_HAS_AUDIT
   g_autoptr (WylAuditEvent) ev = wyl_audit_event_new ();
   g_autofree gchar *resource = g_strdup_printf ("%s/%s/%s", tenant, graph,
           query_name != NULL ? query_name : "unknown");
   /* A use through a data credential names its issuer (#1475). */
-  g_autofree gchar *origin = g_strdup_printf ("rows=%u truncated=%s%s%s",
+  g_autofree gchar *origin = g_strdup_printf ("rows=%u truncated=%s%s%s%s",
           row_count, truncated ? "true" : "false",
+          stored_only ? " mode=stored" : "",
           issuer != NULL ? " issuer=" : "", issuer != NULL ? issuer : "");
   wyl_audit_event_set_subject_id (ev, actor);
   wyl_audit_event_set_action (ev, "datalog_query");
@@ -16717,6 +16718,7 @@ emit_datalog_query_audit (WylDaemonHttpContext *ctx, const gchar *actor,
   (void) decision;
   (void) row_count;
   (void) truncated;
+  (void) stored_only;
   (void) request_id;
   return WYRELOG_E_OK;
 #endif
@@ -16772,7 +16774,9 @@ datalog_query_handler (SoupServer *server, SoupServerMessage *msg,
   graph_lookup_clear (&lookup);
 
   g_autofree gchar *body = NULL;
-  if (!request_body_dup (msg, 16 * 1024, &body)) {
+  gboolean infer = TRUE;
+  if (!request_body_dup (msg, 16 * 1024, &body)
+      || !wyl_daemon_http_parse_optional_json_bool (body, "infer", &infer)) {
     set_json_error (msg, 400, "invalid_datalog_request");
     return;
   }
@@ -16793,17 +16797,19 @@ datalog_query_handler (SoupServer *server, SoupServerMessage *msg,
   gboolean truncated = FALSE;
   guint row_count = 0;
   gboolean inference_required = FALSE;
+  const gboolean stored_only = !infer;
   wyl_fact_datalog_query_options_t opts = {
     .tenant_id = tenant,
     .graph_id = graph,
     .query = query_atom,
     .limit = limit,
     .query_id = request_id,
+    .stored_only = stored_only,
     .out_inference_required = &inference_required,
   };
   rc = wyl_fact_datalog_query_json (ctx->handle, &opts, &json, &truncated,
           &row_count, &query_name);
-  if (inference_required) {
+  if (inference_required && !stored_only) {
     g_auto (WylDaemonAuthContext) infer_auth = { 0 };
     g_autofree gchar *infer_actor = NULL;
     if (!authorize_data_route (server, msg, auth_query, ctx, "wr.datalog.infer",
@@ -16817,24 +16823,24 @@ datalog_query_handler (SoupServer *server, SoupServerMessage *msg,
   }
   if (rc == WYRELOG_E_INVALID) {
     (void) emit_datalog_query_audit (ctx, actor, issuer, tenant, graph, query_name,
-        "invalid", 0, FALSE, request_id);
+        "invalid", 0, FALSE, stored_only, request_id);
     set_json_error (msg, 400, "invalid_datalog_request");
     return;
   }
   if (rc == WYRELOG_E_POLICY || rc == WYRELOG_E_NOT_FOUND) {
     (void) emit_datalog_query_audit (ctx, actor, issuer, tenant, graph, query_name,
-        "deny", 0, FALSE, request_id);
+        "deny", 0, FALSE, stored_only, request_id);
     set_json_error (msg, 403, "datalog_relation_denied");
     return;
   }
   if (rc != WYRELOG_E_OK) {
     (void) emit_datalog_query_audit (ctx, actor, issuer, tenant, graph, query_name,
-        "failed", 0, FALSE, request_id);
+        "failed", 0, FALSE, stored_only, request_id);
     set_json_error (msg, 500, "datalog_query_failed");
     return;
   }
   rc = emit_datalog_query_audit (ctx, actor, issuer, tenant, graph, query_name,
-          "allow", row_count, truncated, request_id);
+          "allow", row_count, truncated, stored_only, request_id);
   if (rc != WYRELOG_E_OK) {
     set_json_error (msg, 500, "datalog_query_failed");
     return;

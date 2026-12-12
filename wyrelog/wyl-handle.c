@@ -3574,6 +3574,8 @@ typedef struct
   gboolean allow_inference;
   gboolean *out_inference_required;
   GBytes *schema_identity;
+  gboolean stored_only;
+  const gboolean *stop;
 } FactGraphSnapshotCtx;
 
 static void
@@ -3595,6 +3597,9 @@ fact_graph_snapshot_use (WylEngine *engine, gpointer user_data)
       && !wyl_engine_fact_relation_schema_matches (engine, ctx->relations[0],
       ctx->schema_identity))
     return WYRELOG_E_POLICY;
+  if (ctx->stored_only)
+    return wyl_engine_visit_fact_relation_rows (engine, ctx->relations[0],
+               fact_graph_snapshot_tuple_trampoline, ctx, ctx->stop);
   if (!ctx->allow_inference && wyl_engine_has_fact_rule_pack (engine)) {
     if (ctx->out_inference_required != NULL)
       *ctx->out_inference_required = TRUE;
@@ -3625,7 +3630,7 @@ snapshot_fact_graph_relations_checked (WylHandle *self,
     const gchar *const *relations, gsize n_relations,
     wyl_fact_graph_tuple_cb cb, gpointer user_data,
     gboolean allow_inference, gboolean *out_inference_required,
-    GBytes *schema_identity)
+    GBytes *schema_identity, gboolean stored_only, const gboolean *stop)
 {
   if (out_inference_required != NULL)
     *out_inference_required = FALSE;
@@ -3675,6 +3680,8 @@ snapshot_fact_graph_relations_checked (WylHandle *self,
     .allow_inference = allow_inference,
     .out_inference_required = out_inference_required,
     .schema_identity = schema_identity,
+    .stored_only = stored_only,
+    .stop = stop,
     .cb = cb,
     .user_data = user_data,
   };
@@ -3690,14 +3697,15 @@ wyl_handle_snapshot_fact_graph_relations_guarded (WylHandle *self,
 {
   return snapshot_fact_graph_relations_checked (self, tenant_id, graph_id,
              relations, n_relations, cb, user_data, allow_inference,
-             out_inference_required, NULL);
+             out_inference_required, NULL, FALSE, NULL);
 }
 
 wyrelog_error_t
 wyl_handle_snapshot_fact_graph_relation_checked (WylHandle *self,
     const gchar *tenant_id, const gchar *graph_id, const gchar *relation,
     GBytes *schema_identity, wyl_fact_graph_tuple_cb cb, gpointer user_data,
-    gboolean allow_inference, gboolean *out_inference_required)
+    gboolean allow_inference, gboolean *out_inference_required,
+    gboolean stored_only, const gboolean *stop)
 {
   if (out_inference_required != NULL)
     *out_inference_required = FALSE;
@@ -3705,7 +3713,7 @@ wyl_handle_snapshot_fact_graph_relation_checked (WylHandle *self,
     return WYRELOG_E_INVALID;
   return snapshot_fact_graph_relations_checked (self, tenant_id, graph_id,
              &relation, 1, cb, user_data, allow_inference, out_inference_required,
-             schema_identity);
+             schema_identity, stored_only, stop);
 }
 
 /* Private trusted callers explicitly opt into evaluation. */

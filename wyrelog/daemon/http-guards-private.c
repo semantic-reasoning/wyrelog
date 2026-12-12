@@ -191,6 +191,137 @@ wyl_daemon_http_clear_strv (gchar **values, gsize n_values)
 }
 
 static gboolean
+skip_json_number (const gchar **cursor)
+{
+  const gchar *p = *cursor;
+  if (*p == '-')
+    p++;
+  if (!g_ascii_isdigit (*p))
+    return FALSE;
+  if (*p == '0')
+    p++;
+  else
+    while (g_ascii_isdigit (*p))
+      p++;
+  if (*p == '.') {
+    p++;
+    if (!g_ascii_isdigit (*p))
+      return FALSE;
+    while (g_ascii_isdigit (*p))
+      p++;
+  }
+  if (*p == 'e' || *p == 'E') {
+    p++;
+    if (*p == '+' || *p == '-')
+      p++;
+    if (!g_ascii_isdigit (*p))
+      return FALSE;
+    while (g_ascii_isdigit (*p))
+      p++;
+  }
+  *cursor = p;
+  return TRUE;
+}
+
+static gboolean
+skip_json_value (const gchar **cursor, guint depth)
+{
+  if (depth > 32)
+    return FALSE;
+  const gchar *p = skip_ws (*cursor);
+  if (*p == '"') {
+    g_autofree gchar *value = NULL;
+    if (!parse_json_string (&p, &value, NULL))
+      return FALSE;
+  } else if (*p == '{' || *p == '[') {
+    gboolean object = *p == '{';
+    gchar end = object ? '}' : ']';
+    p = skip_ws (p + 1);
+    if (*p != end) {
+      for (;;) {
+        if (object) {
+          g_autofree gchar *key = NULL;
+          if (!parse_json_string (&p, &key, NULL))
+            return FALSE;
+          p = skip_ws (p);
+          if (*p++ != ':')
+            return FALSE;
+        }
+        if (!skip_json_value (&p, depth + 1))
+          return FALSE;
+        p = skip_ws (p);
+        if (*p == end)
+          break;
+        if (*p++ != ',')
+          return FALSE;
+      }
+    }
+    p++;
+  } else if (g_str_has_prefix (p, "true") || g_str_has_prefix (p, "null")) {
+    p += 4;
+  } else if (g_str_has_prefix (p, "false")) {
+    p += 5;
+  } else if (!skip_json_number (&p)) {
+    return FALSE;
+  }
+  *cursor = p;
+  return TRUE;
+}
+
+gboolean
+wyl_daemon_http_parse_optional_json_bool (const gchar *json, const gchar *field,
+    gboolean *inout_value)
+{
+  if (json == NULL || field == NULL || inout_value == NULL
+      || !g_utf8_validate (json, -1, NULL))
+    return FALSE;
+  const gchar *p = skip_ws (json);
+  if (*p++ != '{')
+    return FALSE;
+  gboolean seen = FALSE;
+  gboolean value = *inout_value;
+  gsize field_len = strlen (field);
+  p = skip_ws (p);
+  if (*p != '}') {
+    for (;;) {
+      g_autofree gchar *key = NULL;
+      gsize key_len = 0;
+      if (!parse_json_string (&p, &key, &key_len))
+        return FALSE;
+      p = skip_ws (p);
+      if (*p++ != ':')
+        return FALSE;
+      if (key_len == field_len && memcmp (key, field, field_len) == 0) {
+        if (seen)
+          return FALSE;
+        seen = TRUE;
+        p = skip_ws (p);
+        if (g_str_has_prefix (p, "true")) {
+          value = TRUE;
+          p += 4;
+        } else if (g_str_has_prefix (p, "false")) {
+          value = FALSE;
+          p += 5;
+        } else {
+          return FALSE;
+        }
+      } else if (!skip_json_value (&p, 0)) {
+        return FALSE;
+      }
+      p = skip_ws (p);
+      if (*p == '}')
+        break;
+      if (*p++ != ',')
+        return FALSE;
+    }
+  }
+  if (*skip_ws (p + 1) != '\0')
+    return FALSE;
+  *inout_value = value;
+  return TRUE;
+}
+
+static gboolean
 value_is_valid_utf8_and_bounded (const gchar *value, gsize len, gsize max_len)
 {
   if (value == NULL)

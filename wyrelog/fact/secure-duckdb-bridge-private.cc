@@ -1344,6 +1344,30 @@ private:
     restore_replay_execute, restore_replay_close, restore_replay_destroy
   };
 
+  void
+  configure_restore_stage_database (duckdb::DBConfig &config,
+      WylFactOfflineRestoreStageReader *reader,
+      const std::shared_ptr<WylSecureDuckdbHealth> &health)
+  {
+    config.options.access_mode = duckdb::AccessMode::READ_ONLY;
+    config.options.load_extensions = false;
+    config.options.use_temporary_directory = false;
+    config.options.maximum_threads = 1;
+    config.options.checkpoint_on_shutdown = false;
+    config.SetOptionByName ("enable_external_access", duckdb::Value (false));
+    config.SetOptionByName ("allow_community_extensions",
+        duckdb::Value (false));
+    config.SetOptionByName ("autoinstall_known_extensions",
+        duckdb::Value (false));
+    config.SetOptionByName ("autoload_known_extensions",
+        duckdb::Value (false));
+    /* DuckDB has an async read-ahead pool even with one query thread. Keep
+     * prefetch tasks from retaining stage blocks during database teardown. */
+    config.SetOptionByName ("read_ahead_depth", duckdb::Value::BIGINT (0));
+    config.file_system = duckdb::make_uniq<RestoreStageReaderFileSystem>
+        (reader, health);
+  }
+
   wyrelog_error_t
   validate_restore_stage_identity_once
     (WylFactOfflineRestoreStageReader *reader,
@@ -1358,20 +1382,7 @@ private:
       bridge->health = std::make_shared<WylSecureDuckdbHealth> ();
 
       duckdb::DBConfig config;
-      config.options.access_mode = duckdb::AccessMode::READ_ONLY;
-      config.options.load_extensions = false;
-      config.options.use_temporary_directory = false;
-      config.options.maximum_threads = 1;
-      config.options.checkpoint_on_shutdown = false;
-      config.SetOptionByName ("enable_external_access", duckdb::Value (false));
-      config.SetOptionByName ("allow_community_extensions",
-          duckdb::Value (false));
-      config.SetOptionByName ("autoinstall_known_extensions",
-          duckdb::Value (false));
-      config.SetOptionByName ("autoload_known_extensions",
-          duckdb::Value (false));
-      config.file_system = duckdb::make_uniq<RestoreStageReaderFileSystem>
-          (reader, bridge->health);
+      configure_restore_stage_database (config, reader, bridge->health);
 
       bridge->database = std::make_unique<duckdb::DuckDB>
           (restore_stage_main_name, &config);
@@ -1591,17 +1602,7 @@ wyl_secure_duckdb_bridge_open_restore_stage_replay_store
     p->bridge.mode = WYL_SECURE_DUCKDB_VALIDATE_ONLY;
     p->bridge.health = std::make_shared<WylSecureDuckdbHealth> ();
     duckdb::DBConfig config;
-    config.options.access_mode = duckdb::AccessMode::READ_ONLY;
-    config.options.load_extensions = false;
-    config.options.use_temporary_directory = false;
-    config.options.maximum_threads = 1;
-    config.options.checkpoint_on_shutdown = false;
-    config.SetOptionByName ("enable_external_access", duckdb::Value (false));
-    config.SetOptionByName ("allow_community_extensions", duckdb::Value (false));
-    config.SetOptionByName ("autoinstall_known_extensions", duckdb::Value (false));
-    config.SetOptionByName ("autoload_known_extensions", duckdb::Value (false));
-    config.file_system = duckdb::make_uniq<RestoreStageReaderFileSystem>
-        (reader, p->bridge.health);
+    configure_restore_stage_database (config, reader, p->bridge.health);
     /* Even a throwing database constructor may have read storage. */
     p->opened = true;
     p->bridge.database = std::make_unique<duckdb::DuckDB>

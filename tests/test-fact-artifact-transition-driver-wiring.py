@@ -128,7 +128,7 @@ TOKEN_PASTE_ALLOWLIST = {
 
 CXX_SOURCE_DIGESTS = {
     "wyrelog/fact/secure-duckdb-bridge-private.cc":
-        "89a7b5f4cb3c0e4e58f9e6b618259c8b96385748b677da40742eb4a9920dc777",
+        "1c2f5801e8197537d3eb37ff5fc053f4dd51083f99ef771ef275a0ff92358294",
     "wyrelog/fact/secure-duckdb-file-handle-private.cc":
         "e8bc7ae828e424cf8ba18828d1b966e12b0e561d60237a5ea745499389968d36",
     "wyrelog/fact/secure-duckdb-file-handle-private.hpp":
