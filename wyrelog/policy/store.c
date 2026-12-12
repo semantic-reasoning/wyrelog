@@ -47898,6 +47898,124 @@ restore_promotion_final_matches (sqlite3 *db,
          matches ? WYRELOG_E_OK : WYRELOG_E_POLICY;
 }
 
+/* The common end of a terminal: the committed receipt, whose terminal_proof
+ * is 'forced' when forced and 'proved' otherwise, then the guarded removal
+ * of the replacement rows, the claim and the journal at its expected
+ * revision. */
+static wyrelog_error_t
+offline_restore_terminal_release_locked (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected, gboolean forced)
+{
+  const gchar *replacement_table = expected->scope ==
+      WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ?
+      "main.fact_tenant_restore_replacements" :
+      "main.fact_graph_restore_replacements";
+  sqlite3_stmt *stmt = NULL;
+  wyrelog_error_t rc = prepare_stmt (store->db,
+          "INSERT INTO main.fact_offline_restore_receipts(operation_uuid,tenant_id,"
+          "scope,selected_graph_id,manifest_sha256,final_revision,terminal_state,"
+          "graph_count,completed_at,terminal_proof) "
+          "VALUES(?,?,?,?,?,?,'committed',?,unixepoch(),?);",
+          &stmt);
+  if (rc == WYRELOG_E_OK)
+    rc = bind_text (stmt, 1, expected->operation_uuid);
+  if (rc == WYRELOG_E_OK)
+    rc = bind_text (stmt, 2, expected->tenant_id);
+  if (rc == WYRELOG_E_OK)
+    rc = bind_text (stmt, 3, expected->scope ==
+            WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ? "tenant" : "graph");
+  if (rc == WYRELOG_E_OK && expected->selected_graph_id != NULL
+      && bind_text (stmt, 4, expected->selected_graph_id) != WYRELOG_E_OK)
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK && expected->selected_graph_id == NULL
+      && sqlite3_bind_null (stmt, 4) != SQLITE_OK)
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK
+      && (expected->graph_count == 0 || expected->graph_count > 1024
+      || (expected->scope == WYL_POLICY_OFFLINE_RESTORE_SCOPE_GRAPH
+      && expected->graph_count != 1)))
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK
+      && (sqlite3_bind_blob (stmt, 5, expected->manifest_sha256, 32,
+      SQLITE_TRANSIENT) != SQLITE_OK
+      || sqlite3_bind_int64 (stmt, 6, expected->revision) != SQLITE_OK
+      || sqlite3_bind_int64 (stmt, 7, expected->graph_count) != SQLITE_OK))
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK)
+    rc = bind_text (stmt, 8, forced ? "forced" : "proved");
+  if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
+    rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+  sqlite3_finalize (stmt);
+
+  stmt = NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = prepare_stmt (store->db,
+            "INSERT INTO main.fact_offline_restore_terminal_guard(operation_uuid) VALUES(?);",
+            &stmt);
+  if (rc == WYRELOG_E_OK)
+    rc = bind_text (stmt, 1, expected->operation_uuid);
+  if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
+    rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+  sqlite3_finalize (stmt);
+
+  if (rc == WYRELOG_E_OK) {
+    g_autofree gchar *delete_sql = g_strdup_printf
+          ("DELETE FROM %s WHERE restore_operation_uuid=?;", replacement_table);
+    stmt = NULL;
+    rc = prepare_stmt (store->db, delete_sql, &stmt);
+    if (rc == WYRELOG_E_OK)
+      rc = bind_text (stmt, 1, expected->operation_uuid);
+    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE) {
+      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+    }
+    if (rc == WYRELOG_E_OK
+        && (guint) sqlite3_changes (store->db) != expected->graph_count)
+      rc = WYRELOG_E_POLICY;
+    sqlite3_finalize (stmt);
+  }
+  if (rc == WYRELOG_E_OK) {
+    stmt = NULL;
+    const gchar *claim_sql = expected->scope ==
+        WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ?
+        "DELETE FROM main.fact_offline_restore_tenant_claims WHERE operation_uuid=?;" :
+        "DELETE FROM main.fact_offline_restore_graph_claims WHERE operation_uuid=?;";
+    rc = prepare_stmt (store->db, claim_sql, &stmt);
+    if (rc == WYRELOG_E_OK)
+      rc = bind_text (stmt, 1, expected->operation_uuid);
+    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
+      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+    sqlite3_finalize (stmt);
+  }
+  if (rc == WYRELOG_E_OK) {
+    stmt = NULL;
+    rc = prepare_stmt (store->db,
+            "DELETE FROM main.fact_offline_restore_journals WHERE operation_uuid=? AND revision=?;",
+            &stmt);
+    if (rc == WYRELOG_E_OK)
+      rc = bind_text (stmt, 1, expected->operation_uuid);
+    if (rc == WYRELOG_E_OK
+        && sqlite3_bind_int64 (stmt, 2, expected->revision) != SQLITE_OK)
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
+      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+    if (rc == WYRELOG_E_OK && sqlite3_changes (store->db) != 1)
+      rc = WYRELOG_E_CONFLICT;
+    sqlite3_finalize (stmt);
+  }
+  if (rc == WYRELOG_E_OK) {
+    stmt = NULL;
+    rc = prepare_stmt (store->db,
+            "DELETE FROM main.fact_offline_restore_terminal_guard WHERE operation_uuid=?;",
+            &stmt);
+    if (rc == WYRELOG_E_OK)
+      rc = bind_text (stmt, 1, expected->operation_uuid);
+    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
+      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+    sqlite3_finalize (stmt);
+  }
+  return rc;
+}
+
 /* Called inside the selected-promotion publication transaction, after all
  * policy and lifecycle postconditions have been proven. Preserve the
  * replacement evidence before removing its live reservation and journal. */
@@ -48008,108 +48126,8 @@ offline_restore_commit_terminalize_locked (wyl_policy_store_t *store,
     rc = WYRELOG_E_POLICY;
   sqlite3_finalize (stmt);
 
-  stmt = NULL;
   if (rc == WYRELOG_E_OK)
-    rc = prepare_stmt (store->db,
-            "INSERT INTO main.fact_offline_restore_receipts(operation_uuid,tenant_id,"
-            "scope,selected_graph_id,manifest_sha256,final_revision,terminal_state,"
-            "graph_count,completed_at,terminal_proof) "
-            "VALUES(?,?,?,?,?,?,'committed',?,unixepoch(),'proved');",
-            &stmt);
-  if (rc == WYRELOG_E_OK)
-    rc = bind_text (stmt, 1, expected->operation_uuid);
-  if (rc == WYRELOG_E_OK)
-    rc = bind_text (stmt, 2, expected->tenant_id);
-  if (rc == WYRELOG_E_OK)
-    rc = bind_text (stmt, 3, expected->scope ==
-            WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ? "tenant" : "graph");
-  if (rc == WYRELOG_E_OK && expected->selected_graph_id != NULL
-      && bind_text (stmt, 4, expected->selected_graph_id) != WYRELOG_E_OK)
-    rc = WYRELOG_E_IO;
-  if (rc == WYRELOG_E_OK && expected->selected_graph_id == NULL
-      && sqlite3_bind_null (stmt, 4) != SQLITE_OK)
-    rc = WYRELOG_E_IO;
-  if (rc == WYRELOG_E_OK
-      && (expected->graph_count == 0 || expected->graph_count > 1024
-      || (expected->scope == WYL_POLICY_OFFLINE_RESTORE_SCOPE_GRAPH
-      && expected->graph_count != 1)))
-    rc = WYRELOG_E_POLICY;
-  if (rc == WYRELOG_E_OK
-      && (sqlite3_bind_blob (stmt, 5, expected->manifest_sha256, 32,
-      SQLITE_TRANSIENT) != SQLITE_OK
-      || sqlite3_bind_int64 (stmt, 6, expected->revision) != SQLITE_OK
-      || sqlite3_bind_int64 (stmt, 7, expected->graph_count) != SQLITE_OK))
-    rc = WYRELOG_E_IO;
-  if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
-    rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
-  sqlite3_finalize (stmt);
-
-  stmt = NULL;
-  if (rc == WYRELOG_E_OK)
-    rc = prepare_stmt (store->db,
-            "INSERT INTO main.fact_offline_restore_terminal_guard(operation_uuid) VALUES(?);",
-            &stmt);
-  if (rc == WYRELOG_E_OK)
-    rc = bind_text (stmt, 1, expected->operation_uuid);
-  if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
-    rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
-  sqlite3_finalize (stmt);
-
-  if (rc == WYRELOG_E_OK) {
-    g_autofree gchar *delete_sql = g_strdup_printf
-          ("DELETE FROM %s WHERE restore_operation_uuid=?;", replacement_table);
-    stmt = NULL;
-    rc = prepare_stmt (store->db, delete_sql, &stmt);
-    if (rc == WYRELOG_E_OK)
-      rc = bind_text (stmt, 1, expected->operation_uuid);
-    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE) {
-      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
-    }
-    if (rc == WYRELOG_E_OK
-        && (guint) sqlite3_changes (store->db) != expected->graph_count)
-      rc = WYRELOG_E_POLICY;
-    sqlite3_finalize (stmt);
-  }
-  if (rc == WYRELOG_E_OK) {
-    stmt = NULL;
-    const gchar *claim_sql = expected->scope ==
-        WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT ?
-        "DELETE FROM main.fact_offline_restore_tenant_claims WHERE operation_uuid=?;" :
-        "DELETE FROM main.fact_offline_restore_graph_claims WHERE operation_uuid=?;";
-    rc = prepare_stmt (store->db, claim_sql, &stmt);
-    if (rc == WYRELOG_E_OK)
-      rc = bind_text (stmt, 1, expected->operation_uuid);
-    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
-      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
-    sqlite3_finalize (stmt);
-  }
-  if (rc == WYRELOG_E_OK) {
-    stmt = NULL;
-    rc = prepare_stmt (store->db,
-            "DELETE FROM main.fact_offline_restore_journals WHERE operation_uuid=? AND revision=?;",
-            &stmt);
-    if (rc == WYRELOG_E_OK)
-      rc = bind_text (stmt, 1, expected->operation_uuid);
-    if (rc == WYRELOG_E_OK
-        && sqlite3_bind_int64 (stmt, 2, expected->revision) != SQLITE_OK)
-      rc = WYRELOG_E_IO;
-    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
-      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
-    if (rc == WYRELOG_E_OK && sqlite3_changes (store->db) != 1)
-      rc = WYRELOG_E_CONFLICT;
-    sqlite3_finalize (stmt);
-  }
-  if (rc == WYRELOG_E_OK) {
-    stmt = NULL;
-    rc = prepare_stmt (store->db,
-            "DELETE FROM main.fact_offline_restore_terminal_guard WHERE operation_uuid=?;",
-            &stmt);
-    if (rc == WYRELOG_E_OK)
-      rc = bind_text (stmt, 1, expected->operation_uuid);
-    if (rc == WYRELOG_E_OK && sqlite3_step (stmt) != SQLITE_DONE)
-      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
-    sqlite3_finalize (stmt);
-  }
+    rc = offline_restore_terminal_release_locked (store, expected, FALSE);
   return rc;
 }
 
@@ -48255,6 +48273,51 @@ tenant_promotion_initial_matches (sqlite3 *db,
          (matches ? WYRELOG_E_OK : WYRELOG_E_POLICY) : WYRELOG_E_IO;
 }
 
+/* Decodes a published (v8) tenant COMMIT record into journal and checks its
+ * canonical bytes and shape: every graph FINALIZED and COMPLETED. */
+static wyrelog_error_t
+tenant_published_journal_check (const WylPolicyOfflineRestoreRecord *current,
+    WylFactOfflineRestoreJournal *journal)
+{
+  g_autoptr (GBytes) canonical = NULL;
+  wyrelog_error_t rc =
+      wyl_fact_offline_restore_journal_decode (current->journal_blob, journal);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_encode (journal, &canonical);
+  if (rc == WYRELOG_E_OK
+      && (!g_bytes_equal (canonical, current->journal_blob)
+      || journal->version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION
+      || journal->scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || journal->decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+      || !journal->replacement_selected_pending_cleanup
+      || !journal->policy_generation_published
+      || !journal->lifecycle_handoff_complete
+      || journal->revision != current->revision
+      || journal->graphs == NULL || journal->graphs->len == 0
+      || journal->graphs->len != current->graph_count
+      || g_strcmp0 (journal->operation_uuid, current->operation_uuid) != 0
+      || g_strcmp0 (journal->tenant_id, current->tenant_id) != 0
+      || memcmp (journal->manifest_sha256, current->manifest_sha256,
+      32) != 0))
+    rc = WYRELOG_E_POLICY;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < journal->graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal->graphs, i);
+    if (graph->expected_main_absent || !graph->replay_preflighted
+        || graph->old_provisioning_uuid == NULL
+        || graph->replacement_provisioning_uuid == NULL
+        || graph->transition_state !=
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_FINALIZED
+        || graph->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
+        || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED
+        || !graph->transition_terminal)
+      rc = WYRELOG_E_POLICY;
+  }
+  return rc;
+}
+
 wyrelog_error_t
 wyl_policy_store_tenant_restore_reacquire_v8_prove
   (wyl_policy_store_t *store,
@@ -48280,42 +48343,8 @@ wyl_policy_store_tenant_restore_reacquire_v8_prove
       && !offline_restore_record_equal (current, expected_journal))
     rc = WYRELOG_E_BUSY;
   g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
-  g_autoptr (GBytes) canonical = NULL;
   if (rc == WYRELOG_E_OK)
-    rc = wyl_fact_offline_restore_journal_decode (current->journal_blob,
-            &journal);
-  if (rc == WYRELOG_E_OK)
-    rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
-  if (rc == WYRELOG_E_OK
-      && (!g_bytes_equal (canonical, current->journal_blob)
-      || journal.version !=
-      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION
-      || journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
-      || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
-      || !journal.replacement_selected_pending_cleanup
-      || !journal.policy_generation_published
-      || !journal.lifecycle_handoff_complete
-      || journal.revision != current->revision
-      || journal.graphs == NULL || journal.graphs->len == 0
-      || journal.graphs->len != current->graph_count
-      || g_strcmp0 (journal.operation_uuid, current->operation_uuid) != 0
-      || g_strcmp0 (journal.tenant_id, current->tenant_id) != 0
-      || memcmp (journal.manifest_sha256, current->manifest_sha256, 32) != 0))
-    rc = WYRELOG_E_POLICY;
-  for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
-    const WylFactOfflineRestoreJournalGraph *graph =
-        g_ptr_array_index (journal.graphs, i);
-    if (graph->expected_main_absent || !graph->replay_preflighted
-        || graph->old_provisioning_uuid == NULL
-        || graph->replacement_provisioning_uuid == NULL
-        || graph->transition_state !=
-        WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_FINALIZED
-        || graph->next_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
-        || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_NONE
-        || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED
-        || !graph->transition_terminal)
-      rc = WYRELOG_E_POLICY;
-  }
+    rc = tenant_published_journal_check (current, &journal);
   if (rc == WYRELOG_E_OK)
     rc = tenant_restore_replacement_validate_rows (store->db);
   sqlite3_stmt *claim = NULL;
@@ -48400,6 +48429,165 @@ wyl_policy_store_tenant_restore_reacquire_v8_prove
     rc = rollback_rc;
   wyl_policy_store_coordinator_fence_clear (&fence);
   return rc;
+}
+
+/* Steps one count statement whose parameters are a prefix of (?1
+ * operation, ?2 tenant, ?3 graph) and requires the count to be want. */
+static wyrelog_error_t
+tenant_force_count_matches (sqlite3 *db, const gchar *sql,
+    const gchar *operation_uuid, const gchar *tenant_id,
+    const gchar *graph_id, gint64 want)
+{
+  sqlite3_stmt *stmt = NULL;
+  wyrelog_error_t rc = prepare_stmt (db, sql, &stmt);
+  if (rc == WYRELOG_E_OK && sqlite3_bind_parameter_count (stmt) >= 1)
+    rc = bind_text (stmt, 1, operation_uuid);
+  if (rc == WYRELOG_E_OK && sqlite3_bind_parameter_count (stmt) >= 2)
+    rc = bind_text (stmt, 2, tenant_id);
+  if (rc == WYRELOG_E_OK && sqlite3_bind_parameter_count (stmt) >= 3)
+    rc = bind_text (stmt, 3, graph_id);
+  int step = rc == WYRELOG_E_OK ? sqlite3_step (stmt) : SQLITE_ERROR;
+  gboolean matches = step == SQLITE_ROW
+      && sqlite3_column_int64 (stmt, 0) == want;
+  sqlite3_finalize (stmt);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  return step == SQLITE_ROW ?
+         (matches ? WYRELOG_E_OK : WYRELOG_E_POLICY) : WYRELOG_E_IO;
+}
+
+wyrelog_error_t
+wyl_policy_store_tenant_restore_v8_force_terminalize (wyl_policy_store_t *store,
+    const WylPolicyOfflineRestoreRecord *expected)
+{
+  if (store == NULL || !offline_restore_record_valid (expected)
+      || expected->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT)
+    return WYRELOG_E_INVALID;
+  WylPolicyStoreCoordinatorFence fence = WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
+  wyrelog_error_t rc = wyl_policy_store_coordinator_fence_acquire (store,
+          &fence);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  rc = wyl_policy_store_publication_transaction_begin (store);
+  if (rc != WYRELOG_E_OK) {
+    wyl_policy_store_coordinator_fence_clear (&fence);
+    return rc;
+  }
+  WylPolicyOfflineRestoreRecord *current = NULL;
+  rc = offline_restore_load_locked (store, expected->operation_uuid,
+          &current);
+  if (rc == WYRELOG_E_OK && !offline_restore_record_equal (current, expected))
+    rc = WYRELOG_E_BUSY;
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_published_journal_check (current, &journal);
+  wyl_policy_offline_restore_record_free (current);
+  const gchar *operation = expected->operation_uuid;
+  const gchar *tenant = expected->tenant_id;
+  /* Promotion committed (no claim), nothing else restores the tenant, and
+   * the replacement rows are exactly one per journal graph.  The rows'
+   * other columns are not compared: their divergence is one of the causes
+   * being forced. */
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_force_count_matches (store->db,
+            "SELECT count(*) FROM main.fact_offline_restore_tenant_claims "
+            "WHERE operation_uuid=?1 OR tenant_id=?2;", operation, tenant,
+            NULL, 0);
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_force_count_matches (store->db,
+            "SELECT count(*) FROM main.fact_offline_restore_journals "
+            "WHERE operation_uuid!=?1 AND tenant_id=?2;", operation, tenant,
+            NULL, 0);
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_force_count_matches (store->db,
+            "SELECT count(*) FROM main.fact_tenant_restore_replacements "
+            "WHERE restore_operation_uuid=?1;", operation, NULL, NULL,
+            journal.graphs->len);
+  for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    rc = tenant_force_count_matches (store->db,
+            "SELECT count(*) FROM main.fact_tenant_restore_replacements "
+            "WHERE restore_operation_uuid=?1 AND tenant_id=?2 AND "
+            "graph_id=?3;", operation, tenant, graph->graph_id, 1);
+    if (rc == WYRELOG_E_OK)
+      rc = tenant_force_count_matches (store->db,
+              "SELECT count(*) FROM main.fact_graphs WHERE "
+              "tenant_id=?2 AND graph_id=?3 AND "
+              "((lifecycle_state='active' AND sealed=0) OR "
+              "(lifecycle_state='sealed' AND sealed=1) OR "
+              "(lifecycle_state='degraded' AND sealed=0));", operation,
+              tenant, graph->graph_id, 1);
+  }
+  /* Seal every ACTIVE graph whose sole provisioning row still belongs to
+   * its replacement, whatever that row's phase, so the force fails closed.
+   * A graph another operation has taken over is left as it is (same UPDATE
+   * as wyl_policy_store_seal_fact_graph). */
+  for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    sqlite3_stmt *seal = NULL;
+    rc = prepare_stmt (store->db,
+            "UPDATE main.fact_graphs SET lifecycle_state='sealed',sealed=1,"
+            "lifecycle_generation=lifecycle_generation+1,"
+            "sealed_at=unixepoch(),updated_at=unixepoch() "
+            "WHERE tenant_id=?2 AND graph_id=?3 AND "
+            "lifecycle_state='active' AND sealed=0 AND "
+            "(SELECT count(*) FROM main.fact_graph_provisioning q WHERE "
+            "q.tenant_id=?2 AND q.graph_id=?3)=1 AND "
+            "EXISTS(SELECT 1 FROM main.fact_graph_provisioning p "
+            "JOIN main.fact_tenant_restore_replacements r ON "
+            "p.op_uuid=r.replacement_uuid WHERE r.restore_operation_uuid=?1 "
+            "AND r.tenant_id=?2 AND r.graph_id=?3 AND p.tenant_id=?2 AND "
+            "p.graph_id=?3);", &seal);
+    if (rc == WYRELOG_E_OK
+        && (bind_text (seal, 1, operation) != WYRELOG_E_OK
+        || bind_text (seal, 2, tenant) != WYRELOG_E_OK
+        || bind_text (seal, 3, graph->graph_id) != WYRELOG_E_OK))
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK && sqlite3_step (seal) != SQLITE_DONE)
+      rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+    /* Defensive: fact_graphs is unique on (tenant_id, graph_id). */
+    if (rc == WYRELOG_E_OK && sqlite3_changes (store->db) > 1)
+      rc = WYRELOG_E_POLICY;
+    sqlite3_finalize (seal);
+  }
+  /* Each row as it stands, with its graph's lifecycle after the seal. */
+  sqlite3_stmt *history = NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = prepare_stmt (store->db,
+            "INSERT INTO main.fact_offline_restore_terminal_history "
+            "(operation_uuid,tenant_id,scope,graph_id,replacement_uuid,"
+            "old_provisioning_uuid,store_uuid,tenant_lifecycle_generation,"
+            "tenant_reconciliation_generation,graph_lifecycle_generation,"
+            "graph_reconciliation_generation,journal_revision,"
+            "companion_basename,phase,attempt,created_at,updated_at,"
+            "terminal_lifecycle_state) "
+            "SELECT r.restore_operation_uuid,r.tenant_id,'tenant',r.graph_id,"
+            "r.replacement_uuid,r.old_provisioning_uuid,r.store_uuid,"
+            "r.tenant_lifecycle_generation,r.tenant_reconciliation_generation,"
+            "r.graph_lifecycle_generation,r.graph_reconciliation_generation,"
+            "r.journal_revision,r.companion_basename,r.phase,0,r.created_at,"
+            "r.updated_at,g.lifecycle_state "
+            "FROM main.fact_tenant_restore_replacements r "
+            "JOIN main.fact_graphs g ON g.tenant_id=r.tenant_id AND "
+            "g.graph_id=r.graph_id "
+            "WHERE r.restore_operation_uuid=?1 AND r.tenant_id=?2;",
+            &history);
+  if (rc == WYRELOG_E_OK
+      && (bind_text (history, 1, operation) != WYRELOG_E_OK
+      || bind_text (history, 2, tenant) != WYRELOG_E_OK))
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK && sqlite3_step (history) != SQLITE_DONE)
+    rc = graph_authority_sqlite_error (sqlite3_extended_errcode (store->db));
+  if (rc == WYRELOG_E_OK
+      && (guint) sqlite3_changes (store->db) != expected->graph_count)
+    rc = WYRELOG_E_POLICY;
+  sqlite3_finalize (history);
+  if (rc == WYRELOG_E_OK)
+    rc = offline_restore_terminal_release_locked (store, expected, TRUE);
+  return offline_restore_finish_mutation (store, &fence, rc,
+             rc == WYRELOG_E_OK);
 }
 
 static wyrelog_error_t

@@ -4142,6 +4142,22 @@ wyrelog_error_t wyl_policy_store_tenant_restore_reacquire_v8_prove
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal);
 
+/* Forced terminal of a published v8 tenant COMMIT whose proof refused
+ * (#1594).  In one publication transaction it requires the record to be
+ * current (else BUSY), the published journal shape, no restore claim, no
+ * other unfinished journal of the tenant and one replacement row per graph,
+ * each graph ACTIVE, SEALED or DEGRADED (else POLICY).  It deliberately does
+ * not check the tenant row's state or generations, only that no tenant claim
+ * remains: the causes being forced may have moved tenant-level state, and
+ * the force does not modify the tenant.  It seals each ACTIVE graph whose
+ * sole provisioning row still belongs to its replacement, whatever that
+ * row's phase, leaves a graph another operation has taken over as it is,
+ * records each graph's lifecycle in the terminal history, and writes a
+ * committed receipt whose terminal_proof is 'forced'.  It does no file
+ * I/O. */
+wyrelog_error_t wyl_policy_store_tenant_restore_v8_force_terminalize
+  (wyl_policy_store_t *store, const WylPolicyOfflineRestoreRecord *expected);
+
 /* One v6 tenant replacement row as the store holds it. */
 typedef struct
 {

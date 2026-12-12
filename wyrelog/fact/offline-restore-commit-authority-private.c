@@ -8343,7 +8343,10 @@ darwin_promote_selected (wyl_policy_store_t *policy, const gchar *fact_root,
     if (receipt_rc == WYRELOG_E_OK && receipt != NULL
         && receipt->scope == WYL_POLICY_OFFLINE_RESTORE_SCOPE_GRAPH
         && receipt->final_revision == expected_revision + 2
-        && g_strcmp0 (receipt->terminal_state, "committed") == 0)
+        && g_strcmp0 (receipt->terminal_state, "committed") == 0
+        /* A forced receipt is tenant-only today; this matters only if a
+         * graph-scope force is ever added. */
+        && !receipt->terminal_proof_forced)
       (void) restore_unseal_graph (policy, fact_root, runtime,
           journal.tenant_id, journal.selected_graph_id,
           drain_timeout_us);
@@ -10376,7 +10379,10 @@ wyl_fact_offline_restore_graph_commit_promote_run
     if (receipt_rc == WYRELOG_E_OK && receipt != NULL
         && receipt->scope == WYL_POLICY_OFFLINE_RESTORE_SCOPE_GRAPH
         && receipt->final_revision == expected_revision + 2
-        && g_strcmp0 (receipt->terminal_state, "committed") == 0)
+        && g_strcmp0 (receipt->terminal_state, "committed") == 0
+        /* A forced receipt is tenant-only today; this matters only if a
+         * graph-scope force is ever added. */
+        && !receipt->terminal_proof_forced)
       (void) restore_unseal_graph (policy, fact_root, runtime,
           journal.tenant_id, journal.selected_graph_id,
           drain_timeout_us);
