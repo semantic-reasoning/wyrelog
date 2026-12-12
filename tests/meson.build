@@ -520,7 +520,8 @@ if get_option('enable_fact_store').allowed() and \
   # has no time left for it.  2.55 seconds on the ubuntu-latest CI runner
   # before #1569 added a graph case and eleven tenant cases, each tenant
   # case a whole tenant restore and promotion; with them, 82.30 seconds for
-  # thirteen cases there.
+  # thirteen cases there.  #1594 adds a fourteenth, a tenant forced clear,
+  # not yet measured there.
   test('fact-offline-restore-unseal-recovery', test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/restore-unseal-recovery'],
@@ -851,7 +852,8 @@ if get_option('enable_fact_store').allowed() and \
   )
   # v8/recovery, 5 cases: 17.2 seconds alone and 66.3 inside the
   # full run on one Apple M2 Max; the macos-latest CI runner has not
-  # measured it yet.
+  # measured it yet.  With the eight forced-clear cases (#1594), 13 cases:
+  # 46.1 seconds alone there and 127.4 inside the full run.
   test('fact-offline-restore-macos-tenant-v8-recovery',
     test_offline_backup_source,
     args : ['--tap', '-r',

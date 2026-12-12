@@ -352,8 +352,22 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
 
 - every wyl_fact_offline_restore_tenant_* function defined there is listed
   in TENANT_RESUME_OPEN and passes check_refusing_gate: all of them are
-  opened to macOS in place, the last, resume_one, at #1303 U6-12
-  (E_TENANT_RESUME_FENCE);
+  opened to macOS in place, resume_one at #1303 U6-12 and the v8 forced
+  clear at #1594 (E_TENANT_RESUME_FENCE);
+- wyl_fact_offline_restore_tenant_commit_v8_force_clear calls the v8
+  terminal proof exactly once, as ``rc = <proof> (``, and the statement
+  right after it is ``if (rc != WYRELOG_E_POLICY)`` returning rc, so the
+  proof's OK and every other refusal reach the caller as is; it calls
+  wyl_policy_store_tenant_restore_v8_force_terminalize exactly once, and
+  only after that statement, so only the proof's POLICY is forced; the
+  block of that statement assigns no rc; and after it, in this order and
+  all before the store call, come wyl_fact_root_writer_lease_acquire,
+  wyl_policy_store_bind_fact_root_authorized, a
+  wyl_policy_store_offline_restore_load before the first
+  close_admission_or_mint, the close and drain loop, and another
+  wyl_policy_store_offline_restore_load after its last drain, so the
+  record is reloaded under the root's authority before any graph is
+  closed and again after every graph is drained (E_TENANT_FORCE_ORDER);
 - wyl_fact_offline_restore_tenant_commit_resume_one calls no
   wyl_policy_store_* or wyl_fact_offline_restore_journal_store_* function
   before its gate (E_TENANT_RESUME_ONE_GATE), and the #else of its gate
@@ -1620,6 +1634,12 @@ def apple_arms(body: str) -> list[tuple[str, str]]:
     return platform_arms(body, "__APPLE__")
 
 
+def call_positions(text: str, name: str) -> list[int]:
+    """Where calls of exactly ``name`` start, as count_calls finds them."""
+    return [match.start() for match in
+            re.finditer(r"(?<![\w])" + re.escape(name) + r"\s*\(", text)]
+
+
 def count_calls(text: str, name: str) -> int:
     """Calls of exactly ``name``, not of a longer identifier."""
     return len(re.findall(r"(?<![\w])" + re.escape(name) + r"\s*\(", text))
@@ -2690,11 +2710,26 @@ TENANT_REPLACEMENTS_RUN = "wyl_fact_offline_restore_tenant_replacements_run"
 TENANT_SELECTED_CLEANUP_RUN = (
     "wyl_fact_offline_restore_tenant_selected_cleanup_run")
 TENANT_RESUME_ONE = "wyl_fact_offline_restore_tenant_commit_resume_one"
-# The tenant dispatchers, all opened to macOS in place, resume_one last
-# (#1303 U6-12).  Every tenant dispatcher defined in the resume source is
-# one of them.
+TENANT_FORCE_CLEAR = "wyl_fact_offline_restore_tenant_commit_v8_force_clear"
+TENANT_FORCE_TERMINALIZE = (
+    "wyl_policy_store_tenant_restore_v8_force_terminalize")
+# The proof's result is returned as is unless it is POLICY: braced, the
+# block ends in that return.
+TENANT_FORCE_POLICY_GATE = re.compile(
+    r"\s*if\s*\(\s*rc\s*!=\s*WYRELOG_E_POLICY\s*\)\s*"
+    r"(?:\{[^{}]*(?<![\w])return\s+rc\s*;\s*\}|return\s+rc\s*;)")
+# The forced clear's steps after the POLICY gate, in order (#1594).
+TENANT_FORCE_LEASE = "wyl_fact_root_writer_lease_acquire"
+TENANT_FORCE_BIND = "wyl_policy_store_bind_fact_root_authorized"
+TENANT_FORCE_RELOAD = "wyl_policy_store_offline_restore_load"
+TENANT_FORCE_CLOSE = "wyl_fact_graph_runtime_manager_close_admission_or_mint"
+TENANT_FORCE_DRAIN = "wyl_fact_graph_runtime_manager_drain"
+# The tenant dispatchers, all opened to macOS in place, resume_one at
+# #1303 U6-12 and the v8 forced clear at #1594.  Every tenant dispatcher
+# defined in the resume source is one of them.
 TENANT_RESUME_OPEN = (TENANT_V5_RUN, TENANT_REPLACEMENTS_RUN,
-                      TENANT_SELECTED_CLEANUP_RUN, TENANT_RESUME_ONE)
+                      TENANT_SELECTED_CLEANUP_RUN, TENANT_RESUME_ONE,
+                      TENANT_FORCE_CLEAR)
 TENANT_RESUME_PREFIX = "wyl_fact_offline_restore_tenant_"
 TENANT_V5_RUN_STEPS = tuple(
     f"wyl_fact_offline_restore_tenant_commit_{step}_run"
@@ -3311,6 +3346,44 @@ def check_tenant_resume_rules(source: str) -> None:
             f"E_TENANT_RESUME_ONE_ARMS: the #else of the gate of"
             f" {TENANT_RESUME_ONE} must hold no conditional: every platform"
             " difference lives behind the step drivers it calls"
+        )
+
+    # The forced clear (#1594): the proof once, its result returned unless
+    # POLICY, and the force only after that return.
+    shared = check_refusing_gate(function_body(source, TENANT_FORCE_CLEAR),
+                                 TENANT_FORCE_CLEAR, "E_TENANT_RESUME_FENCE")
+    proof = re.search(r"(?<![\w])rc\s*=\s*" + TENANT_V8_TAIL + r"\s*\(",
+                      shared)
+    after = None if proof is None else c_statement_end(shared, proof.start())
+    gate = (None if after is None
+            else TENANT_FORCE_POLICY_GATE.match(shared, after))
+    force = call_positions(shared, TENANT_FORCE_TERMINALIZE)
+    if (count_calls(shared, TENANT_V8_TAIL) != 1 or gate is None
+            or re.search(r"(?<![\w])rc\s*=(?!=)", gate.group(0))
+            or len(force) != 1 or force[0] < gate.end()):
+        raise ContractError(
+            f"E_TENANT_FORCE_ORDER: {TENANT_FORCE_CLEAR} must call"
+            f" {TENANT_V8_TAIL} exactly once as rc = ..., follow it with"
+            " if (rc != WYRELOG_E_POLICY) returning rc and assigning no rc,"
+            f" and call {TENANT_FORCE_TERMINALIZE} exactly once, after that"
+        )
+    lease = call_positions(shared, TENANT_FORCE_LEASE)
+    bind = call_positions(shared, TENANT_FORCE_BIND)
+    reload = call_positions(shared, TENANT_FORCE_RELOAD)
+    close = call_positions(shared, TENANT_FORCE_CLOSE)
+    drain = call_positions(shared, TENANT_FORCE_DRAIN)
+    if (len(lease) != 1 or len(bind) != 1 or not close or not drain
+            or not gate.end() < lease[0] < bind[0] < close[0]
+            or close[-1] > drain[-1] or drain[-1] > force[0]
+            or not any(bind[0] < at < close[0] for at in reload)
+            or not any(drain[-1] < at < force[0] for at in reload)):
+        raise ContractError(
+            f"E_TENANT_FORCE_ORDER: after the POLICY gate"
+            f" {TENANT_FORCE_CLEAR} must call {TENANT_FORCE_LEASE} and"
+            f" {TENANT_FORCE_BIND} once each, then {TENANT_FORCE_RELOAD}"
+            f" before the first {TENANT_FORCE_CLOSE}, the close and drain"
+            f" loop, and {TENANT_FORCE_RELOAD} again after the last"
+            f" {TENANT_FORCE_DRAIN}, all before {TENANT_FORCE_TERMINALIZE}"
         )
 
     body = function_body(source, TENANT_V5_RUN)
@@ -8800,6 +8873,56 @@ wyl_fact_offline_restore_tenant_commit_resume_one
   return wyl_fact_offline_restore_tenant_commit_sync_staged_run (policy,
       fact_root, runtime, operation_uuid, "alpha", expected_revision,
       drain_timeout_us, out_committed);
+#endif
+}
+
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_commit_v8_force_clear
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    gboolean *out_forced, WylFactOfflineRestoreJournal *out_committed)
+{
+  if (policy == NULL || out_forced == NULL || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  WylPolicyOfflineRestoreRecord *expected = NULL;
+  WylFactRootWriterLease *lease = NULL;
+  WylFactGraphKey key = { 0 };
+  wyrelog_error_t rc;
+  rc = wyl_fact_offline_restore_tenant_commit_v8_prove_terminal (policy,
+          fact_root, runtime, operation_uuid, expected_revision,
+          drain_timeout_us, out_committed);
+  if (rc != WYRELOG_E_POLICY) {
+    wyl_policy_offline_restore_record_free (expected);
+    return rc;
+  }
+  rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root, lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  g_clear_pointer (&expected, wyl_policy_offline_restore_record_free);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_runtime_manager_close_admission_or_mint (runtime,
+            &key, NULL);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_runtime_manager_drain (runtime, &key,
+            drain_timeout_us, NULL);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,
+            expected);
+  g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+  wyl_policy_offline_restore_record_free (expected);
+  *out_forced = rc == WYRELOG_E_OK;
+  return rc;
 #endif
 }
 """
@@ -16732,6 +16855,62 @@ TENANT_V5_RUN_PROVE_LINE = (
 )
 
 
+def tenant_force_clear_replaced(old: str, new: str):
+    """The first ``old`` after the name of the v8 forced clear in
+    TENANT_RESUME_FIXTURE replaced by ``new``."""
+    def transform(text: str) -> str:
+        start = re.search(r"(?<![\w])" + TENANT_FORCE_CLEAR + r"\s*\(",
+                          text).end()
+        return text[:start] + text[start:].replace(old, new, 1)
+    return transform
+
+
+TENANT_FORCE_PROOF_LINES = (
+    "  rc = wyl_fact_offline_restore_tenant_commit_v8_prove_terminal"
+    " (policy,\n"
+    "          fact_root, runtime, operation_uuid, expected_revision,\n"
+    "          drain_timeout_us, out_committed);\n"
+)
+TENANT_FORCE_LEASE_LINE = (
+    "  rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);\n"
+)
+TENANT_FORCE_BIND_LINES = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root,"
+    " lease);\n"
+)
+TENANT_FORCE_RELOAD_LINES = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,"
+    "\n            &expected);\n"
+)
+TENANT_FORCE_DRAIN_LINES = (
+    "    rc = wyl_fact_graph_runtime_manager_drain (runtime, &key,\n"
+    "            drain_timeout_us, NULL);\n"
+)
+
+
+def tenant_force_reload_dropped(which: int):
+    """The forced clear of TENANT_RESUME_FIXTURE without its ``which``-th
+    record reload (0 before the close loop, 1 after the drain)."""
+    def transform(text: str) -> str:
+        start = re.search(r"(?<![\w])" + TENANT_FORCE_CLEAR + r"\s*\(",
+                          text).end()
+        at = start
+        for _ in range(which + 1):
+            at = text.index(TENANT_FORCE_RELOAD_LINES, at) + 1
+        at -= 1
+        return (text[:at] + text[at + len(TENANT_FORCE_RELOAD_LINES):])
+    return transform
+
+
+TENANT_FORCE_CALL_LINES = (
+    "  if (rc == WYRELOG_E_OK)\n"
+    "    rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,\n"
+    "            expected);\n"
+)
+
+
 def tenant_resume_one_replaced(old: str, new: str):
     """The first ``old`` after the name of resume_one in
     TENANT_RESUME_FIXTURE, or in the real resume source, replaced by
@@ -17623,6 +17802,64 @@ RESUME_MUTANTS = (
          "#else\n",
          "#else\n#ifdef __APPLE__\n  return WYRELOG_E_POLICY;\n#endif\n"),
      "E_TENANT_RESUME_ONE_ARMS"),
+    ("tenant force clear: gate back to Linux only", TV5,
+     tenant_force_clear_replaced(V5_GATE_LINE, "#ifndef __linux__\n"),
+     "E_TENANT_RESUME_FENCE"),
+    ("tenant force clear: forced on any refusal", TV5,
+     tenant_force_clear_replaced("if (rc != WYRELOG_E_POLICY)",
+                                 "if (rc == WYRELOG_E_OK)"),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: forced on BUSY too", TV5,
+     tenant_force_clear_replaced(
+         "if (rc != WYRELOG_E_POLICY)",
+         "if (rc != WYRELOG_E_POLICY && rc != WYRELOG_E_BUSY)"),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the proof run twice", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_PROOF_LINES,
+         TENANT_FORCE_PROOF_LINES + TENANT_FORCE_PROOF_LINES),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the proof's result dropped", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_PROOF_LINES,
+         TENANT_FORCE_PROOF_LINES.replace("  rc = ", "  (void) ", 1)),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: forced before the proof", TV5,
+     lambda text: tenant_force_clear_replaced(
+         TENANT_FORCE_PROOF_LINES,
+         TENANT_FORCE_CALL_LINES + TENANT_FORCE_PROOF_LINES)(
+             tenant_force_clear_replaced(TENANT_FORCE_CALL_LINES, "")(text)),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the gate block resets rc", TV5,
+     tenant_force_clear_replaced(
+         "  if (rc != WYRELOG_E_POLICY) {\n",
+         "  if (rc != WYRELOG_E_POLICY) {\n    rc = WYRELOG_E_OK;\n"),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the lease taken before the proof", TV5,
+     lambda text: tenant_force_clear_replaced(
+         TENANT_FORCE_PROOF_LINES,
+         TENANT_FORCE_LEASE_LINE + TENANT_FORCE_PROOF_LINES)(
+             tenant_force_clear_replaced(
+                 TENANT_FORCE_LEASE_LINE, "  rc = WYRELOG_E_OK;\n")(text)),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the root never bound", TV5,
+     tenant_force_clear_replaced(TENANT_FORCE_BIND_LINES, ""),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: no reload before the close", TV5,
+     tenant_force_reload_dropped(0), "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: no reload after the drain", TV5,
+     tenant_force_reload_dropped(1), "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the reload after the drain only in a comment",
+     TV5, lambda text: tenant_force_reload_dropped(1)(text).replace(
+         TENANT_FORCE_DRAIN_LINES, TENANT_FORCE_DRAIN_LINES
+         + "  /* rc = wyl_policy_store_offline_restore_load (policy, x); */\n",
+         1),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: forced twice", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_CALL_LINES,
+         TENANT_FORCE_CALL_LINES + TENANT_FORCE_CALL_LINES),
+     "E_TENANT_FORCE_ORDER"),
     ("tenant resume: an unlisted dispatcher", TV5, lambda text: text
      + "\nwyrelog_error_t\nwyl_fact_offline_restore_tenant_extra_run\n"
      "  (gint64 drain_timeout_us)\n{\n" + V5_GATE_LINE + V5_REFUSAL_LINES

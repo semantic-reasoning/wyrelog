@@ -3,10 +3,37 @@
 
 #include "fact/offline-restore-commit-authority-private.h"
 #include "fact/offline-restore-journal-store-private.h"
+#include "fact/root-writer-lease-private.h"
 
 #include <string.h>
 
 static gint step_rank (WylFactArtifactMainTransitionOp operation);
+
+#ifdef WYL_TEST_HANDLE_SEAMS
+static wyrelog_error_t (*force_clear_checkpoint) (const gchar *, gpointer);
+static gpointer force_clear_checkpoint_data;
+
+void
+wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+  (wyrelog_error_t (*checkpoint)(const gchar *, gpointer), gpointer data)
+{
+  force_clear_checkpoint = checkpoint;
+  force_clear_checkpoint_data = data;
+}
+#endif
+
+/* The forced clear's test checkpoint at point; OK without one. */
+static wyrelog_error_t
+force_clear_seam (const gchar *point)
+{
+#ifdef WYL_TEST_HANDLE_SEAMS
+  if (force_clear_checkpoint != NULL)
+    return force_clear_checkpoint (point, force_clear_checkpoint_data);
+#else
+  (void) point;
+#endif
+  return WYRELOG_E_OK;
+}
 
 wyrelog_error_t
 wyl_fact_offline_restore_tenant_replacements_run
@@ -1019,5 +1046,220 @@ wyl_fact_offline_restore_tenant_commit_resume_one
     default:
       return WYRELOG_E_POLICY;
   }
+#endif
+}
+
+wyrelog_error_t
+wyl_fact_offline_restore_tenant_commit_v8_force_clear
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
+    guint64 expected_revision, gint64 drain_timeout_us,
+    gboolean *out_forced, WylFactOfflineRestoreJournal *out_committed)
+{
+  if (out_forced != NULL)
+    *out_forced = FALSE;
+  if (out_committed != NULL)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  if (policy == NULL || fact_root == NULL || *fact_root == '\0'
+      || runtime == NULL || operation_uuid == NULL
+      || *operation_uuid == '\0' || expected_revision == 0
+      || expected_revision >= G_MAXINT64 || out_forced == NULL
+      || out_committed == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  WylPolicyOfflineRestoreRecord *loaded = NULL;
+  WylPolicyOfflineRestoreRecord *expected = NULL;
+  g_autoptr (GBytes) canonical = NULL;
+  wyrelog_error_t rc = wyl_fact_offline_restore_journal_store_load (policy,
+          operation_uuid, &journal);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &loaded);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_journal_encode (&journal, &canonical);
+  if (rc == WYRELOG_E_OK && (journal.revision != expected_revision
+      || loaded->revision != expected_revision
+      || !g_bytes_equal (canonical, loaded->journal_blob)))
+    rc = WYRELOG_E_BUSY;
+  if (rc == WYRELOG_E_OK
+      && (journal.scope != WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT
+      || journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT
+      || journal.version !=
+      WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_PUBLISHED_VERSION
+      || journal.graphs == NULL || journal.graphs->len == 0))
+    rc = WYRELOG_E_POLICY;
+  if (rc != WYRELOG_E_OK) {
+    wyl_policy_offline_restore_record_free (loaded);
+    return rc;
+  }
+  /* The normal proof first: it finishes a restore whose cause is gone, and
+   * only its POLICY, a refusal of the graphs as they stand, is forced. */
+  rc = wyl_fact_offline_restore_tenant_commit_v8_prove_terminal (policy,
+          fact_root, runtime, operation_uuid, expected_revision,
+          drain_timeout_us, out_committed);
+  if (rc != WYRELOG_E_POLICY) {
+    wyl_policy_offline_restore_record_free (loaded);
+    return rc;
+  }
+  /* The proof released its root writer lease.  Take it again, and the
+   * root binding, for the whole force: a refusal of either is the root's,
+   * not the graphs', and is returned as is. */
+  WylFactRootWriterLease *lease = NULL;
+  rc = force_clear_seam ("tenant-v8-force-before-lease");
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_acquire (fact_root, &lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_bind_fact_root_authorized (policy, fact_root, lease);
+  /* The record forced is the one the caller confirmed: the revision and the
+   * journal bytes of the first load, before any graph is closed and again
+   * after every graph is drained. */
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  if (rc == WYRELOG_E_OK && (expected->revision != loaded->revision
+      || !g_bytes_equal (expected->journal_blob, loaded->journal_blob)))
+    rc = WYRELOG_E_BUSY;
+  g_clear_pointer (&expected, wyl_policy_offline_restore_record_free);
+  gint64 deadline = 0;
+  if (drain_timeout_us > 0) {
+    gint64 now = g_get_monotonic_time ();
+    deadline = drain_timeout_us > G_MAXINT64 - now ? G_MAXINT64 :
+        now + drain_timeout_us;
+  }
+  const guint graph_count = journal.graphs->len;
+  WylFactGraphKey *keys = g_new0 (WylFactGraphKey, graph_count);
+  guint closed = 0;
+  /* Every graph closed, a key the runtime never held minted CLOSED, and
+   * drained, as the graph seal does. */
+  for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    rc = wyl_fact_graph_key_init (&keys[i], journal.tenant_id,
+            graph->graph_id);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_graph_runtime_manager_close_admission_or_mint (runtime,
+              &keys[i], NULL);
+    if (rc == WYRELOG_E_OK)
+      closed = i + 1;
+    gint64 remaining = drain_timeout_us;
+    if (rc == WYRELOG_E_OK && deadline > 0) {
+      remaining = deadline - g_get_monotonic_time ();
+      if (remaining <= 0)
+        rc = WYRELOG_E_BUSY;
+    }
+    if (rc == WYRELOG_E_OK) {
+      WylFactGraphRuntimeStatus drained = { 0 };
+      rc = wyl_fact_graph_runtime_manager_drain (runtime, &keys[i],
+              remaining, &drained);
+      wyl_fact_graph_runtime_status_clear (&drained);
+    }
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = force_clear_seam ("tenant-v8-force-before-reload");
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
+            &expected);
+  if (rc == WYRELOG_E_OK && (expected->revision != loaded->revision
+      || !g_bytes_equal (expected->journal_blob, loaded->journal_blob)))
+    rc = WYRELOG_E_BUSY;
+  /* After the reload and before the store call: a test moves a graph to
+   * another operation here, the window a direct caller that ignores the
+   * policy-write serialization can reach. */
+  if (rc == WYRELOG_E_OK)
+    rc = force_clear_seam ("tenant-v8-force-before-terminalize");
+  gboolean stored = rc == WYRELOG_E_OK;
+  if (stored)
+    rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,
+            expected);
+  gboolean committed = rc == WYRELOG_E_OK;
+  if (committed)
+    *out_forced = TRUE;
+  /* Which graphs the closed runtimes belong to now.  After the force every
+   * graph is settled.  After a refusal, a journal gone or changed means
+   * another caller finished or moved the restore, so its graphs are
+   * settled too; a journal still as loaded, or one that cannot be read, is
+   * the restore at P, whose closed graphs stay closed for its retry or its
+   * v8 unseal.  A journal gone is terminal, so its sealed or degraded
+   * graphs are evicted as after the force; and gone after the store call
+   * failed, with a forced receipt, means the force committed and only its
+   * answer was lost, so *out_forced is TRUE while the error stands. */
+  gboolean settle = committed;
+  gboolean gone = FALSE;
+  if (!committed && closed > 0) {
+    WylPolicyOfflineRestoreRecord *current = NULL;
+    wyrelog_error_t current_rc = wyl_policy_store_offline_restore_load
+          (policy, operation_uuid, &current);
+    gone = current_rc == WYRELOG_E_NOT_FOUND;
+    settle = gone || (current_rc == WYRELOG_E_OK
+        && (current->revision != loaded->revision
+        || !g_bytes_equal (current->journal_blob, loaded->journal_blob)));
+    wyl_policy_offline_restore_record_free (current);
+  }
+  if (gone && stored) {
+    WylPolicyOfflineRestoreReceipt *receipt = NULL;
+    if (wyl_policy_store_offline_restore_receipt_lookup (policy,
+        operation_uuid, &receipt) == WYRELOG_E_OK && receipt != NULL
+        && receipt->terminal_proof_forced)
+      *out_forced = TRUE;
+    wyl_policy_offline_restore_receipt_free (receipt);
+  }
+  /* Settling: a graph whose durable authority is ACTIVE has its admission
+   * reopened, whether this force minted its entry or found one: an OPEN
+   * entry without an engine is what a refresh builds into, as for a graph
+   * the runtime never held, while an evicted CLOSED entry would refuse
+   * every refresh until the next boot.  A failed reopen is discarded: the
+   * next boot sets admission from the durable state, and a failed read is
+   * taken as not ACTIVE, the fail-closed direction.  After the force, or
+   * with the journal gone, every other graph's engine goes, as after a
+   * seal; a shutdown racing the eviction, or an entry already gone, is no
+   * failure.  Every graph is settled even after an eviction fails, and
+   * the first failure is returned. */
+  wyrelog_error_t cleanup_rc = WYRELOG_E_OK;
+  for (guint i = 0; settle && i < (committed ? graph_count : closed); i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    WylPolicyGraphAuthorityRecord *authority = NULL;
+    gboolean live = wyl_policy_store_read_graph_authority (policy,
+            journal.tenant_id, graph->graph_id, &authority) == WYRELOG_E_OK
+        && authority->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE;
+    wyl_policy_graph_authority_record_free (authority);
+    if (live) {
+      (void) wyl_fact_graph_runtime_manager_open_admission (runtime,
+          &keys[i]);
+      continue;
+    }
+    if (!committed && !gone)
+      continue;
+    gboolean evicted = FALSE;
+    wyrelog_error_t evict_rc = wyl_fact_graph_runtime_manager_evict_closed
+          (runtime, &keys[i], &evicted);
+    if (evict_rc == WYRELOG_E_INVALID
+        && wyl_fact_graph_runtime_manager_close_admission (runtime,
+        &keys[i]) == WYRELOG_E_OK)
+      evict_rc = wyl_fact_graph_runtime_manager_evict_closed (runtime,
+              &keys[i], &evicted);
+    if (evict_rc != WYRELOG_E_OK && evict_rc != WYRELOG_E_BUSY
+        && evict_rc != WYRELOG_E_NOT_FOUND && cleanup_rc == WYRELOG_E_OK)
+      cleanup_rc = evict_rc;
+  }
+  if (committed) {
+    rc = wyl_fact_offline_restore_journal_decode (expected->journal_blob,
+            out_committed);
+    if (cleanup_rc != WYRELOG_E_OK)
+      rc = cleanup_rc;
+  }
+  for (guint i = 0; i < graph_count; i++)
+    wyl_fact_graph_key_clear (&keys[i]);
+  g_free (keys);
+  g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
+  wyl_policy_offline_restore_record_free (expected);
+  wyl_policy_offline_restore_record_free (loaded);
+  if (rc != WYRELOG_E_OK)
+    wyl_fact_offline_restore_journal_clear (out_committed);
+  return rc;
 #endif
 }
