@@ -512,7 +512,11 @@ replay_hook (WylSecureDuckdbRestoreStageTestPoint point, gpointer data)
   } else if (p->mutate) {
     FILE *file = g_fopen (p->fixture->stage_path, "r+b");
     g_assert_nonnull (file);
-    g_assert_cmpint (fputc (0x5a, file), !=, EOF);
+    /* Overwriting the checksum byte with a constant can leave it unchanged. */
+    int first_byte = fgetc (file);
+    g_assert_cmpint (first_byte, !=, EOF);
+    g_assert_cmpint (fseek (file, 0, SEEK_SET), ==, 0);
+    g_assert_cmpint (fputc (first_byte ^ 1, file), !=, EOF);
     g_assert_cmpint (fclose (file), ==, 0);
     p->mutations++;
   }
