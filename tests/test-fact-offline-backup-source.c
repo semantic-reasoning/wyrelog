@@ -35243,7 +35243,8 @@ daemon_tenant_expect_cleared (DaemonCommit *d, const gchar *operation,
  *     restore_conflict; each with the journal byte-identical at P; at P |
  *     200 committed at P, not eligible, X-Wyrelog-Restore-Terminal-Proof:
  *     forced, the proof having refused it once; its retry, resume at P and
- *     status | the same body and header from the receipt; abort at P | 404
+ *     status | the same body and header from the receipt, which the
+ *     client's status reads as COMMITTED_FORCED; abort at P | 404
  *     restore_not_found; no journal, a committed forced receipt at P, both
  *     graphs SEALED, recorded sealed, their runtimes closed; after a daemon
  *     restart over the same root and policy, status as before, both graphs
@@ -35251,7 +35252,8 @@ daemon_tenant_expect_cleared (DaemonCommit *d, const gchar *operation,
  *   force-clear-proved
  *     the proof refusing once and then not: force-clear at P | 200
  *     committed at P, not eligible, no proof header, as status then
- *     replays it; a proved receipt, both graphs ACTIVE, READY and OPEN
+ *     replays it, which the client reads as COMMITTED; a proved receipt,
+ *     both graphs ACTIVE, READY and OPEN
  *   force-clear-lost-answer
  *     the proof refusing every time, and the force failing with IO once
  *     the store committed it, *out_forced TRUE: force-clear at P | 200
@@ -35380,6 +35382,21 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
   g_autofree gchar *replayed = daemon_tenant_expect_cleared (&d, "status",
           0, promoted, proof);
   g_assert_cmpstr (replayed, ==, cleared);
+  /* The client reads the header: COMMITTED_FORCED if forced, else
+   * COMMITTED. */
+  WylClientFactRestoreRequest status_request = {
+    .scope = WYL_CLIENT_FACT_RESTORE_SCOPE_TENANT, .tenant_id = "tenant-a",
+    .operation_uuid = daemon_commit_operation, .guard_timestamp = 123,
+    .guard_loc_class = "trusted", .guard_risk = 29,
+  };
+  WylClientFactRestoreResult client_status = { 0 };
+  g_assert_cmpint (wyl_client_fact_restore_status (d.client, &status_request,
+      &client_status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (client_status.state, ==, proved
+      ? WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED
+      : WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED_FORCED);
+  g_assert_cmpuint (client_status.revision, ==, promoted);
+  wyl_client_fact_restore_result_clear (&client_status);
 
   g_auto (WylFactOfflineRestoreJournal) gone = { 0 };
   g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,

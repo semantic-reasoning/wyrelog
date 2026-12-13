@@ -2332,9 +2332,10 @@ client_fact_restore_request (WylClient *client,
       request->guard_loc_class, request->guard_risk))
     return WYRELOG_E_INVALID;
   gboolean needs_op = g_strcmp0 (operation, "dry-run") != 0;
+  gboolean force_clear = g_strcmp0 (operation, "force-clear") == 0;
   gboolean bundle_op = g_strcmp0 (operation, "status") != 0
       && g_strcmp0 (operation, "abort") != 0
-      && g_strcmp0 (operation, "resume") != 0;
+      && g_strcmp0 (operation, "resume") != 0 && !force_clear;
   wyl_id_t parsed_id = WYL_ID_NIL;
   if ((needs_op && (request->operation_uuid == NULL
       || strlen (request->operation_uuid) != WYL_ID_STRING_LEN
@@ -2346,8 +2347,9 @@ client_fact_restore_request (WylClient *client,
       || ((g_strcmp0 (operation, "prepare") == 0
       || g_strcmp0 (operation, "commit") == 0
       || g_strcmp0 (operation, "resume") == 0
-      || g_strcmp0 (operation, "abort") == 0)
-      && request->expected_revision == 0))
+      || g_strcmp0 (operation, "abort") == 0 || force_clear)
+      && request->expected_revision == 0)
+      || (force_clear && (graph_scope || !request->confirmed)))
     return WYRELOG_E_INVALID;
   if (bundle_op)
     for (const gchar *p = request->trusted_manifest_sha256; *p != '\0'; p++)
@@ -2444,6 +2446,16 @@ client_fact_restore_request (WylClient *client,
     g_free (out_result->state_name);
     out_result->state_name = g_strdup ("prepared_reserved");
   }
+  if (!graph_scope && (force_clear || g_strcmp0 (operation, "status") == 0
+      || g_strcmp0 (operation, "resume") == 0)
+      && out_result->state == WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED
+      && g_strcmp0 (soup_message_headers_get_one
+        (soup_message_get_response_headers (message),
+      "X-Wyrelog-Restore-Terminal-Proof"), "forced") == 0) {
+    out_result->state = WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED_FORCED;
+    g_free (out_result->state_name);
+    out_result->state_name = g_strdup ("committed_forced");
+  }
   if (out_result->state == WYL_CLIENT_FACT_RESTORE_STATE_PREPARING
       || out_result->state == WYL_CLIENT_FACT_RESTORE_STATE_COMMITTING
       || out_result->state == WYL_CLIENT_FACT_RESTORE_STATE_ABORTING)
@@ -2502,6 +2514,15 @@ wyl_client_fact_restore_abort (WylClient *client,
     WylClientFactRestoreResult *out_result)
 {
   return client_fact_restore_request (client, request, "abort", TRUE,
+             out_result);
+}
+
+wyrelog_error_t
+wyl_client_fact_restore_force_clear (WylClient *client,
+    const WylClientFactRestoreRequest *request,
+    WylClientFactRestoreResult *out_result)
+{
+  return client_fact_restore_request (client, request, "force-clear", TRUE,
              out_result);
 }
 

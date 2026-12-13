@@ -8,7 +8,8 @@ import subprocess
 import sys
 
 
-ROUTES = {"dry-run", "begin", "prepare", "commit", "resume", "abort", "status"}
+ROUTES = {"dry-run", "begin", "prepare", "commit", "resume", "abort", "status",
+          "force-clear"}
 OPTIONS = {
     "--scope", "--tenant", "--graph", "--bundle", "--trusted-sha256",
     "--uuid", "--revision", "--format", "--confirm", "--retry-begin",
@@ -69,9 +70,9 @@ def parse(words):
         required.add("--uuid")
     if route in {"dry-run", "begin", "prepare", "commit"}:
         required |= {"--bundle", "--trusted-sha256"}
-    if route in {"prepare", "commit", "resume", "abort"}:
+    if route in {"prepare", "commit", "resume", "abort", "force-clear"}:
         required.add("--revision")
-    if route in {"begin", "commit", "abort"}:
+    if route in {"begin", "commit", "abort", "force-clear"}:
         required.add("--confirm")
     if "--retry-begin" in found:
         required |= {"--bundle", "--trusted-sha256"}
@@ -88,6 +89,8 @@ def parse(words):
         raise AssertionError("graph scope requires --graph")
     if scope_value == "tenant" and "--graph" in found:
         raise AssertionError("tenant scope does not accept --graph")
+    if route == "force-clear" and scope_value != "tenant":
+        raise AssertionError("force-clear takes tenant scope only")
     forbidden = {
         "dry-run": {"--uuid", "--revision", "--confirm", "--retry-begin"},
         "begin": {"--revision", "--retry-begin"},
@@ -95,6 +98,8 @@ def parse(words):
         "commit": {"--retry-begin"},
         "resume": {"--bundle", "--trusted-sha256", "--confirm", "--retry-begin"},
         "abort": {"--bundle", "--trusted-sha256", "--retry-begin"},
+        "force-clear": {"--graph", "--bundle", "--trusted-sha256",
+                        "--retry-begin"},
         "status": {"--revision", "--confirm"},
     }[route]
     present = forbidden & found

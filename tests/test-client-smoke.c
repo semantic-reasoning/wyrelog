@@ -2244,6 +2244,40 @@ main (void)
       || restore_result.outcome != WYL_CLIENT_FACT_RESTORE_OUTCOME_IN_PROGRESS)
     return wyl_test_normalize_exit_status (2894);
   wyl_client_fact_restore_result_clear (&restore_result);
+  /* force-clear (#1594) takes tenant scope, a revision and confirmation;
+   * without them the client sends nothing. */
+  guint restore_requests = http.request_count;
+  graph_restore_request.operation_uuid = restore_request.operation_uuid;
+  graph_restore_request.expected_revision = 1;
+  graph_restore_request.confirmed = TRUE;
+  if (wyl_client_fact_restore_force_clear (management_client,
+      &restore_request, &restore_result) != WYRELOG_E_INVALID
+      || wyl_client_fact_restore_force_clear (management_client,
+      &graph_restore_request, &restore_result) != WYRELOG_E_INVALID)
+    return wyl_test_normalize_exit_status (2896);
+  restore_request.confirmed = TRUE;
+  restore_request.expected_revision = 0;
+  if (wyl_client_fact_restore_force_clear (management_client,
+      &restore_request, &restore_result) != WYRELOG_E_INVALID
+      || http.request_count != restore_requests)
+    return wyl_test_normalize_exit_status (2897);
+  restore_request.expected_revision = 1;
+  http.status = 0;
+  http.body = "{\"scope\":\"tenant\",\"tenant_id\":\"__wr_default\","
+      "\"graph_id\":null,"
+      "\"operation_uuid\":\"01890c10-2e3f-7000-8000-000000000001\","
+      "\"revision\":1,\"graph_count\":1,"
+      "\"publication_eligible\":false,\"state\":\"committed\","
+      "\"failure_code\":null}";
+  if (wyl_client_fact_restore_force_clear (management_client,
+      &restore_request, &restore_result) != WYRELOG_E_OK
+      || restore_result.state != WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED
+      || g_strcmp0 (http.last_path, "/facts/restore/force-clear") != 0
+      || strstr (http.last_body, "\"confirmed\":\"true\"") == NULL
+      || strstr (http.last_body, "\"expected_revision\":\"1\"") == NULL
+      || strstr (http.last_body, "\"bundle_path\":\"\"") == NULL)
+    return wyl_test_normalize_exit_status (2898);
+  wyl_client_fact_restore_result_clear (&restore_result);
   http.status = 0;
   http.status = 404;
   http.body = "{\"error\":\"graph_not_found\"}";

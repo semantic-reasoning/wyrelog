@@ -51,6 +51,9 @@ typedef enum
   /* The durable commit journal reached its terminal publication state. */
   WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED,
   WYL_CLIENT_FACT_RESTORE_STATE_PREPARED_RESERVED,
+  /* A tenant restore's committed receipt whose terminal proof was forced
+   * (#1594): its graphs were sealed rather than proved. */
+  WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED_FORCED,
 } WylClientFactRestoreState;
 
 typedef enum
@@ -68,8 +71,8 @@ typedef enum
  * separately by the caller from an independently trusted source. The daemon
  * checks the digest against the exact bundle manifest bytes. Mutations require
  * operation_uuid; all but BEGIN also require expected_revision. Confirmation
- * is required for BEGIN and COMMIT. Query guard fields are required by the
- * daemon authorization layer. */
+ * is required for BEGIN, COMMIT and force-clear. Query guard fields are
+ * required by the daemon authorization layer. */
 typedef struct
 {
   WylClientFactRestoreScope scope;
@@ -866,6 +869,13 @@ wyrelog_error_t wyl_client_fact_restore_resume (WylClient *client,
     const WylClientFactRestoreRequest *request,
     WylClientFactRestoreResult *out_result);
 wyrelog_error_t wyl_client_fact_restore_abort (WylClient *client,
+    const WylClientFactRestoreRequest *request,
+    WylClientFactRestoreResult *out_result);
+/* Finishes a published tenant restore whose terminal proof refuses by
+ * sealing its graphs (#1594).  Tenant scope only; needs expected_revision
+ * and confirmed, and sends no bundle.  The caller needs wr.sys.admin in
+ * __wr_default. */
+wyrelog_error_t wyl_client_fact_restore_force_clear (WylClient *client,
     const WylClientFactRestoreRequest *request,
     WylClientFactRestoreResult *out_result);
 wyrelog_error_t wyl_client_fact_restore_status (WylClient *client,

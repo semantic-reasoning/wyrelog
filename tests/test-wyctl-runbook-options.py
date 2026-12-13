@@ -59,6 +59,7 @@ COMMAND_PATHS = {
     ("fact", "restore", "commit"): 3,
     ("fact", "restore", "resume"): 3,
     ("fact", "restore", "abort"): 3,
+    ("fact", "restore", "force-clear"): 3,
     ("fact", "restore", "status"): 3,
     ("datalog", "query"): 2,
     ("audit", "query"): 2,

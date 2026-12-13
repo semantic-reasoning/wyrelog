@@ -70,6 +70,8 @@ PROBES: dict[str, tuple[Probe, ...]] = {
         f"{RESTORE} {BUNDLE} {OPERATION} --revision 1 --confirm"),
     "fact restore resume": guarded(f"{RESTORE} {OPERATION} --revision 1"),
     "fact restore abort": guarded(f"{RESTORE} {OPERATION} --revision 1 --confirm"),
+    "fact restore force-clear": guarded(
+        f"{TENANT} --scope tenant {OPERATION} --revision 1 --confirm"),
     "fact restore status": guarded(f"{RESTORE} {OPERATION}"),
     "fact put": guarded(f"{SCHEMA} {BATCH} --input {{rows}}"),
     "fact retract": guarded(f"{SCHEMA} {BATCH} --input {{rows}}"),

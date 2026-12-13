@@ -71,6 +71,7 @@ COVERAGE = {
     "/facts/restore/commit": ("fact", "restore", "commit"),
     "/facts/restore/resume": ("fact", "restore", "resume"),
     "/facts/restore/abort": ("fact", "restore", "abort"),
+    "/facts/restore/force-clear": ("fact", "restore", "force-clear"),
     "/facts/restore/status": ("fact", "restore", "status"),
     "/facts/{tenant}/{graph}/{relation}:append": ("fact", "put"),
     "/facts/{tenant}/{graph}/{relation}:retract": ("fact", "retract"),
@@ -130,7 +131,6 @@ UNSUPPORTED: dict[str, str] = {}
 
 PENDING: dict[str, tuple[str, ...]] = {
     "/facts/schema/list": ("fact", "schema", "list"),
-    "/facts/restore/force-clear": ("fact", "restore", "force-clear"),
 }
 
 # The function in wyctl.c that dispatches the next step after each prefix.

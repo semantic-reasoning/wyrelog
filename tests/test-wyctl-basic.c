@@ -2191,6 +2191,8 @@ typedef struct
    * body waits, so the client is cancelled mid-response (#1324). */
   guint delay_ms;
   gboolean headers_first;
+  /* One more response header line, without its CRLF, or NULL. */
+  const gchar *extra_header;
   gchar *request;
 } PolicyMutationServer;
 
@@ -2347,8 +2349,10 @@ policy_mutation_server_thread (gpointer data)
   const gchar *body = server->body != NULL ? server->body : "{}";
   g_autofree gchar *response =
       g_strdup_printf ("HTTP/1.1 %u OK\r\nContent-Type: application/json\r\n"
-          "Content-Length: %" G_GSIZE_FORMAT "\r\n\r\n%s",
-          server->status, strlen (body), body);
+          "%s%sContent-Length: %" G_GSIZE_FORMAT "\r\n\r\n%s",
+          server->status,
+          server->extra_header != NULL ? server->extra_header : "",
+          server->extra_header != NULL ? "\r\n" : "", strlen (body), body);
   gsize split = 0;
   if (server->headers_first) {
     split = (gsize) (strstr (response, "\r\n\r\n") + 4 - response);
@@ -5428,15 +5432,17 @@ test_fact_repair_refusals (void)
 }
 
 /* Run wyctl with ARGS against a one-request fake daemon answering STATUS
- * with BODY, DELAY_MS late (only the body, with HEADERS_FIRST).  An argument
+ * with BODY and the header line EXTRA_HEADER (NULL for none), DELAY_MS late
+ * (only the body, with HEADERS_FIRST).  An argument
  * "@TOKEN@" is replaced by a protected token file holding "token-1";
  * DAEMON_URL NULL means the fake daemon's own URL.  With CONFIGURED,
  * GSettings supplies default-tenant "t", default-graph "orders" and that
  * token file as access-token-file.  A delayed answer runs the command with
  * --timeout-ms 500, otherwise 2000. */
 static void
-run_fake_daemon_case_full (guint status, const gchar *body, guint delay_ms,
-    gboolean headers_first, const gchar *daemon_url,
+run_fake_daemon_case_full (guint status, const gchar *body,
+    const gchar *extra_header, guint delay_ms, gboolean headers_first,
+    const gchar *daemon_url,
     const gchar *const *args, gboolean configured, FactForgetRun *run)
 {
   g_autofree gchar *token_path = write_token_with_mode ("token-1", 0600);
@@ -5457,6 +5463,7 @@ run_fake_daemon_case_full (guint status, const gchar *body, guint delay_ms,
   PolicyMutationServer server = {
     .listener = listener, .cancel = cancel, .status = status, .body = body,
     .delay_ms = delay_ms, .headers_first = headers_first,
+    .extra_header = extra_header,
   };
   GThread *thread = g_thread_new ("fake-daemon",
           policy_mutation_server_thread, &server);
@@ -5490,8 +5497,8 @@ run_fake_daemon_case_delayed (guint status, const gchar *body,
     guint delay_ms, const gchar *daemon_url, const gchar *const *args,
     gboolean configured, FactForgetRun *run)
 {
-  run_fake_daemon_case_full (status, body, delay_ms, FALSE, daemon_url, args,
-      configured, run);
+  run_fake_daemon_case_full (status, body, NULL, delay_ms, FALSE, daemon_url,
+      args, configured, run);
 }
 
 /* run_fake_daemon_case_delayed with an immediate answer. */
@@ -5523,7 +5530,7 @@ run_fake_daemon_case (guint status, const gchar *body, const gchar *daemon_url,
  * request scope and graph must match the body or the client refuses it. */
 static void
 run_restore_status_case (const gchar *scope, const gchar *graph,
-    const gchar *body, FactForgetRun *run)
+    const gchar *body, const gchar *extra_header, FactForgetRun *run)
 {
   const gchar *const tenant_args[] = {
     "fact", "restore", "status", "--scope", scope, "--tenant", "t",
@@ -5538,7 +5545,7 @@ run_restore_status_case (const gchar *scope, const gchar *graph,
     "--guard-timestamp", "1", "--guard-loc-class", "trusted",
     "--guard-risk", "0", NULL,
   };
-  run_fake_daemon_case (200, body, NULL,
+  run_fake_daemon_case_full (200, body, extra_header, 0, FALSE, NULL,
       graph != NULL ? graph_args : tenant_args, FALSE, run);
 }
 
@@ -5550,7 +5557,7 @@ test_fact_restore_status_live_promoted (void)
       "{\"scope\":\"tenant\",\"tenant_id\":\"t\",\"graph_id\":null,"
       "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
       "\"revision\":39,\"graph_count\":2,\"publication_eligible\":true,"
-      "\"state\":\"committed\",\"failure_code\":null}", &run);
+      "\"state\":\"committed\",\"failure_code\":null}", NULL, &run);
   assert_fact_forget_exit (&run, 8);
   g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED\""));
   g_assert_nonnull (strstr (run.out, "\"publication_eligible\":true"));
@@ -5567,7 +5574,7 @@ test_fact_restore_status_tenant_receipt (void)
       "{\"scope\":\"tenant\",\"tenant_id\":\"t\",\"graph_id\":null,"
       "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
       "\"revision\":40,\"graph_count\":2,\"publication_eligible\":false,"
-      "\"state\":\"committed\",\"failure_code\":null}", &run);
+      "\"state\":\"committed\",\"failure_code\":null}", NULL, &run);
   assert_fact_forget_exit (&run, 0);
   g_assert_nonnull (strstr (run.out, "\"publication_eligible\":false"));
   g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
@@ -5581,10 +5588,182 @@ test_fact_restore_status_graph_committed (void)
       "{\"scope\":\"graph\",\"tenant_id\":\"t\",\"graph_id\":\"g\","
       "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
       "\"revision\":7,\"graph_count\":1,\"publication_eligible\":true,"
-      "\"state\":\"committed\",\"failure_code\":null}", &run);
+      "\"state\":\"committed\",\"failure_code\":null}", NULL, &run);
   assert_fact_forget_exit (&run, 0);
   g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED\""));
   g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
+/* #1594: a tenant receipt whose terminal proof was forced reads
+ * COMMITTED_FORCED from the daemon's X-Wyrelog-Restore-Terminal-Proof
+ * header; the JSON body is that of any committed receipt. */
+static void
+test_fact_restore_status_forced (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_status_case ("tenant", NULL,
+      "{\"scope\":\"tenant\",\"tenant_id\":\"t\",\"graph_id\":null,"
+      "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
+      "\"revision\":41,\"graph_count\":2,\"publication_eligible\":false,"
+      "\"state\":\"committed\",\"failure_code\":null}",
+      "X-Wyrelog-Restore-Terminal-Proof: forced", &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED_FORCED\""));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
+#define FACT_RESTORE_CLEARED_BODY \
+  "{\"scope\":\"tenant\",\"tenant_id\":\"t\",\"graph_id\":null," \
+  "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\"," \
+  "\"revision\":41,\"graph_count\":2,\"publication_eligible\":false," \
+  "\"state\":\"committed\",\"failure_code\":null}"
+
+/* fact restore force-clear (#1594) for tenant t at revision 41, answered
+ * STATUS with BODY and EXTRA_HEADER. */
+static void
+run_restore_force_clear_case (guint status, const gchar *body,
+    const gchar *extra_header, FactForgetRun *run)
+{
+  const gchar *const args[] = {
+    "fact", "restore", "force-clear", "--scope", "tenant", "--tenant", "t",
+    "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057", "--revision", "41",
+    "--confirm", "--format", "json", "--access-token-file", "@TOKEN@",
+    "--guard-timestamp", "1", "--guard-loc-class", "trusted",
+    "--guard-risk", "0", NULL,
+  };
+  run_fake_daemon_case_full (status, body, extra_header, 0, FALSE, NULL,
+      args, FALSE, run);
+}
+
+static void
+test_fact_restore_force_clear_forced (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_force_clear_case (200, FACT_RESTORE_CLEARED_BODY,
+      "X-Wyrelog-Restore-Terminal-Proof: forced", &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_nonnull (run.request);
+  g_assert_true (g_str_has_prefix (run.request,
+      "POST /facts/restore/force-clear?"));
+  g_assert_nonnull (strstr (run.request, "\"scope\":\"tenant\""));
+  g_assert_nonnull (strstr (run.request, "\"expected_revision\":\"41\""));
+  g_assert_nonnull (strstr (run.request, "\"confirmed\":\"true\""));
+  g_assert_nonnull (strstr (run.request, "\"bundle_path\":\"\""));
+  g_assert_nonnull (strstr (run.out, "\"operation\":\"force-clear\""));
+  g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED_FORCED\""));
+  g_assert_nonnull (strstr (run.out, "\"publication_eligible\":false"));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
+/* The terminal proof passed: no header, a plain COMMITTED. */
+static void
+test_fact_restore_force_clear_proved (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_force_clear_case (200, FACT_RESTORE_CLEARED_BODY, NULL, &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_nonnull (run.request);
+  g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED\""));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
+/* A resume that replays a forced receipt reads COMMITTED_FORCED too. */
+static void
+test_fact_restore_resume_forced (void)
+{
+  const gchar *const args[] = {
+    "fact", "restore", "resume", "--scope", "tenant", "--tenant", "t",
+    "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057", "--revision", "41",
+    "--format", "json", "--access-token-file", "@TOKEN@",
+    "--guard-timestamp", "1", "--guard-loc-class", "trusted",
+    "--guard-risk", "0", NULL,
+  };
+  g_auto (FactForgetRun) run = { 0 };
+  run_fake_daemon_case_full (200, FACT_RESTORE_CLEARED_BODY,
+      "X-Wyrelog-Restore-Terminal-Proof: forced", 0, FALSE, NULL, args,
+      FALSE, &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_nonnull (run.request);
+  g_assert_true (g_str_has_prefix (run.request,
+      "POST /facts/restore/resume?"));
+  g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED_FORCED\""));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
+/* Only a tenant receipt can be forced: a graph-scope answer carrying the
+ * header stays COMMITTED. */
+static void
+test_fact_restore_status_graph_header_ignored (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_status_case ("graph", "g",
+      "{\"scope\":\"graph\",\"tenant_id\":\"t\",\"graph_id\":\"g\","
+      "\"operation_uuid\":\"01890a5d-ac96-774b-bcce-b302099a8057\","
+      "\"revision\":7,\"graph_count\":1,\"publication_eligible\":true,"
+      "\"state\":\"committed\",\"failure_code\":null}",
+      "X-Wyrelog-Restore-Terminal-Proof: forced", &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_nonnull (strstr (run.out, "\"state\":\"COMMITTED\""));
+  g_assert_nonnull (strstr (run.out, "\"next_command\":\"-\""));
+}
+
+/* Without --confirm or --revision, for graph scope, or with a bundle, wyctl
+ * refuses force-clear as a usage error and sends nothing. */
+static void
+test_fact_restore_force_clear_usage (void)
+{
+#define FORCE_CLEAR_GUARDS \
+  "--access-token-file", "@TOKEN@", "--guard-timestamp", "1", \
+  "--guard-loc-class", "trusted", "--guard-risk", "0"
+  const gchar *const no_confirm[] = {
+    "fact", "restore", "force-clear", "--scope", "tenant", "--tenant", "t",
+    "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057", "--revision", "41",
+    FORCE_CLEAR_GUARDS, NULL,
+  };
+  const gchar *const no_revision[] = {
+    "fact", "restore", "force-clear", "--scope", "tenant", "--tenant", "t",
+    "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057", "--confirm",
+    FORCE_CLEAR_GUARDS, NULL,
+  };
+  const gchar *const graph_scope[] = {
+    "fact", "restore", "force-clear", "--scope", "graph", "--tenant", "t",
+    "--graph", "g", "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057",
+    "--revision", "41", "--confirm", FORCE_CLEAR_GUARDS, NULL,
+  };
+  const gchar *const bundle[] = {
+    "fact", "restore", "force-clear", "--scope", "tenant", "--tenant", "t",
+    "--uuid", "01890a5d-ac96-774b-bcce-b302099a8057", "--revision", "41",
+    "--confirm", "--bundle", "/trusted/backup", "--trusted-sha256",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    FORCE_CLEAR_GUARDS, NULL,
+  };
+#undef FORCE_CLEAR_GUARDS
+  const gchar *const *const cases[] = {
+    no_confirm, no_revision, graph_scope, bundle,
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++) {
+    g_auto (FactForgetRun) run = { 0 };
+    run_fake_daemon_case (200, FACT_RESTORE_CLEARED_BODY, NULL, cases[i],
+        FALSE, &run);
+    assert_fact_forget_exit (&run, 2);
+    g_assert_null (run.request);
+    g_assert_cmpstr (run.out, ==, "");
+  }
+}
+
+/* A store refusal is a restore refusal: exit 4, as for the other
+ * restore subcommands. */
+static void
+test_fact_restore_force_clear_refused (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_restore_force_clear_case (403, "{\"error\":\"restore_refused\"}", NULL,
+      &run);
+  assert_fact_forget_exit (&run, 4);
+  g_assert_nonnull (run.request);
+  g_assert_nonnull (strstr (run.out, "\"outcome\":\"refused\""));
+  g_assert_nonnull (strstr (run.out, "\"failure_code\":\"restore_refused\""));
+  g_assert_null (strstr (run.out, "force-clear --"));
 }
 
 static void
@@ -5992,8 +6171,8 @@ assert_service_change_case (guint status, const gchar *body, guint delay_ms,
     const gchar *request_prefix, const gchar *expected_err)
 {
   g_auto (FactForgetRun) run = { 0 };
-  run_fake_daemon_case_full (status, body, delay_ms, headers_first, NULL,
-      args, FALSE, &run);
+  run_fake_daemon_case_full (status, body, NULL, delay_ms, headers_first,
+      NULL, args, FALSE, &run);
   assert_fact_forget_exit (&run, expected_exit);
   g_assert_nonnull (run.request);
   g_assert_true (g_str_has_prefix (run.request, request_prefix));
@@ -6217,8 +6396,8 @@ static void
 run_reconcile_case (guint status, const gchar *body, guint delay_ms,
     const gchar *const *args, const gchar *request_body, FactForgetRun *run)
 {
-  run_fake_daemon_case_full (status, body, delay_ms, FALSE, NULL, args, FALSE,
-      run);
+  run_fake_daemon_case_full (status, body, NULL, delay_ms, FALSE, NULL, args,
+      FALSE, run);
   g_assert_nonnull (run->request);
   g_assert_true (g_str_has_prefix (run->request,
       "POST /service-credential-operations/reconcile?"));
@@ -8419,6 +8598,20 @@ main (int argc, char **argv)
       test_fact_restore_status_tenant_receipt);
   g_test_add_func ("/wyctl/fact-restore-status-graph-committed",
       test_fact_restore_status_graph_committed);
+  g_test_add_func ("/wyctl/fact-restore-status-forced",
+      test_fact_restore_status_forced);
+  g_test_add_func ("/wyctl/fact-restore-force-clear-forced",
+      test_fact_restore_force_clear_forced);
+  g_test_add_func ("/wyctl/fact-restore-force-clear-proved",
+      test_fact_restore_force_clear_proved);
+  g_test_add_func ("/wyctl/fact-restore-force-clear-usage",
+      test_fact_restore_force_clear_usage);
+  g_test_add_func ("/wyctl/fact-restore-force-clear-refused",
+      test_fact_restore_force_clear_refused);
+  g_test_add_func ("/wyctl/fact-restore-resume-forced",
+      test_fact_restore_resume_forced);
+  g_test_add_func ("/wyctl/fact-restore-status-graph-header-ignored",
+      test_fact_restore_status_graph_header_ignored);
   g_test_add_func ("/wyctl/fact-forget-audit-failed",
       test_fact_forget_audit_failed);
   g_test_add_func ("/wyctl/fact-forget-audit-failed-bare",
