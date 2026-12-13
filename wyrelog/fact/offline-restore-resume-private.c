@@ -1178,6 +1178,11 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
   gboolean committed = rc == WYRELOG_E_OK;
   if (committed)
     *out_forced = TRUE;
+  /* After the store committed: a test fails the force here, as a lost
+   * answer would, while the graphs are still settled as after any
+   * commit and *out_forced stays TRUE. */
+  wyrelog_error_t after_rc = committed
+      ? force_clear_seam ("tenant-v8-force-after-terminalize") : WYRELOG_E_OK;
   /* Which graphs the closed runtimes belong to now.  After the force every
    * graph is settled.  After a refusal, a journal gone or changed means
    * another caller finished or moved the restore, so its graphs are
@@ -1251,6 +1256,8 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
             out_committed);
     if (cleanup_rc != WYRELOG_E_OK)
       rc = cleanup_rc;
+    if (after_rc != WYRELOG_E_OK)
+      rc = after_rc;
   }
   for (guint i = 0; i < graph_count; i++)
     wyl_fact_graph_key_clear (&keys[i]);

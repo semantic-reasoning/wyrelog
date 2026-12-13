@@ -130,6 +130,7 @@ UNSUPPORTED: dict[str, str] = {}
 
 PENDING: dict[str, tuple[str, ...]] = {
     "/facts/schema/list": ("fact", "schema", "list"),
+    "/facts/restore/force-clear": ("fact", "restore", "force-clear"),
 }
 
 # The function in wyctl.c that dispatches the next step after each prefix.
@@ -289,7 +290,7 @@ def daemon_routes(root: Path) -> list[str]:
                 for op in fact_graph_operations(http_source))
             expanded.extend(f"/facts/restore/{operation}" for operation in (
                 "dry-run", "begin", "prepare", "commit", "resume",
-                "abort", "status"))
+                "abort", "status", "force-clear"))
         else:
             expanded.append(route)
     return expanded

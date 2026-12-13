@@ -31,6 +31,9 @@
 /fact-offline-backup-source/daemon-macos-tenant-commit/lost-response
 /fact-offline-backup-source/daemon-macos-tenant-commit/promotion-v8-busy
 /fact-offline-backup-source/daemon-macos-tenant-commit/promotion-v8-refused
+/fact-offline-backup-source/daemon-tenant-force/force-clear
+/fact-offline-backup-source/daemon-tenant-force/force-clear-lost-answer
+/fact-offline-backup-source/daemon-tenant-force/force-clear-proved
 /fact-offline-backup-source/daemon-tenant-v8/refused-again
 /fact-offline-backup-source/daemon-tenant-v8/refused-retry
 /fact-offline-backup-source/empty-active

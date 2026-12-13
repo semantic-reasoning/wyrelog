@@ -2852,10 +2852,27 @@ restore_http_post (SoupSession *session, const gchar *base_url,
              "__wr_default", body, out_status, out_body);
 }
 
+static gboolean restore_http_post_with_header (SoupSession *session,
+    const gchar *base_url, const gchar *token, const gchar *operation,
+    const gchar *query_tenant, const gchar *body, const gchar *header,
+    guint *out_status, gchar **out_body, gchar **out_header);
+
 static gboolean
 restore_http_post_for_tenant (SoupSession *session, const gchar *base_url,
     const gchar *token, const gchar *operation, const gchar *query_tenant,
     const gchar *body, guint *out_status, gchar **out_body)
+{
+  return restore_http_post_with_header (session, base_url, token, operation,
+             query_tenant, body, NULL, out_status, out_body, NULL);
+}
+
+/* As restore_http_post_for_tenant, also returning in *out_header the
+ * response's header named header, or NULL when it has none. */
+static gboolean
+restore_http_post_with_header (SoupSession *session, const gchar *base_url,
+    const gchar *token, const gchar *operation, const gchar *query_tenant,
+    const gchar *body, const gchar *header, guint *out_status,
+    gchar **out_body, gchar **out_header)
 {
   g_autofree gchar *trimmed_base_url = g_strdup (base_url);
   while (g_str_has_suffix (trimmed_base_url, "/"))
@@ -2882,6 +2899,9 @@ restore_http_post_for_tenant (SoupSession *session, const gchar *base_url,
   const gchar *data = g_bytes_get_data (response, &length);
   *out_status = soup_message_get_status (message);
   *out_body = g_strndup (data, length);
+  if (out_header != NULL)
+    *out_header = g_strdup (soup_message_headers_get_one
+              (soup_message_get_response_headers (message), header));
   return TRUE;
 }
 
@@ -34042,25 +34062,36 @@ typedef struct
 static const gchar daemon_commit_operation[] =
     "01890c10-2e3f-7000-8000-000000000041";
 
-/* One restore request for alpha, or for the tenant.  begin, prepare and
- * commit carry the bundle; begin and commit are confirmed. */
+/* One restore request for alpha, or for the tenant, also returning in
+ * *out_proof, when out_proof is not NULL, the response's
+ * X-Wyrelog-Restore-Terminal-Proof header or NULL.  begin, prepare and
+ * commit carry the bundle; begin, commit and force-clear are confirmed. */
 static gchar *
-daemon_commit_post (DaemonCommit *d, const gchar *operation,
-    guint64 revision, guint *out_status)
+daemon_commit_post_proof (DaemonCommit *d, const gchar *operation,
+    guint64 revision, guint *out_status, gchar **out_proof)
 {
   gboolean with_bundle = g_str_equal (operation, "begin")
       || g_str_equal (operation, "prepare")
       || g_str_equal (operation, "commit");
   gboolean confirmed = g_str_equal (operation, "begin")
-      || g_str_equal (operation, "commit");
+      || g_str_equal (operation, "commit")
+      || g_str_equal (operation, "force-clear");
   g_autofree gchar *body = restore_http_request_body_for_scope
         (d->tenant ? "tenant" : "graph", "tenant-a", d->tenant ? "" : "alpha",
           with_bundle ? d->bundle_root : "", with_bundle ? d->digest : "",
           daemon_commit_operation, revision, confirmed);
   gchar *response = NULL;
-  g_assert_true (restore_http_post (d->session, d->base_url, d->token,
-      operation, body, out_status, &response));
+  g_assert_true (restore_http_post_with_header (d->session, d->base_url,
+      d->token, operation, "__wr_default", body,
+      "X-Wyrelog-Restore-Terminal-Proof", out_status, &response, out_proof));
   return response;
+}
+
+static gchar *
+daemon_commit_post (DaemonCommit *d, const gchar *operation,
+    guint64 revision, guint *out_status)
+{
+  return daemon_commit_post_proof (d, operation, revision, out_status, NULL);
 }
 
 /* The request, answered with expected_status and a body holding needle. */
@@ -34124,6 +34155,48 @@ daemon_commit_journal_bytes (DaemonCommit *d, guint64 expected_revision)
   return bytes;
 }
 
+/* The daemon over d->handle: its HTTP server on a thread and a skip-MFA
+ * login of restore-http-admin. */
+static void
+daemon_commit_serve (DaemonCommit *d)
+{
+  WylDaemonOptions daemon_options = {
+    .template_dir = WYL_TEST_TEMPLATE_DIR,
+    .listen_port = 0,
+    .fact_root = d->f.fixture.root,
+  };
+  memset (&d->daemon_runtime, 0, sizeof d->daemon_runtime);
+  d->daemon_runtime.handle = d->handle;
+  g_assert_cmpint (wyl_daemon_start_delta_callbacks (d->handle,
+      &d->daemon_runtime), ==, WYRELOG_E_OK);
+  d->http.loop = g_main_loop_new (NULL, FALSE);
+  g_autoptr (GError) error = NULL;
+  d->http.server = wyl_daemon_start_http_server_with_runtime (&daemon_options,
+          d->handle, &d->daemon_runtime, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (d->http.server);
+  d->thread = g_thread_new ("restore-http-macos-commit",
+          restore_http_server_thread, &d->http);
+  GSList *uris = soup_server_get_uris (d->http.server);
+  g_assert_nonnull (uris);
+  d->base_url = g_uri_to_string (uris->data);
+  g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
+
+  wyl_handle_set_login_skip_mfa_allowed (d->handle, TRUE);
+  g_assert_cmpint (wyl_client_new (d->base_url, &d->client), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_client_login_skip_mfa (d->client,
+      "restore-http-admin"), ==, WYRELOG_E_OK);
+  d->policy = wyl_handle_get_policy_store (d->handle);
+  g_assert_cmpint (wyl_policy_store_set_principal_state (d->policy,
+      "restore-http-admin", "authenticated"), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_handle_reload_engine_pair (d->handle), ==,
+      WYRELOG_E_OK);
+  wyl_handle_set_login_skip_mfa_allowed (d->handle, FALSE);
+  d->token = wyl_client_dup_access_token (d->client);
+  g_assert_nonnull (d->token);
+}
+
 static void
 daemon_commit_init (DaemonCommit *d)
 {
@@ -34155,41 +34228,9 @@ daemon_commit_init (DaemonCommit *d)
           (d->runtime, &key), ==, WYRELOG_E_OK);
     wyl_fact_graph_key_clear (&key);
   }
-  WylDaemonOptions daemon_options = {
-    .template_dir = WYL_TEST_TEMPLATE_DIR,
-    .listen_port = 0,
-    .fact_root = d->f.fixture.root,
-  };
-  d->daemon_runtime.handle = d->handle;
-  g_assert_cmpint (wyl_daemon_start_delta_callbacks (d->handle,
-      &d->daemon_runtime), ==, WYRELOG_E_OK);
-  d->http.loop = g_main_loop_new (NULL, FALSE);
+  daemon_commit_serve (d);
+
   g_autoptr (GError) error = NULL;
-  d->http.server = wyl_daemon_start_http_server_with_runtime (&daemon_options,
-          d->handle, &d->daemon_runtime, &error);
-  g_assert_no_error (error);
-  g_assert_nonnull (d->http.server);
-  d->thread = g_thread_new ("restore-http-macos-commit",
-          restore_http_server_thread, &d->http);
-  GSList *uris = soup_server_get_uris (d->http.server);
-  g_assert_nonnull (uris);
-  d->base_url = g_uri_to_string (uris->data);
-  g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
-
-  wyl_handle_set_login_skip_mfa_allowed (d->handle, TRUE);
-  g_assert_cmpint (wyl_client_new (d->base_url, &d->client), ==,
-      WYRELOG_E_OK);
-  g_assert_cmpint (wyl_client_login_skip_mfa (d->client,
-      "restore-http-admin"), ==, WYRELOG_E_OK);
-  d->policy = wyl_handle_get_policy_store (d->handle);
-  g_assert_cmpint (wyl_policy_store_set_principal_state (d->policy,
-      "restore-http-admin", "authenticated"), ==, WYRELOG_E_OK);
-  g_assert_cmpint (wyl_handle_reload_engine_pair (d->handle), ==,
-      WYRELOG_E_OK);
-  wyl_handle_set_login_skip_mfa_allowed (d->handle, FALSE);
-  d->token = wyl_client_dup_access_token (d->client);
-  g_assert_nonnull (d->token);
-
   d->bundle_root = wyl_test_make_secure_fact_root
         ("wyl-restore-daemon-commit-XXXXXX", &error);
   g_assert_no_error (error);
@@ -34240,23 +34281,51 @@ daemon_commit_init (DaemonCommit *d)
   g_assert_true (g_file_test (d->stage, G_FILE_TEST_EXISTS));
 }
 
+/* The daemon and its handle stopped. */
 static void
-daemon_commit_clear (DaemonCommit *d)
+daemon_commit_stop (DaemonCommit *d)
 {
   g_main_loop_quit (d->http.loop);
   g_thread_join (d->thread);
   soup_server_disconnect (d->http.server);
   g_clear_object (&d->http.server);
   g_clear_pointer (&d->http.loop, g_main_loop_unref);
-  g_clear_object (&d->session);
   g_clear_object (&d->client);
   g_clear_pointer (&d->runtime, wyl_fact_graph_runtime_manager_unref);
   d->policy = NULL;
   g_clear_object (&d->handle);
-  remove_tree (d->bundle_root);
-  g_clear_pointer (&d->bundle_root, g_free);
   g_clear_pointer (&d->base_url, g_free);
   g_clear_pointer (&d->token, g_free);
+}
+
+/* A daemon restart: the daemon and its handle stopped, and a new handle,
+ * whose open replays the policy's graphs, served over the same fact root
+ * and policy store. */
+static void
+daemon_commit_restart (DaemonCommit *d)
+{
+  daemon_commit_stop (d);
+  g_autofree gchar *policy_path = g_build_filename (d->f.fixture.root,
+          "policy.db", NULL);
+  WylHandleOpenOptions open_options = {
+    .template_dir = WYL_TEST_TEMPLATE_DIR,
+    .policy_store_path = policy_path,
+    .fact_root = d->f.fixture.root,
+  };
+  g_assert_cmpint (wyl_handle_open_with_options (&open_options, &d->handle),
+      ==, WYRELOG_E_OK);
+  d->runtime = wyl_handle_fact_graph_runtime_ref (d->handle);
+  g_assert_nonnull (d->runtime);
+  daemon_commit_serve (d);
+}
+
+static void
+daemon_commit_clear (DaemonCommit *d)
+{
+  daemon_commit_stop (d);
+  g_clear_object (&d->session);
+  remove_tree (d->bundle_root);
+  g_clear_pointer (&d->bundle_root, g_free);
   g_clear_pointer (&d->digest, g_free);
   g_clear_pointer (&d->stage, g_free);
   g_clear_pointer (&d->zeta_before, g_hash_table_unref);
@@ -35139,6 +35208,236 @@ test_restore_daemon_http_tenant_v8 (gconstpointer data)
   }
   daemon_commit_clear (&d);
 }
+
+/* A force-clear request at revision, answered 200 committed at promoted,
+ * not eligible for publication, with the terminal proof header proof (NULL
+ * for none); returns the body. */
+static gchar *
+daemon_tenant_expect_cleared (DaemonCommit *d, const gchar *operation,
+    guint64 revision, guint64 promoted, const gchar *proof)
+{
+  guint status = 0;
+  g_autofree gchar *header = NULL;
+  gchar *response = daemon_commit_post_proof (d, operation, revision,
+          &status, &header);
+  if (status != 200 || g_strcmp0 (header, proof) != 0)
+    g_test_message ("%s at %" G_GUINT64_FORMAT " returned HTTP %u (%s): %s",
+        operation, revision, status, header != NULL ? header : "no proof",
+        response);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_cmpstr (header, ==, proof);
+  g_assert_nonnull (strstr (response, "\"state\":\"committed\""));
+  g_assert_nonnull (strstr (response, "\"publication_eligible\":false"));
+  g_assert_cmpuint (restore_http_revision (response), ==, promoted);
+  return response;
+}
+
+/* The forced clear of a tenant restore through the daemon (#1594), on
+ * Linux and macOS.  The promoting resume answers 403 once from the v8
+ * terminal proof, leaving the journal published at P.
+ *
+ *   force-clear
+ *     the proof refusing every time: force-clear with confirmed false,
+ *     graph scope, no revision, or a bundle | 400 restore_invalid_request;
+ *     without wr.sys.admin | 403 restore_denied; with it, at P - 1 | 409
+ *     restore_conflict; each with the journal byte-identical at P; at P |
+ *     200 committed at P, not eligible, X-Wyrelog-Restore-Terminal-Proof:
+ *     forced, the proof having refused it once; its retry, resume at P and
+ *     status | the same body and header from the receipt; abort at P | 404
+ *     restore_not_found; no journal, a committed forced receipt at P, both
+ *     graphs SEALED, recorded sealed, their runtimes closed; after a daemon
+ *     restart over the same root and policy, status as before, both graphs
+ *     still SEALED and a snapshot of each refused
+ *   force-clear-proved
+ *     the proof refusing once and then not: force-clear at P | 200
+ *     committed at P, not eligible, no proof header, as status then
+ *     replays it; a proved receipt, both graphs ACTIVE, READY and OPEN
+ *   force-clear-lost-answer
+ *     the proof refusing every time, and the force failing with IO once
+ *     the store committed it, *out_forced TRUE: force-clear at P | 200
+ *     committed at P, not eligible, forced, from the receipt; its retry,
+ *     resume and status | the same body and header; the store as in
+ *     force-clear, and each graph's runtime entry an EVICTED tombstone
+ *     with admission closed */
+static wyrelog_error_t
+daemon_tenant_force_lost (const gchar *point, gpointer data)
+{
+  if (!g_str_equal (point, "tenant-v8-force-after-terminalize"))
+    return WYRELOG_E_OK;
+  (*(guint *) data)++;
+  return WYRELOG_E_IO;
+}
+
+static void
+test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
+{
+  const gchar *mode = data;
+  const gboolean proved = g_str_equal (mode, "force-clear-proved");
+  const gboolean lost = g_str_equal (mode, "force-clear-lost-answer");
+  g_assert_true (proved || lost || g_str_equal (mode, "force-clear"));
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  guint status = 0;
+  g_autofree gchar *committed = daemon_commit_post (&d, "commit", 5,
+          &status);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (committed, "\"state\":\"committing\""));
+  guint64 revision = restore_http_revision (committed);
+
+  const wyrelog_error_t script[] = {
+    WYRELOG_E_POLICY, WYRELOG_E_POLICY, WYRELOG_E_POLICY,
+  };
+  DaemonTenantV8Refuse refuse = {
+    .script = script, .len = proved ? 1 : G_N_ELEMENTS (script),
+  };
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (daemon_tenant_v8_refuse, &refuse);
+  g_assert_cmpuint (daemon_tenant_walk_to_refusal (&d, &revision), ==, 403);
+  g_assert_cmpuint (refuse.fired, ==, 1);
+  const guint64 promoted = revision + 1;
+  g_autoptr (GBytes) published = daemon_commit_journal_bytes (&d, promoted);
+  const gchar *graphs[] = { "alpha", "zeta" };
+
+  if (proved) {
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+  } else if (!lost) {
+    const struct
+    {
+      const gchar *scope;
+      const gchar *graph;
+      gboolean bundle;
+      guint64 revision;
+      gboolean confirmed;
+    } invalid[] = {
+      { "tenant", "", FALSE, promoted, FALSE },
+      { "graph", "alpha", FALSE, promoted, TRUE },
+      { "tenant", "", FALSE, 0, TRUE },
+      { "tenant", "", TRUE, promoted, TRUE },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (invalid); i++) {
+      g_autofree gchar *body = restore_http_request_body_for_scope
+            (invalid[i].scope, "tenant-a", invalid[i].graph,
+              invalid[i].bundle ? d.bundle_root : "",
+              invalid[i].bundle ? d.digest : "", daemon_commit_operation,
+              invalid[i].revision, invalid[i].confirmed);
+      g_autofree gchar *response = NULL;
+      g_assert_true (restore_http_post (d.session, d.base_url, d.token,
+          "force-clear", body, &status, &response));
+      if (status != 400)
+        g_test_message ("invalid force-clear %u returned HTTP %u: %s", i,
+            status, response);
+      g_assert_cmpuint (status, ==, 400);
+      g_assert_nonnull (strstr (response, "restore_invalid_request"));
+    }
+    /* wr.tenant.manage, which every other tenant restore request needs,
+     * is not enough. */
+    daemon_commit_expect (&d, "force-clear", promoted, 403,
+        "restore_denied");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        published, promoted);
+  }
+  g_assert_cmpint (wyl_policy_store_grant_direct_permission (d.policy,
+      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_set_permission_state (d.policy,
+      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT, "armed"),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_handle_reload_engine_pair (d.handle), ==,
+      WYRELOG_E_OK);
+  if (!proved && !lost) {
+    daemon_commit_expect (&d, "force-clear", promoted - 1, 409,
+        "restore_conflict");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        published, promoted);
+    g_assert_cmpuint (refuse.fired, ==, 1);
+  }
+
+  const gchar *proof = proved ? NULL : "forced";
+  guint lost_fired = 0;
+  if (lost)
+    wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+      (daemon_tenant_force_lost, &lost_fired);
+  g_autofree gchar *cleared = daemon_tenant_expect_cleared (&d,
+          "force-clear", promoted, promoted, proof);
+  wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL, NULL);
+  g_assert_cmpuint (lost_fired, ==, lost ? 1 : 0);
+  if (!proved) {
+    wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+      (NULL, NULL);
+    g_assert_cmpuint (refuse.fired, ==, 2);
+    const gchar *replays[] = { "force-clear", "resume", "status" };
+    for (guint i = 0; i < G_N_ELEMENTS (replays); i++) {
+      g_autofree gchar *replayed = daemon_tenant_expect_cleared (&d,
+              replays[i], g_str_equal (replays[i], "status") ? 0 : promoted,
+              promoted, proof);
+      g_assert_cmpstr (replayed, ==, cleared);
+    }
+    if (!lost)
+      daemon_commit_expect (&d, "abort", promoted, 404,
+          "restore_not_found");
+  }
+  g_autofree gchar *replayed = daemon_tenant_expect_cleared (&d, "status",
+          0, promoted, proof);
+  g_assert_cmpstr (replayed, ==, cleared);
+
+  g_auto (WylFactOfflineRestoreJournal) gone = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+      daemon_commit_operation, &gone), ==, WYRELOG_E_NOT_FOUND);
+  WylPolicyOfflineRestoreReceipt *receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (d.policy,
+      daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
+  g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+  g_assert_cmpint (receipt->terminal_proof_forced, ==, !proved);
+  g_assert_cmpuint (receipt->final_revision, ==, promoted);
+  g_assert_cmpuint (receipt->graph_count, ==, 2);
+  wyl_policy_offline_restore_receipt_free (receipt);
+  for (guint restarted = 0; restarted < (proved || lost ? 1u : 2u);
+      restarted++) {
+    if (restarted) {
+      /* The seal is durable: a restarted daemon's boot replay keeps both
+       * graphs closed, and still answers from the forced receipt. */
+      daemon_commit_restart (&d);
+      g_autofree gchar *rebooted = daemon_tenant_expect_cleared (&d,
+              "status", 0, promoted, proof);
+      g_assert_cmpstr (rebooted, ==, cleared);
+    }
+    for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+      WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
+            (d.policy, graphs[i]);
+      g_assert_cmpint (authority->lifecycle_state, ==, proved
+          ? WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE
+          : WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+      wyl_policy_graph_authority_record_free (authority);
+      g_autofree gchar *history = tenant_v8_history (d.policy,
+              daemon_commit_operation, graphs[i]);
+      g_assert_cmpstr (history, ==, proved ? "active" : "sealed");
+      tenant_v8_assert_runtime (d.runtime, graphs[i], proved);
+      if (proved)
+        continue;
+      WylFactGraphKey key = { 0 };
+      g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a",
+          graphs[i]), ==, WYRELOG_E_OK);
+      if (lost) {
+        /* The failure came after the force settled the graphs: each
+         * runtime entry is an EVICTED tombstone with admission closed. */
+        WylFactGraphRuntimeStatus evicted = { 0 };
+        g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+              (d.runtime, &key, &evicted), ==, WYRELOG_E_OK);
+        g_assert_cmpint (evicted.state, ==, WYL_FACT_GRAPH_RUNTIME_EVICTED);
+        g_assert_cmpint (evicted.admission, ==,
+            WYL_FACT_GRAPH_ADMISSION_CLOSED);
+        wyl_fact_graph_runtime_status_clear (&evicted);
+      }
+      WylFactGraphSnapshot *snapshot = NULL;
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_acquire_snapshot
+            (d.runtime, &key, &snapshot), !=, WYRELOG_E_OK);
+      g_assert_null (snapshot);
+      wyl_fact_graph_key_clear (&key);
+    }
+  }
+  daemon_commit_clear (&d);
+}
 #else
 static void
 test_restore_daemon_http_tenant_v8 (gconstpointer data)
@@ -35146,6 +35445,14 @@ test_restore_daemon_http_tenant_v8 (gconstpointer data)
   (void) data;
   g_test_skip ("tenant v8 restore over HTTP needs Linux or macOS handle "
       "seams");
+}
+
+static void
+test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
+{
+  (void) data;
+  g_test_skip ("tenant v8 forced clear over HTTP needs Linux or macOS "
+      "handle seams");
 }
 #endif
 #endif
@@ -37832,6 +38139,16 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/daemon-tenant-v8/refused-again",
       "refused-again", test_restore_daemon_http_tenant_v8);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/daemon-tenant-force/force-clear",
+      "force-clear", test_restore_daemon_http_tenant_v8_force_clear);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/daemon-tenant-force/force-clear-proved",
+      "force-clear-proved", test_restore_daemon_http_tenant_v8_force_clear);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/daemon-tenant-force/force-clear-lost-answer",
+      "force-clear-lost-answer",
+      test_restore_daemon_http_tenant_v8_force_clear);
   g_test_add_func
     ("/fact-offline-backup-source/restore-daemon-http-graph-lifecycle",
       test_restore_daemon_http_graph_lifecycle);

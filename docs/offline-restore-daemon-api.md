@@ -11,14 +11,17 @@ Offline restore operations are available under `/facts/restore/`:
 | `resume` | Continue a decided commit after interruption |
 | `abort` | Roll back an undecided operation and release it after proof |
 | `status` | Inspect a journal by operation UUID |
+| `force-clear` | Finish a published tenant restore whose terminal proof refuses (#1594) |
 
 Calls use `POST` with a strict JSON object containing string-valued fields:
 `scope` (`tenant` or `graph`), `tenant_id`, `graph_id` (empty for tenant
 scope), `bundle_path`, `trusted_manifest_sha256`, `operation_uuid`,
 `expected_revision` (decimal), and `confirmed` (`true` or `false`). Unknown,
 duplicate, missing, or mistyped fields are refused. `status`, `abort`, and
-`resume` do not consume a bundle; other operations require the daemon-readable
-owner-only bundle directory and a 64 digit SHA-256 digest.
+`resume` do not consume a bundle; `force-clear` consumes none and is refused
+with `400 restore_invalid_request` if it names a bundle or digest; other
+operations require the daemon-readable owner-only bundle directory and a 64
+digit SHA-256 digest.
 
 The digest must come from a separately trusted channel. The daemon checks it
 against the exact manifest bytes and validates the bundle inventory. A digest
@@ -36,8 +39,10 @@ privilege across destination tenants, including sealed targets. A grant scoped
 only to a destination tenant cannot authorize its restore because sealed
 tenant session state is closed. The body still binds each operation to its
 destination tenant and graph; these must match the durable operation journal.
-`begin`
-and `commit` require
+`force-clear` is
+authorized with `wr.sys.admin` instead, checked in `__wr_default` like the
+others; `wr.tenant.manage` alone is refused with `403 restore_denied`.
+`begin`, `commit` and `force-clear` require
 `confirmed: "true"`; other operations require false. Mutations use the
 operation UUID as their idempotency key and the observed journal revision as
 their compare-and-swap guard. A UUID replay with a different request tuple or
@@ -71,9 +76,11 @@ read `active`, which is what terminalization required of every graph then.
 Tenant restore replacement rows also gain a Darwin evidence column, a column
 that lets a macOS tenant restore carry its evidence into each restored
 graph's `ACTIVE` provisioning row (#1303 U6-6); responses do not expose it.
-These migrations are one-way: an older daemon refuses to open a policy store
-that has been upgraded, so going back means restoring a policy-store backup
-taken before the upgrade.
+Receipts also record whether the terminal proof was forced (#1594); rows
+written before that column existed read as proved. These migrations are
+one-way: an older daemon refuses to open a policy store that has been
+upgraded, so going back means restoring a policy-store backup taken before
+the upgrade.
 
 Responses contain only the scope, destination identifiers, operation UUID,
 revision, graph count, publication eligibility, stable state, and an optional
@@ -82,6 +89,47 @@ The typed client is declared in `wyrelog/client.h`. If a mutation loses its
 transport response, the client reports an unknown outcome and preserves the
 same operation UUID; callers should inspect status or resume with that UUID
 instead of starting a new operation.
+
+## Forced clear (#1594)
+
+`force-clear` finishes a tenant restore that is published (journal v8) and
+whose terminal proof refuses, on Linux and macOS. It takes tenant scope,
+the journal's revision as `expected_revision`, `confirmed: "true"` and no
+bundle, and is authorized by `wr.sys.admin` in `__wr_default`. It first runs
+the normal terminal proof: if that finishes the restore, nothing is forced.
+Only if the proof refuses the graphs does it seal every `ACTIVE` graph the
+restore still owns (its sole provisioning row is the restore's replacement
+operation) and write a committed receipt marked forced, in one policy
+transaction. A graph another operation has since taken over is left as it
+is. It does no file I/O beyond the normal terminal proof and never
+moves or deletes a file. A sealed graph stays sealed: there is no
+unseal, and the way back is a new graph or tenant restore.
+
+Every receipt response whose terminal proof was forced, from `force-clear`,
+`resume` or `status`, carries the header
+`X-Wyrelog-Restore-Terminal-Proof: forced`; a proved receipt has no such
+header. The JSON is the same either way. The daemon reads this from the
+durable receipt, so a retry after a lost response answers the same. As for
+`resume`, a receipt replay does not compare `expected_revision`. A
+`force-clear` sent for a tenant restore that already finished normally
+replays its proved receipt, with no header.
+
+| Answer | When |
+| --- | --- |
+| `200 committed`, `publication_eligible: false` | Cleared: the header is present if the proof was forced, absent if it passed; a retry, `resume` or `status` replays the receipt |
+| `400 restore_invalid_request` | Graph scope, `confirmed` not `true`, no revision, or a bundle or digest named |
+| `401` / `403 restore_denied` | No valid session, or no `wr.sys.admin` |
+| `403 restore_refused` | Not a published tenant COMMIT, or the policy store refused the force (a claim left, another restore journal for the tenant, replacement rows or a graph state it cannot seal) |
+| `404 restore_not_found` | No journal and no committed receipt for the UUID, tenant and scope; or the terminal proof answered not found with the journal still live, so read `status` |
+| `409 restore_conflict` / `restore_in_progress` | Stale revision / a graph still busy or the restore moved during the request |
+| `409 restore_cancelled` | The terminal proof was cancelled; nothing was forced |
+| `500 restore_operation_failed` | Outcome unknown: read `status` |
+
+In a daemon built with audit, a forced clear the store committed also emits
+one `restore_force_clear` audit event per graph, with the operation UUID and
+the outcome `forced`, even if the request then answers with an error. It is
+emitted only by the request that forced the clear, not by a replay.
+`wyctl` has no command for this route yet.
 
 ## `wyctl` workflow
 
@@ -157,8 +205,7 @@ retries a refused terminal proof and finishes the restore answers `200` with
 the receipt, `committed` with `publication_eligible: false`; the terminal proof
 can also answer `404` with the journal still live, so read status after a `404`
 and apply the same test. The daemon reports only a sanitized `failure_code`,
-not the cause of a refusal. No forced clear exists for a tenant restore after
-COMMIT (#1594); the [restore
+not the cause of a refusal. The [restore
 runbook](fact-offline-restore-runbook.md#macos-tenant-restores-after-commit)
 lists which refusals clear on retry and which files must never be touched.
 Windows refuses every `commit` (#1304).
