@@ -62,7 +62,16 @@ does not claim to prove every concurrent schedule.  The restore unseal
 `wyl_fact_graph_unseal_recovery_with_root_lease`, #1303 U5-15a) is a third
 caller of the same sequencer body, `wyl_fact_graph_unseal_core`, whose order
 the check reads; its recovery-only refusal is taken inside the policy fence
-and releases through the fence abort.  The runtime test-only
+and releases through the fence abort.  The recovery for restore,
+`wyl_handle_reconcile_fact_graph_for_restore` (#1619), takes the handle
+order of `handle_replay_unseal_execute`: a handle without a root writer
+lease is refused POLICY, the lease is verified before the coordinator, and
+the policy store is pinned under the coordinator and must be the write
+lease's.  It publishes nothing, so it takes no replay admission; under the
+coordinator it holds the graph's quiescence and the artifact mutation lease,
+takes the policy store's graph authority transaction last, and takes the
+runtime writer only for the eviction, after both are released.  The same
+check pins its handle order.  The runtime test-only
 lock event seam now records actual `writer_lock` and `state_lock` acquisition
 and release, and `fact-runtime/lock-events-writer-before-state` proves the
 runtime sub-order and cleanup.  Runtime build callbacks also refuse

@@ -152,6 +152,88 @@ wyrelog_error_t wyl_fact_graph_reconcile_degraded_bounded
     WylFactReplayJobContext *job_context,
     WylFactGraphReconcileOutcome *out_outcome);
 
+typedef struct
+{
+  /* TRUE once a SEALED graph's WAL was folded into its main file by a
+   * writable open and a clean close, and no WAL-family name is left. */
+  gboolean absorbed;
+  /* TRUE once a DEGRADED graph's files passed validation. */
+  gboolean validated;
+  /* TRUE when this call changed durable state: its store transaction took
+   * the graph from DEGRADED to SEALED, or its absorb's writable open folded
+   * a SEALED graph's WAL into the main -- either cleanly (absorbed) or
+   * partly, when a WAL-family name present before the open is gone after it
+   * even though the call answers an error.  Never for an unchanged replay. */
+  gboolean durable_applied;
+  /* TRUE when the failing step may or may not have changed durable state:
+   * the absorb's close failed after a writable open, the WAL-family names
+   * could not be re-read after the open was attempted, or the store
+   * transaction answered an error whose commit is unknown. */
+  gboolean outcome_unknown;
+  /* What wyl_policy_store_reconcile_fact_graph_sealed answered, when it ran;
+   * WYRELOG_E_OK and ILLEGAL_TRANSITION otherwise. */
+  wyrelog_error_t store_rc;
+  WylPolicyAuthorityMutationResult store_result;
+  /* TRUE when the final eviction ran and evict_closed reported the entry
+   * evicted. */
+  gboolean engine_evicted;
+} WylFactGraphReconcileForRestoreOutcome;
+
+/* Recover a graph a forced restore clear left behind so a restore can begin
+ * again (#1619).  The graph never serves: it ends SEALED with its runtime
+ * evicted and admission closed.  The caller holds the policy write and the
+ * handle's replay coordinator, and passes the handle's root writer lease.
+ *
+ * Order, each refusal before the next step:
+ * 1. verify the root writer lease; read the graph authority (NOT_FOUND for
+ *    an unknown graph);
+ * 2. the store's admission predicate, read-only: CONFLICT while any restore
+ *    journal or claim exists for the tenant, POLICY unless exactly one
+ *    active provisioning row names the graph's store;
+ * 3. the lifecycle: anything but DEGRADED or SEALED (ACTIVE, PROVISIONING,
+ *    legacy) is POLICY;
+ * 4. close (or mint CLOSED) the runtime admission, drain it, and take the
+ *    graph's quiescence token: BUSY when another owner holds it or the
+ *    drain times out; the authority is re-read under the token and a change
+ *    is BUSY;
+ * 5. the main facts.duckdb must exist in the held directory, else POLICY
+ *    before any open, and nothing is created;
+ * 6. DEGRADED: any WAL-family name (.wal, .wal.checkpoint, .wal.recovery)
+ *    is POLICY before any open.  Otherwise validate with the artifact
+ *    lease, re-check the WAL-family names after the validation closed
+ *    (POLICY if one appeared), then run the store transaction
+ *    wyl_policy_store_reconcile_fact_graph_sealed;
+ * 7. SEALED: no WAL-family name is OK with nothing durable.  Otherwise
+ *    re-verify the root writer lease, note which WAL-family names exist,
+ *    open writable without provisioning recovery and close_final, so DuckDB
+ *    folds the WAL into the main file (absorbed and durable_applied).  The
+ *    names are read again after the open was attempted, whether it failed
+ *    or close_final succeeded: a name noted before and gone after sets
+ *    durable_applied even when the call fails, a read that fails sets
+ *    outcome_unknown, and a name that survives is POLICY.  An error from
+ *    close_final answers as itself with outcome_unknown;
+ * 8. release the token and, on success only, evict the runtime engine.  A
+ *    refusal of a DEGRADED graph whose admission was OPEN at step 4 reopens
+ *    it, unless durable_applied or outcome_unknown is set; a SEALED graph's
+ *    admission stays closed.
+ * wyrelog itself never renames or deletes a WAL-family name or the main.
+ *
+ * Answers: WYRELOG_E_CONFLICT only for a pending restore, from step 2 or
+ * from the store transaction; a CONFLICT from validation or the absorb is
+ * answered as POLICY.  The store transaction's result maps APPLIED to OK
+ * with durable_applied, UNCHANGED_REPLAY to OK without it, STALE to BUSY,
+ * NOT_FOUND to NOT_FOUND and ILLEGAL_TRANSITION to POLICY; its rc answers
+ * as itself, with outcome_unknown unless it is CONFLICT, POLICY or BUSY.
+ * Validation failures (POLICY, IO, NOT_FOUND) answer as themselves with
+ * nothing durable applied; absorb failures answer as themselves with
+ * durable_applied or outcome_unknown as step 7 found. */
+wyrelog_error_t wyl_fact_graph_reconcile_for_restore
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactRootWriterLease *root_lease,
+    const wyl_policy_fact_graph_info_t *graph_info,
+    WylFactGraphRuntimeManager *manager, gint64 drain_timeout_us,
+    WylFactGraphReconcileForRestoreOutcome *out_outcome);
+
 /* Activate one authority-managed sealed graph, rebuild its engine while the
  * runtime barrier remains closed, and reopen only after publication.  The
  * caller must hold the daemon's policy write lease and serialize this call
@@ -252,5 +334,15 @@ void wyl_fact_graph_seal_set_test_hook (WylFactGraphSealTestHook hook,
 #define WYL_FACT_GRAPH_SEAL_PHASE_UNSEAL_AFTER_COMMIT "unseal_after_commit"
 #define WYL_FACT_GRAPH_SEAL_PHASE_UNSEAL_COMPENSATION_EVICT \
   "unseal_compensation_evict"
+/* The recovery for restore: with the quiescence token held, before the
+ * first file check; after the validation closed, before the WAL-family
+ * names are checked again; and after the absorb's close_final succeeded,
+ * where an error stands for a failed close. */
+#define WYL_FACT_GRAPH_SEAL_PHASE_RESTORE_RECONCILE_QUIESCED \
+  "restore_reconcile_quiesced"
+#define WYL_FACT_GRAPH_SEAL_PHASE_RESTORE_RECONCILE_VALIDATED \
+  "restore_reconcile_validated"
+#define WYL_FACT_GRAPH_SEAL_PHASE_RESTORE_RECONCILE_CLOSED \
+  "restore_reconcile_closed"
 
 G_END_DECLS;

@@ -4198,6 +4198,19 @@ reconcile_sealed_refused (wyl_policy_store_t *store, const gchar *graph_id,
   return rc;
 }
 
+/* The read-only admission check answers as the operation would refuse,
+ * and leaves every row as it was. */
+static wyrelog_error_t
+reconcile_sealed_admit (wyl_policy_store_t *store, const gchar *graph_id)
+{
+  g_autofree gchar *before = reconcile_sealed_rows (store);
+  wyrelog_error_t rc = wyl_policy_store_reconcile_fact_graph_sealed_admit
+        (store, "tenant-a", graph_id);
+  g_autofree gchar *after = reconcile_sealed_rows (store);
+  g_assert_cmpstr (after, ==, before);
+  return rc;
+}
+
 /* One transaction takes DEGRADED through ACTIVE to SEALED: lifecycle +2,
  * reconciliation +1, error class cleared to none, provisioning untouched.
  * The same request again is an unchanged replay. */
@@ -4209,6 +4222,7 @@ reconcile_sealed_applied (void)
   g_assert_cmpint (row_count (store, "fact_graphs WHERE graph_id='alpha' AND "
       "last_error_class='open'"), ==, 1);
   g_autofree gchar *zeta = published_graph_authority (store, "zeta");
+  g_assert_cmpint (reconcile_sealed_admit (store, "alpha"), ==, WYRELOG_E_OK);
   WylPolicyAuthorityMutationResult result =
       WYL_POLICY_AUTHORITY_MUTATION_STALE;
   g_assert_cmpint (wyl_policy_store_reconcile_fact_graph_sealed (store,
@@ -4303,6 +4317,8 @@ reconcile_sealed_pending_journal (void)
       WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
   g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 13, 12,
       &result), ==, WYRELOG_E_CONFLICT);
+  g_assert_cmpint (reconcile_sealed_admit (store, "alpha"), ==,
+      WYRELOG_E_CONFLICT);
   g_autofree gchar *alpha = published_graph_authority (store, "alpha");
   g_assert_cmpstr (alpha, ==, "degraded/13/12");
 }
@@ -4339,6 +4355,8 @@ reconcile_sealed_pending_claim (void)
       WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
   g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 14, 12,
       &result), ==, WYRELOG_E_CONFLICT);
+  g_assert_cmpint (reconcile_sealed_admit (store, "alpha"), ==,
+      WYRELOG_E_CONFLICT);
 
   g_autofree gchar *alpha = published_graph_authority (store, "alpha");
   g_assert_cmpstr (alpha, ==, "degraded/14/12");
@@ -4368,6 +4386,8 @@ reconcile_sealed_provisioning (void)
         WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
     g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 14, 12,
         &result), ==, WYRELOG_E_POLICY);
+    g_assert_cmpint (reconcile_sealed_admit (store, "alpha"), ==,
+        WYRELOG_E_POLICY);
     g_autofree gchar *alpha = published_graph_authority (store, "alpha");
     g_assert_cmpstr (alpha, ==, "degraded/14/12");
   }

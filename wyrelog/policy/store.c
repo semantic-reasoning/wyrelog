@@ -24715,6 +24715,25 @@ wyl_policy_store_reconcile_fact_graph_sealed (wyl_policy_store_t *store,
   return graph_authority_mutation_complete (store, &frame, rc);
 }
 
+/* The admission predicate of wyl_policy_store_reconcile_fact_graph_sealed,
+ * read without a transaction and changing nothing, so a caller can refuse
+ * before it closes or drains anything.  The store operation re-checks it
+ * inside its own transaction and stays authoritative. */
+wyrelog_error_t
+wyl_policy_store_reconcile_fact_graph_sealed_admit (wyl_policy_store_t *store,
+    const gchar *tenant_id, const gchar *graph_id)
+{
+  if (store == NULL || store->db == NULL
+      || !wyl_policy_store_tenant_id_is_valid (tenant_id)
+      || !fact_graph_customer_name_is_valid (graph_id))
+    return WYRELOG_E_INVALID;
+  g_rec_mutex_lock (&store->graph_authority_mutex);
+  wyrelog_error_t rc = reconcile_fact_graph_sealed_admit (store, tenant_id,
+          graph_id);
+  g_rec_mutex_unlock (&store->graph_authority_mutex);
+  return rc;
+}
+
 static gboolean
 tenant_normal_transition_is_legal (WylPolicyTenantLifecycleState from,
     WylPolicyTenantLifecycleState to)

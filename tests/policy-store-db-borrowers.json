@@ -21,6 +21,7 @@
     "tests/test-daemon-http-facts.c": 16,
     "tests/test-daemon-service-credential-handoff.c": 1,
     "tests/test-decide.c": 1,
+    "tests/test-fact-graph-restore-reconcile.c": 1,
     "tests/test-fact-graph-seal.c": 9,
     "tests/test-fact-offline-backup-source.c": 99,
     "tests/test-fact-offline-restore-journal-store.c": 50,

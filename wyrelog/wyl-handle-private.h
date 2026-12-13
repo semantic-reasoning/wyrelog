@@ -479,6 +479,17 @@ wyrelog_error_t wyl_handle_seal_fact_graph (WylHandle * self,
     WylServiceAuthWriteLease * write_lease,
     const wyl_policy_fact_graph_info_t * graph_info, gint64 drain_timeout_us,
     WylFactGraphSealOutcome * out_outcome);
+/* Recover a graph a forced restore clear left behind, through
+ * wyl_fact_graph_reconcile_for_restore (#1619).  The order is the unseal's
+ * (ADR 0007): a handle without a root writer lease is POLICY, the lease is
+ * verified before the replay coordinator is taken, and the policy store is
+ * pinned under it and must be the write lease's.  No replay admission is
+ * taken, since nothing is published, and no tenant admission write: the
+ * caller's policy write serializes the tenant lifecycle. */
+wyrelog_error_t wyl_handle_reconcile_fact_graph_for_restore (WylHandle *self,
+    WylServiceAuthWriteLease *write_lease,
+    const wyl_policy_fact_graph_info_t *graph_info, gint64 drain_timeout_us,
+    WylFactGraphReconcileForRestoreOutcome *out_outcome);
 #endif
 #endif
 

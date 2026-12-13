@@ -70,6 +70,7 @@ tests/test-fact-graph-locator-macos.c
 tests/test-fact-graph-locator-windows.c
 tests/test-fact-graph-locator.c
 tests/test-fact-graph-program.c
+tests/test-fact-graph-restore-reconcile.c
 tests/test-fact-graph-seal.c
 tests/test-fact-offline-backup-bundle.c
 tests/test-fact-offline-backup-manifest.c

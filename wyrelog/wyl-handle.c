@@ -3874,6 +3874,59 @@ wyl_handle_seal_fact_graph (WylHandle *self,
   g_mutex_unlock (&self->fact_replay_coordinator_lock);
   return rc;
 }
+
+wyrelog_error_t
+wyl_handle_reconcile_fact_graph_for_restore (WylHandle *self,
+    WylServiceAuthWriteLease *write_lease,
+    const wyl_policy_fact_graph_info_t *graph_info, gint64 drain_timeout_us,
+    WylFactGraphReconcileForRestoreOutcome *out_outcome)
+{
+  /* As the fact function: a refusal here means the store never ran. */
+  if (out_outcome != NULL) {
+    memset (out_outcome, 0, sizeof (*out_outcome));
+    out_outcome->store_result =
+        WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION;
+  }
+  if (self == NULL || !WYL_IS_HANDLE (self) || graph_info == NULL
+      || self->fact_graph_runtime == NULL)
+    return WYRELOG_E_INVALID;
+  /* The unseal's order (handle_replay_unseal_execute, ADR 0007): the root
+   * writer lease is verified before the coordinator, and the policy store
+   * is pinned under it. */
+  if (self->fact_root_writer_lease == NULL)
+    return WYRELOG_E_POLICY;
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_verify
+        (self->fact_root_writer_lease);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+
+  wyl_policy_store_t *policy = NULL;
+  wyl_policy_store_t *lease_policy = NULL;
+  g_mutex_lock (&self->fact_replay_coordinator_lock);
+  wyl_fact_publication_lock_event_emit
+    (WYL_FACT_PUBLICATION_LOCK_HANDLE_COORDINATOR,
+      WYL_FACT_PUBLICATION_LOCK_ACQUIRED, self);
+  rc = wyl_service_auth_write_lease_get_policy_store (write_lease, self,
+          &lease_policy);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_handle_policy_store_pin_current (self, &policy);
+  if (rc == WYRELOG_E_OK && policy != lease_policy)
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_reconcile_for_restore (policy, self->fact_root,
+            self->fact_root_writer_lease, graph_info, self->fact_graph_runtime,
+            drain_timeout_us, out_outcome);
+  if (policy != NULL)
+    wyl_handle_policy_store_unpin (self, policy);
+  wyl_fact_publication_lock_event_emit
+    (WYL_FACT_PUBLICATION_LOCK_HANDLE_COORDINATOR,
+      WYL_FACT_PUBLICATION_LOCK_RELEASE_BEGIN, self);
+  g_mutex_unlock (&self->fact_replay_coordinator_lock);
+  wyl_fact_publication_lock_event_emit
+    (WYL_FACT_PUBLICATION_LOCK_HANDLE_COORDINATOR,
+      WYL_FACT_PUBLICATION_LOCK_RELEASED, self);
+  return rc;
+}
 #endif
 
 void

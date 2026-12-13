@@ -34,6 +34,9 @@ def body(source: str, name: str) -> str:
 unseal = body(seal, "wyl_fact_graph_unseal_core")
 handle_unseal = body(handle, "wyl_handle_unseal_fact_graph")
 handle_unseal_execute = body(handle, "handle_replay_unseal_execute")
+handle_restore_reconcile = body(
+    handle, "wyl_handle_reconcile_fact_graph_for_restore"
+)
 admission_acquire = body(handle, "wyl_handle_fact_replay_admission_acquire")
 facts_route = body(http, "facts_route_handler")
 policy_write_acquire = body(http, "wyl_daemon_policy_write_acquire")
@@ -68,6 +71,39 @@ assert handle_unseal_execute.index(
 assert handle_unseal_execute.index(
     "g_mutex_lock (&self->fact_replay_coordinator_lock)"
 ) < handle_unseal_execute.index("wyl_fact_graph_unseal_with_root_lease_bounded")
+
+# The recovery for restore (#1619) follows the unseal's order: a handle
+# without a root writer lease is refused, the lease is verified before the
+# coordinator, and the coordinator is held, with its lock events, around the
+# policy-store pin and the fact call.  It publishes nothing, so it takes no
+# replay admission.
+for step in (
+    "self->fact_root_writer_lease == NULL",
+    "wyl_fact_root_writer_lease_verify",
+    "g_mutex_lock (&self->fact_replay_coordinator_lock)",
+    "WYL_FACT_PUBLICATION_LOCK_ACQUIRED",
+    "wyl_handle_policy_store_pin_current",
+    "wyl_fact_graph_reconcile_for_restore",
+    "wyl_handle_policy_store_unpin",
+    "g_mutex_unlock (&self->fact_replay_coordinator_lock)",
+    "WYL_FACT_PUBLICATION_LOCK_RELEASED",
+):
+    assert step in handle_restore_reconcile, step
+steps = [
+    handle_restore_reconcile.index("self->fact_root_writer_lease == NULL"),
+    handle_restore_reconcile.index("wyl_fact_root_writer_lease_verify"),
+    handle_restore_reconcile.index(
+        "g_mutex_lock (&self->fact_replay_coordinator_lock)"
+    ),
+    handle_restore_reconcile.index("wyl_handle_policy_store_pin_current"),
+    handle_restore_reconcile.index("wyl_fact_graph_reconcile_for_restore"),
+    handle_restore_reconcile.index("wyl_handle_policy_store_unpin"),
+    handle_restore_reconcile.index(
+        "g_mutex_unlock (&self->fact_replay_coordinator_lock)"
+    ),
+]
+assert steps == sorted(steps), steps
+assert "admission" not in handle_restore_reconcile
 
 # The sequencer must retain the artifact lease through runtime publication,
 # and must take the policy fence after the runtime writer has closed admission.

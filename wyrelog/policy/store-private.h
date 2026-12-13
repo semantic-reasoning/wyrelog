@@ -683,6 +683,10 @@ wyrelog_error_t wyl_policy_store_reconcile_fact_graph_sealed
     const gchar * graph_id, guint64 expected_lifecycle_generation,
     guint64 expected_reconciliation_generation,
     WylPolicyAuthorityMutationResult * out_result);
+/* Read-only check of the same admission predicate, answering the same
+ * CONFLICT or POLICY with nothing changed; the operation above re-checks. */
+wyrelog_error_t wyl_policy_store_reconcile_fact_graph_sealed_admit
+  (wyl_policy_store_t *store, const gchar *tenant_id, const gchar *graph_id);
 wyrelog_error_t wyl_policy_store_transition_tenant_authority
   (wyl_policy_store_t * store, const gchar * tenant_id,
     WylPolicyTenantLifecycleState expected_state,
