@@ -17666,6 +17666,40 @@ facts_graph_update_handler (SoupServer *server, SoupServerMessage *msg,
   graph_lookup_clear (&lookup);
 }
 
+/* The 200 answer from a terminal restore receipt.  A receipt whose terminal
+ * proof was forced (#1594) also carries X-Wyrelog-Restore-Terminal-Proof:
+ * forced, so whether it was forced is read from the durable receipt alone;
+ * the body is the same either way. */
+static void
+set_restore_receipt_response (SoupServerMessage *msg,
+    const WylPolicyOfflineRestoreReceipt *receipt, gboolean graph_scope,
+    const gchar *tenant_id, const gchar *graph_id,
+    const gchar *operation_uuid)
+{
+  g_autoptr (GString) response = g_string_new ("{\"scope\":");
+  append_json_string (response, graph_scope ? "graph" : "tenant");
+  g_string_append (response, ",\"tenant_id\":");
+  append_json_string (response, tenant_id);
+  g_string_append (response, ",\"graph_id\":");
+  if (graph_scope) append_json_string (response, graph_id);
+  else g_string_append (response, "null");
+  g_string_append (response, ",\"operation_uuid\":");
+  append_json_string (response, operation_uuid);
+  g_string_append_printf (response,
+      ",\"revision\":%" G_GUINT64_FORMAT
+      ",\"graph_count\":%u,\"publication_eligible\":false"
+      ",\"state\":\"%s\",\"failure_code\":null}",
+      receipt->final_revision, receipt->graph_count,
+      receipt->terminal_state);
+  if (receipt->terminal_proof_forced)
+    soup_message_headers_replace (soup_server_message_get_response_headers
+          (msg), "X-Wyrelog-Restore-Terminal-Proof", "forced");
+  attach_request_id_header (msg);
+  soup_server_message_set_status (msg, 200, NULL);
+  soup_server_message_set_response (msg, "application/json",
+      SOUP_MEMORY_COPY, response->str, response->len);
+}
+
 static void
 facts_route_handler (SoupServer *server, SoupServerMessage *msg,
     const char *path, GHashTable *query, gpointer user_data)
@@ -17705,18 +17739,24 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
     gboolean resume = g_strcmp0 (operation, "resume") == 0;
     gboolean aborting = g_strcmp0 (operation, "abort") == 0;
     gboolean status = g_strcmp0 (operation, "status") == 0;
+    gboolean force_clear = g_strcmp0 (operation, "force-clear") == 0;
     gboolean graph_scope = g_strcmp0 (values[0], "graph") == 0;
     wyl_id_t operation_id = WYL_ID_NIL;
+    /* force-clear is tenant only, consumes no bundle and must name none. */
     if ((!dry_run && !begin && !prepare && !commit && !resume && !aborting
-        && !status) || (graph_scope ? values[2][0] == '\0'
+        && !status && !force_clear) || (graph_scope ? values[2][0] == '\0'
         : g_strcmp0 (values[0], "tenant") != 0 || values[2][0] != '\0')
+        || (force_clear && (graph_scope || values[3][0] != '\0'
+        || values[4][0] != '\0'))
         || !wyl_policy_store_tenant_id_is_valid (values[1])
-        || (!status && !aborting && !resume && (values[3][0] == '\0'
-        || strlen (values[4]) != 64))
+        || (!status && !aborting && !resume && !force_clear
+        && (values[3][0] == '\0' || strlen (values[4]) != 64))
         || ((!dry_run) && (strlen (values[5]) != WYL_ID_STRING_LEN
         || wyl_id_parse (values[5], &operation_id) != WYRELOG_E_OK))
-        || ((begin || commit) && g_strcmp0 (values[7], "true") != 0)
-        || (!begin && !commit && g_strcmp0 (values[7], "false") != 0)) {
+        || ((begin || commit || force_clear)
+        && g_strcmp0 (values[7], "true") != 0)
+        || (!begin && !commit && !force_clear
+        && g_strcmp0 (values[7], "false") != 0)) {
       set_json_error (msg, 400, "restore_invalid_request");
       return;
     }
@@ -17731,7 +17771,7 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
         return;
       }
     }
-    if ((prepare || commit || resume || aborting)
+    if ((prepare || commit || resume || aborting || force_clear)
         && (values[6][0] == '\0' || expected_revision == 0)) {
       set_json_error (msg, 400, "restore_invalid_request");
       return;
@@ -17754,7 +17794,10 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
           &actor))
         return;
     } else if (!authorize_guarded_session_action (server, msg, query, ctx,
-        "wr.tenant.manage", WYL_TENANT_DEFAULT, "restore_auth_required",
+        /* A forced clear waives the terminal proof: the critical system
+         * administration permission, not tenant management alone. */
+        force_clear ? "wr.sys.admin" : "wr.tenant.manage",
+        WYL_TENANT_DEFAULT, "restore_auth_required",
         "restore_invalid_auth", "restore_denied", "restore_auth_failed",
         &actor))
       return;
@@ -17776,7 +17819,7 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
             (ctx->handle, &root_lease_scope);
     guint8 digest[32] = { 0 };
     WylFactOfflineBackupBundle *bundle = NULL;
-    if (rc == WYRELOG_E_OK && !status && !aborting && !resume) {
+    if (rc == WYRELOG_E_OK && !status && !aborting && !resume && !force_clear) {
       if (sodium_hex2bin (digest, sizeof digest, values[4], strlen (values[4]),
           NULL, NULL, NULL) != 0)
         rc = WYRELOG_E_INVALID;
@@ -17789,10 +17832,12 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
     WylFactOfflineRestoreScope scope = graph_scope
         ? WYL_FACT_OFFLINE_RESTORE_SCOPE_GRAPH
         : WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT;
-    if (rc == WYRELOG_E_OK && (status || aborting || prepare || commit || resume))
+    if (rc == WYRELOG_E_OK && (status || aborting || prepare || commit || resume
+        || force_clear))
       rc = wyl_fact_offline_restore_journal_store_load (write.store,
               values[5], &journal);
-    if (rc == WYRELOG_E_NOT_FOUND && (status || aborting || resume)) {
+    if (rc == WYRELOG_E_NOT_FOUND && (status || aborting || resume
+        || force_clear)) {
       WylPolicyOfflineRestoreReceipt *receipt = NULL;
       rc = wyl_policy_store_offline_restore_receipt_lookup (write.store,
               values[5], &receipt);
@@ -17805,32 +17850,15 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
               graph_scope ? values[2] : NULL) == 0;
       gboolean terminal_matches_operation = receipt != NULL
           && (g_strcmp0 (receipt->terminal_state, "committed") == 0
-              ? (status || resume)
+              ? (status || resume || force_clear)
               : g_strcmp0 (receipt->terminal_state, "aborted") == 0
           && (status || resume || aborting));
       if (rc == WYRELOG_E_OK && exact_scope && terminal_matches_operation) {
         if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)
           rc = wyl_daemon_policy_write_finish_result (&write, WYRELOG_E_OK);
-        if (rc == WYRELOG_E_OK) {
-          g_autoptr (GString) response = g_string_new ("{\"scope\":");
-          append_json_string (response, graph_scope ? "graph" : "tenant");
-          g_string_append (response, ",\"tenant_id\":");
-          append_json_string (response, values[1]);
-          g_string_append (response, ",\"graph_id\":");
-          if (graph_scope) append_json_string (response, values[2]);
-          else g_string_append (response, "null");
-          g_string_append (response, ",\"operation_uuid\":");
-          append_json_string (response, values[5]);
-          g_string_append_printf (response,
-              ",\"revision\":%" G_GUINT64_FORMAT
-              ",\"graph_count\":%u,\"publication_eligible\":false,\"state\":\"%s\",\"failure_code\":null}",
-              receipt->final_revision, receipt->graph_count,
-              receipt->terminal_state);
-          attach_request_id_header (msg);
-          soup_server_message_set_status (msg, 200, NULL);
-          soup_server_message_set_response (msg, "application/json",
-              SOUP_MEMORY_COPY, response->str, response->len);
-        }
+        if (rc == WYRELOG_E_OK)
+          set_restore_receipt_response (msg, receipt, graph_scope, values[1],
+              values[2], values[5]);
         wyl_policy_offline_restore_receipt_free (receipt);
         sodium_memzero (digest, sizeof digest);
         if (root_lease_scope.active) {
@@ -17848,8 +17876,9 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
       wyl_policy_offline_restore_receipt_free (receipt);
       rc = rc == WYRELOG_E_OK ? WYRELOG_E_NOT_FOUND : rc;
     }
-    if (rc == WYRELOG_E_OK && (status || aborting || prepare || commit || resume)
-        && (journal.scope != scope || g_strcmp0 (journal.tenant_id, values[1]) != 0
+    if (rc == WYRELOG_E_OK && (status || aborting || prepare || commit || resume
+        || force_clear) && (journal.scope != scope
+        || g_strcmp0 (journal.tenant_id, values[1]) != 0
         || g_strcmp0 (journal.selected_graph_id,
         graph_scope ? values[2] : NULL) != 0))
       rc = WYRELOG_E_NOT_FOUND;
@@ -17868,8 +17897,8 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
             && replacement->attempt == 0 && g_strcmp0 (replacement->phase, "reserved") == 0;
       wyl_policy_graph_restore_replacement_record_free (replacement);
     }
-    if (rc == WYRELOG_E_OK && (prepare || commit || resume || aborting)
-        && journal.revision != expected_revision)
+    if (rc == WYRELOG_E_OK && (prepare || commit || resume || aborting
+        || force_clear) && journal.revision != expected_revision)
       rc = WYRELOG_E_CONFLICT;
     if (rc == WYRELOG_E_OK && (dry_run || begin)) {
       WylFactOfflineRestoreDryRunReport report = { 0 };
@@ -18009,12 +18038,31 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
                   30 * G_USEC_PER_SEC);
       }
     }
+    /* force-clear answers from the receipt, which alone says whether the
+     * terminal proof was forced; a force the store committed before its
+     * eviction or decode failed is committed too, so it answers 200. */
+    WylPolicyOfflineRestoreReceipt *cleared = NULL;
+    gboolean forced = FALSE;
+    if (rc == WYRELOG_E_OK && force_clear) {
+      WylFactOfflineRestoreJournal finished = { 0 };
+      rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear (write.store,
+              ctx->fact_root, runtime, values[5], expected_revision,
+              30 * G_USEC_PER_SEC, &forced, &finished);
+      wyl_fact_offline_restore_journal_clear (&finished);
+      if (rc == WYRELOG_E_OK || forced) {
+        rc = wyl_policy_store_offline_restore_receipt_lookup (write.store,
+                values[5], &cleared);
+        if (rc != WYRELOG_E_OK || cleared == NULL
+            || g_strcmp0 (cleared->terminal_state, "committed") != 0)
+          rc = WYRELOG_E_IO;
+      }
+    }
     /* Some transition primitives use BUSY for both an active worker and a
      * stale compare-and-swap. Reload once so the wire contract keeps those
      * cases distinct even when another request won the race after our first
      * journal read. */
     if (rc == WYRELOG_E_BUSY && expected_revision != 0
-        && (prepare || commit || resume || aborting)) {
+        && (prepare || commit || resume || aborting || force_clear)) {
       WylFactOfflineRestoreJournal latest = { 0 };
       if (wyl_fact_offline_restore_journal_store_load (write.store, values[5],
           &latest) == WYRELOG_E_OK && latest.revision != expected_revision)
@@ -18034,6 +18082,20 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
     }
     if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)
       rc = wyl_daemon_policy_write_finish_result (&write, rc);
+    /* A forced clear the store committed is audited once per journal graph
+     * whatever this request answers, discarded as the graph seal's is: it
+     * is durable by now.  The receipt, when it was read, says whether it
+     * was forced; otherwise the library's report of its own commit does. */
+    if (cleared != NULL ? cleared->terminal_proof_forced : forced) {
+      for (guint i = 0; journal.graphs != NULL && i < journal.graphs->len;
+          i++) {
+        const WylFactOfflineRestoreJournalGraph *graph =
+            g_ptr_array_index (journal.graphs, i);
+        (void) emit_fact_lifecycle_audit (ctx, actor != NULL ? actor : "",
+            values[1], graph->graph_id, "restore_force_clear", values[5],
+            "forced", ensure_request_id_header (msg));
+      }
+    }
     if (rc != WYRELOG_E_OK) {
       set_json_error (msg, rc == WYRELOG_E_CONFLICT ? 409
           : rc == WYRELOG_E_AUTH || rc == WYRELOG_E_POLICY ? 403
@@ -18045,6 +18107,15 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
           : rc == WYRELOG_E_CANCELLED ? "restore_cancelled"
           : rc == WYRELOG_E_AUTH || rc == WYRELOG_E_POLICY ? "restore_refused"
           : "restore_operation_failed");
+      wyl_policy_offline_restore_receipt_free (cleared);
+      wyl_fact_offline_restore_journal_clear (&journal);
+      sodium_memzero (digest, sizeof digest);
+      return;
+    }
+    if (cleared != NULL) {
+      set_restore_receipt_response (msg, cleared, FALSE, values[1], NULL,
+          values[5]);
+      wyl_policy_offline_restore_receipt_free (cleared);
       wyl_fact_offline_restore_journal_clear (&journal);
       sodium_memzero (digest, sizeof digest);
       return;

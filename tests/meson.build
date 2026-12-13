@@ -484,6 +484,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/daemon-macos-commit',
             '-x', '/fact-offline-backup-source/daemon-macos-tenant-commit',
             '-x', '/fact-offline-backup-source/daemon-tenant-v8',
+            '-x', '/fact-offline-backup-source/daemon-tenant-force',
             '-x', '/fact-offline-backup-source/macos/tenant'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
@@ -562,6 +563,21 @@ if get_option('enable_fact_store').allowed() and \
   # ci-main.yml) and the main run above excludes it.
   test('fact-offline-restore-daemon-tenant-v8', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/daemon-tenant-v8'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The forced clear through the daemon (#1594), on Linux and macOS: three
+  # HTTP cases, each the same walk to a refused v8 terminal proof, then
+  # cleared through POST /facts/restore/force-clear, one of them across a
+  # daemon restart and one whose answer fails after the store committed.
+  # Inside daemon-tenant-v8 the five cases took 48.8 seconds alone and
+  # 205.3 inside the full run on one Apple M2 Max, past 150, so they run
+  # here: 33.7 seconds alone and 104.8 inside the full run there.  Linux is
+  # unmeasured; CI runs it as a named step (ci-pr.yml and ci-main.yml) and
+  # the main run above excludes it.
+  test('fact-offline-restore-daemon-tenant-force',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/daemon-tenant-force'],
     protocol : 'tap',
     timeout : 300,
   )

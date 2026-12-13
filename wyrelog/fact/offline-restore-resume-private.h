@@ -116,12 +116,15 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_commit_v8_force_clear
     gboolean *out_forced, WylFactOfflineRestoreJournal *out_committed);
 
 #ifdef WYL_TEST_HANDLE_SEAMS
-/* The forced clear's checkpoint, called at three points after the proof
+/* The forced clear's checkpoint, called at four points after the proof
  * refused: tenant-v8-force-before-lease, before the root writer lease is
  * taken; tenant-v8-force-before-reload, after every graph is drained and
- * before the record is reloaded; and tenant-v8-force-before-terminalize,
- * after that reload and before the store call.  Non-OK fails the force at
- * that point; NULL clears it. */
+ * before the record is reloaded; tenant-v8-force-before-terminalize, after
+ * that reload and before the store call; and
+ * tenant-v8-force-after-terminalize, once the store committed.  Non-OK
+ * fails the force at that point; after the store committed, the force
+ * still settles the graphs and leaves *out_forced TRUE, and returns that
+ * error.  NULL clears it. */
 void wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
   (wyrelog_error_t (*checkpoint)(const gchar *, gpointer), gpointer data);
 #endif
