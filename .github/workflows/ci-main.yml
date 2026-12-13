@@ -323,6 +323,7 @@ jobs:
             fact-offline-restore-daemon-macos-tenant-commit \
             fact-offline-restore-daemon-tenant-v8 \
             fact-offline-restore-daemon-tenant-force \
+            fact-offline-restore-daemon-tenant-force-busy-raced \
             fact-offline-restore-macos-tenant \
             fact-offline-restore-macos-tenant-retain \
             fact-offline-restore-macos-tenant-publish \

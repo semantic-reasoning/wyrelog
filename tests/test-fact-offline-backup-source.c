@@ -35510,6 +35510,203 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
       NULL);
   daemon_commit_clear (&d);
 }
+
+/* At the forced clear's checkpoint point, every visit: with policy NULL,
+ * BUSY, as a record that changed under the clear answers it; else the
+ * record forced through the store first, as a concurrent caller's force
+ * would leave it, so that the clear's own store call finds it gone. */
+typedef struct
+{
+  const gchar *point;
+  wyl_policy_store_t *policy;
+  guint fired;
+} DaemonTenantForceRace;
+
+static wyrelog_error_t
+daemon_tenant_force_race (const gchar *point, gpointer data)
+{
+  DaemonTenantForceRace *race = data;
+  if (!g_str_equal (point, race->point))
+    return WYRELOG_E_OK;
+  race->fired++;
+  if (race->policy == NULL)
+    return WYRELOG_E_BUSY;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_load (race->policy,
+      daemon_commit_operation, &record), ==, WYRELOG_E_OK);
+  wyrelog_error_t rc = wyl_policy_store_tenant_restore_v8_force_terminalize
+        (race->policy, record);
+  wyl_policy_offline_restore_record_free (record);
+  return rc;
+}
+
+/* The forced clear's BUSY and its raced store answer (#1619), on Linux
+ * and macOS, after the walk of test_restore_daemon_http_tenant_v8_force_clear
+ * leaves the journal published at P with the proof refusing.
+ *
+ * A library BUSY reaches the daemon's reload, which answers CONFLICT only
+ * for a journal whose revision moved.  The handler checked the revision
+ * under the policy write it holds across the clear, the clear writes no
+ * journal before its BUSY, and a v8 journal never advances its revision
+ * (can_advance_revision, offline-restore-journal-private.c): it is only
+ * removed.  So after a library BUSY with a current revision the daemon can
+ * answer only 409 restore_in_progress; CONFLICT is unreachable here.
+ *
+ *   busy-then-raced
+ *     the clear answering BUSY at tenant-v8-force-before-reload:
+ *     force-clear at P | 409 restore_in_progress, the journal
+ *     byte-identical at P, no receipt, both graphs ACTIVE with admission
+ *     CLOSED, no lifecycle audit; then a direct clear inside the daemon
+ *     handle's root lease borrow scope, the record forced at
+ *     tenant-v8-force-before-terminalize before its own store call |
+ *     NOT_FOUND with *out_forced TRUE and no journal out, a forced
+ *     committed receipt at P, both graphs SEALED and recorded sealed, each
+ *     runtime entry an EVICTED tombstone with admission closed and its
+ *     snapshot refused; status | 200 committed at P, forced, with still no
+ *     lifecycle audit, the force having bypassed the daemon */
+static void
+test_restore_daemon_http_tenant_v8_force_raced (gconstpointer data)
+{
+  g_assert_cmpstr (data, ==, "busy-then-raced");
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  g_autoptr (GPtrArray) audits = g_ptr_array_new_with_free_func (g_free);
+  wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
+      audits);
+  guint status = 0;
+  g_autofree gchar *committed = daemon_commit_post (&d, "commit", 5,
+          &status);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (committed, "\"state\":\"committing\""));
+  guint64 revision = restore_http_revision (committed);
+
+  /* One refusal for the walk, one for the daemon's clear and one for the
+   * direct clear: once the script is used up the proof answers OK. */
+  const wyrelog_error_t script[] = {
+    WYRELOG_E_POLICY, WYRELOG_E_POLICY, WYRELOG_E_POLICY,
+  };
+  DaemonTenantV8Refuse refuse = {
+    .script = script, .len = G_N_ELEMENTS (script),
+  };
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (daemon_tenant_v8_refuse, &refuse);
+  g_assert_cmpuint (daemon_tenant_walk_to_refusal (&d, &revision), ==, 403);
+  g_assert_cmpuint (refuse.fired, ==, 1);
+  const guint64 promoted = revision + 1;
+  g_autoptr (GBytes) published = daemon_commit_journal_bytes (&d, promoted);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  g_assert_cmpint (wyl_policy_store_grant_direct_permission (d.policy,
+      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_set_permission_state (d.policy,
+      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT, "armed"),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_handle_reload_engine_pair (d.handle), ==,
+      WYRELOG_E_OK);
+
+  DaemonTenantForceRace busy = {
+    .point = "tenant-v8-force-before-reload",
+  };
+  wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+    (daemon_tenant_force_race, &busy);
+  daemon_commit_expect (&d, "force-clear", promoted, 409,
+      "restore_in_progress");
+  wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL, NULL);
+  g_assert_cmpuint (busy.fired, ==, 1);
+  g_assert_cmpuint (refuse.fired, ==, 2);
+  assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+      published, promoted);
+  WylPolicyOfflineRestoreReceipt *receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (d.policy,
+      daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
+  g_assert_null (receipt);
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (d.policy,
+            graphs[i]);
+    g_assert_cmpint (authority->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+    wyl_policy_graph_authority_record_free (authority);
+    WylFactGraphKey key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", graphs[i]),
+        ==, WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus closed = { 0 };
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (d.runtime,
+        &key, &closed), ==, WYRELOG_E_OK);
+    g_assert_cmpint (closed.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    wyl_fact_graph_runtime_status_clear (&closed);
+    wyl_fact_graph_key_clear (&key);
+  }
+  g_assert_cmpuint (audits->len, ==, 0);
+
+  /* The daemon handle holds the root writer lease; the direct clear borrows
+   * it, as the handler does, or its own acquire would answer BUSY. */
+  DaemonTenantForceRace raced = {
+    .point = "tenant-v8-force-before-terminalize", .policy = d.policy,
+  };
+  wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
+    (daemon_tenant_force_race, &raced);
+  WylFactRootWriterLeaseBorrowScope scope = { 0 };
+  g_assert_cmpint (wyl_handle_fact_root_writer_lease_borrow_scope_begin
+        (d.handle, &scope), ==, WYRELOG_E_OK);
+  WylFactOfflineRestoreJournal journal = { 0 };
+  gboolean forced = FALSE;
+  wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
+        (d.policy, d.f.fixture.root, d.runtime, daemon_commit_operation,
+          promoted, 0, &forced, &journal);
+  g_assert_cmpint (wyl_handle_fact_root_writer_lease_borrow_scope_end
+        (&scope), ==, WYRELOG_E_OK);
+  wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL, NULL);
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (NULL, NULL);
+  g_assert_cmpint (rc, ==, WYRELOG_E_NOT_FOUND);
+  g_assert_cmpuint (raced.fired, ==, 1);
+  g_assert_cmpuint (refuse.fired, ==, 3);
+  /* The store call lost the race to the force it would have made, and the
+   * forced receipt says it was made. */
+  g_assert_true (forced);
+  g_assert_null (journal.operation_uuid);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_NOT_FOUND);
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (d.policy,
+      daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
+  g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+  g_assert_true (receipt->terminal_proof_forced);
+  g_assert_cmpuint (receipt->final_revision, ==, promoted);
+  g_assert_cmpuint (receipt->graph_count, ==, 2);
+  wyl_policy_offline_restore_receipt_free (receipt);
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (d.policy,
+            graphs[i]);
+    g_assert_cmpint (authority->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+    wyl_policy_graph_authority_record_free (authority);
+    g_autofree gchar *history = tenant_v8_history (d.policy,
+            daemon_commit_operation, graphs[i]);
+    g_assert_cmpstr (history, ==, "sealed");
+    WylFactGraphKey key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", graphs[i]),
+        ==, WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus evicted = { 0 };
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (d.runtime,
+        &key, &evicted), ==, WYRELOG_E_OK);
+    g_assert_cmpint (evicted.state, ==, WYL_FACT_GRAPH_RUNTIME_EVICTED);
+    g_assert_cmpint (evicted.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    wyl_fact_graph_runtime_status_clear (&evicted);
+    WylFactGraphSnapshot *snapshot = NULL;
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_acquire_snapshot
+          (d.runtime, &key, &snapshot), !=, WYRELOG_E_OK);
+    g_assert_null (snapshot);
+    wyl_fact_graph_key_clear (&key);
+  }
+
+  g_autofree gchar *cleared = daemon_tenant_expect_cleared (&d, "status", 0,
+          promoted, "forced");
+  /* The daemon audits only a force it made; this one bypassed it. */
+  g_assert_cmpuint (audits->len, ==, 0);
+  wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
+      NULL);
+  daemon_commit_clear (&d);
+}
 #else
 static void
 test_restore_daemon_http_tenant_v8 (gconstpointer data)
@@ -35524,6 +35721,14 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
 {
   (void) data;
   g_test_skip ("tenant v8 forced clear over HTTP needs Linux or macOS "
+      "handle seams");
+}
+
+static void
+test_restore_daemon_http_tenant_v8_force_raced (gconstpointer data)
+{
+  (void) data;
+  g_test_skip ("tenant v8 forced clear races over HTTP need Linux or macOS "
       "handle seams");
 }
 #endif
@@ -38221,6 +38426,10 @@ main (int argc, char **argv)
     ("/fact-offline-backup-source/daemon-tenant-force/force-clear-lost-answer",
       "force-clear-lost-answer",
       test_restore_daemon_http_tenant_v8_force_clear);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/daemon-tenant-force-busy-raced/"
+      "busy-then-raced", "busy-then-raced",
+      test_restore_daemon_http_tenant_v8_force_raced);
   g_test_add_func
     ("/fact-offline-backup-source/restore-daemon-http-graph-lifecycle",
       test_restore_daemon_http_graph_lifecycle);
