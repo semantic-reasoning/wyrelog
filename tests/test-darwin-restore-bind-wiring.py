@@ -367,7 +367,15 @@ Tenant resume rules (check_tenant_resume_rules), on the same source
   close_admission_or_mint, the close and drain loop, and another
   wyl_policy_store_offline_restore_load after its last drain, so the
   record is reloaded under the root's authority before any graph is
-  closed and again after every graph is drained (E_TENANT_FORCE_ORDER);
+  closed and again after every graph is drained; and it names
+  wyl_fact_root_writer_lease_release exactly once, as the unconditional
+  top-level statement ``g_clear_pointer (&lease,
+  wyl_fact_root_writer_lease_release);``, after the store call and after
+  its last wyl_fact_graph_runtime_manager_open_admission and
+  wyl_fact_graph_runtime_manager_evict_closed, with no return, goto or
+  g_return_* between the lease acquire and that release, so the lease is
+  held across the whole force and the graphs are settled under it
+  (E_TENANT_FORCE_ORDER);
 - wyl_fact_offline_restore_tenant_commit_resume_one calls no
   wyl_policy_store_* or wyl_fact_offline_restore_journal_store_* function
   before its gate (E_TENANT_RESUME_ONE_GATE), and the #else of its gate
@@ -1118,6 +1126,17 @@ not used on it.
   one whose resume_one ran that proof from a published journal answers
   as the receipt does, not eligible, without a second call
   (E_HTTP_TENANT_RESUME_ORDER).
+- wyl_fact_offline_restore_tenant_commit_v8_force_clear is called exactly
+  once in the file, inside facts_route_handler, after a
+  wyl_daemon_policy_write_acquire and before the
+  wyl_daemon_policy_write_finish_result that follows the force, ahead of
+  the handler's next acquire.  Between that acquire and the force at most
+  one finish appears, the receipt branch's, and its block holds a
+  top-level ``return;`` after it and closes before the force.  The force
+  relies on the policy write to serialize it against every other restore
+  writer, so it is never called outside one; and no other source under
+  wyrelog/ calls it (E_TENANT_FORCE_SERIALIZED, #1619).  Not judged: a
+  conditional return in that block, or a finish behind a helper.
 
 Admission rules (check_prepare_source), on
 wyrelog/fact/offline-restore-prepare-private.c with c_code_only:
@@ -2724,6 +2743,14 @@ TENANT_FORCE_BIND = "wyl_policy_store_bind_fact_root_authorized"
 TENANT_FORCE_RELOAD = "wyl_policy_store_offline_restore_load"
 TENANT_FORCE_CLOSE = "wyl_fact_graph_runtime_manager_close_admission_or_mint"
 TENANT_FORCE_DRAIN = "wyl_fact_graph_runtime_manager_drain"
+# The forced clear's settling of its graphs, and the one release of its
+# root writer lease after them (#1619).
+TENANT_FORCE_REOPEN = "wyl_fact_graph_runtime_manager_open_admission"
+TENANT_FORCE_EVICT = "wyl_fact_graph_runtime_manager_evict_closed"
+TENANT_FORCE_RELEASE = "wyl_fact_root_writer_lease_release"
+TENANT_FORCE_RELEASE_STATEMENT = re.compile(
+    r"(?<![\w])g_clear_pointer\s*\(\s*&\s*lease\s*,\s*"
+    + TENANT_FORCE_RELEASE + r"\s*\)\s*;")
 # The tenant dispatchers, all opened to macOS in place, resume_one at
 # #1303 U6-12 and the v8 forced clear at #1594.  Every tenant dispatcher
 # defined in the resume source is one of them.
@@ -3385,6 +3412,35 @@ def check_tenant_resume_rules(source: str) -> None:
             f" loop, and {TENANT_FORCE_RELOAD} again after the last"
             f" {TENANT_FORCE_DRAIN}, all before {TENANT_FORCE_TERMINALIZE}"
         )
+    # The lease is held across the whole force and released once, after
+    # the graphs are settled; no return, goto or g_return_* between leaves
+    # it held (#1619).  The release is a statement of its own at the top
+    # level of the arm, so no condition skips it.  Not judged: a call that
+    # never returns, a longjmp, or a macro hiding a return.
+    named = re.findall(r"(?<![\w])" + TENANT_FORCE_RELEASE + r"(?![\w])",
+                       shared)
+    release = [match.start() for match in TENANT_FORCE_RELEASE_STATEMENT
+               .finditer(shared)]
+    settle = (call_positions(shared, TENANT_FORCE_REOPEN)
+              + call_positions(shared, TENANT_FORCE_EVICT))
+    head = shared[:release[0]] if len(release) == 1 else ""
+    if (len(named) != 1 or len(release) != 1
+            or not call_positions(shared, TENANT_FORCE_REOPEN)
+            or not call_positions(shared, TENANT_FORCE_EVICT)
+            or release[0] < force[0] or release[0] < max(settle)
+            or head.count("{") != head.count("}")
+            or not head.rstrip().endswith((";", "}"))
+            or re.search(r"(?<![\w])(?:return|goto|g_return_\w*)(?![\w])",
+                         shared[lease[0]:release[0]])):
+        raise ContractError(
+            f"E_TENANT_FORCE_ORDER: {TENANT_FORCE_CLEAR} must name"
+            f" {TENANT_FORCE_RELEASE} exactly once, as an unconditional"
+            f" g_clear_pointer (&lease, ...) at the top level, after"
+            f" {TENANT_FORCE_TERMINALIZE} and after its last"
+            f" {TENANT_FORCE_REOPEN} and {TENANT_FORCE_EVICT}, with no"
+            f" return, goto or g_return_* between {TENANT_FORCE_LEASE} and"
+            " that release"
+        )
 
     body = function_body(source, TENANT_V5_RUN)
     shared = check_refusing_gate(body, TENANT_V5_RUN, "E_TENANT_RESUME_FENCE")
@@ -3553,6 +3609,11 @@ def check_resume_source(source: str) -> None:
 
 
 HTTP_SOURCE = "wyrelog/daemon/http.c"
+# The forced clear's one production caller and the policy write it runs
+# inside (#1619).
+HTTP_FORCE_HANDLER = "facts_route_handler"
+HTTP_WRITE_ACQUIRE = "wyl_daemon_policy_write_acquire"
+HTTP_WRITE_FINISH = "wyl_daemon_policy_write_finish_result"
 PREPARE_SOURCE = "wyrelog/fact/offline-restore-prepare-private.c"
 LOCATOR_SOURCE = "wyrelog/fact/graph-locator-private.c"
 SHAPE_CORE = "darwin_post_publish_namespace"
@@ -6318,6 +6379,81 @@ def check_http_source(source: str) -> None:
             f" and otherwise call {TENANT_SELECTED_CLEANUP_RUN} only on a"
             " TENANT_PUBLISHED result, each call once in the file"
         )
+    handler = function_body(source, HTTP_FORCE_HANDLER)
+    force = call_positions(handler, TENANT_FORCE_CLEAR)
+    acquire = call_positions(handler, HTTP_WRITE_ACQUIRE)
+    finish = call_positions(handler, HTTP_WRITE_FINISH)
+    # The handler takes a policy write in more than one branch: the force
+    # follows one acquire, and a finish follows the force before the next
+    # one.  Between that acquire and the force the one finish allowed is
+    # the receipt branch's, which returns before its block closes, and the
+    # force lies after that block.  Not judged: a finish whose return is
+    # itself conditional, or one reached through a helper function.
+    before = [at for at in acquire if len(force) == 1 and at < force[0]]
+    after = [at for at in acquire if len(force) == 1 and at > force[0]]
+    early = [at for at in finish
+             if before and len(force) == 1 and before[-1] < at < force[0]]
+    if (count_calls(source, TENANT_FORCE_CLEAR) != 1 or len(force) != 1
+            or not before or len(early) > 1
+            or any(not http_finish_returns(handler, at, force[0])
+                   for at in early)
+            or not any(force[0] < at < min(after, default=len(handler))
+                       for at in finish)):
+        raise ContractError(
+            f"E_TENANT_FORCE_SERIALIZED: {TENANT_FORCE_CLEAR} must be called"
+            f" exactly once in {HTTP_SOURCE}, inside {HTTP_FORCE_HANDLER},"
+            f" after a {HTTP_WRITE_ACQUIRE}, with at most one"
+            f" {HTTP_WRITE_FINISH} between, in a block that returns and"
+            f" closes before the force, and before the {HTTP_WRITE_FINISH}"
+            f" that follows the force, ahead of any later"
+            f" {HTTP_WRITE_ACQUIRE}"
+        )
+
+
+def http_finish_returns(text: str, finish: int, force: int) -> bool:
+    """Whether the block holding the finish at ``finish`` has a top-level
+    ``return;`` after it and closes before ``force``."""
+    depth = 0
+    for index in range(finish, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            if depth == 0:
+                return (index < force and re.search(
+                    r"(?<![\w])return\s*;", flat_depth(text[finish:index]))
+                        is not None)
+            depth -= 1
+    return False
+
+
+def flat_depth(text: str) -> str:
+    """``text`` with every brace-enclosed block removed."""
+    while True:
+        stripped = re.sub(r"\{[^{}]*\}", "", text)
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def check_force_callers(sources: dict[str, str]) -> None:
+    """The forced clear has one production caller, in HTTP_SOURCE: the
+    resume source names it only in its definition (#1619)."""
+    callers = {
+        name: count_calls(c_code_only(text), TENANT_FORCE_CLEAR)
+        - (name == RESUME_SOURCE)
+        for name, text in sources.items()
+    }
+    extra = sorted(name for name, count in callers.items()
+                   if count > 0 and name != HTTP_SOURCE)
+    if extra or callers.get(HTTP_SOURCE) != 1:
+        found = ", ".join(f"{name}: {count}"
+                          for name, count in sorted(callers.items())
+                          if count > 0) or "none"
+        raise ContractError(
+            f"E_TENANT_FORCE_SERIALIZED: {TENANT_FORCE_CLEAR} must have"
+            f" exactly one call under wyrelog/, in {HTTP_SOURCE}; calls"
+            f" found: {found}"
+        )
 
 
 def admit_platform_gate(body: str, name: str, code: str) -> tuple[str, str]:
@@ -6514,6 +6650,11 @@ def check_tree(root: Path) -> None:
     check_http_source(http)
     check_prepare_source(prepare)
     check_locator_source(locator)
+    check_force_callers({
+        path.relative_to(root).as_posix():
+        read_source(root, path.relative_to(root).as_posix())
+        for path in sorted((root / "wyrelog").rglob("*.c"))
+    })
 
 
 BIND_FIXTURE = """\
@@ -8892,6 +9033,7 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
   WylPolicyOfflineRestoreRecord *expected = NULL;
   WylFactRootWriterLease *lease = NULL;
   WylFactGraphKey key = { 0 };
+  gboolean live = FALSE;
   wyrelog_error_t rc;
   rc = wyl_fact_offline_restore_tenant_commit_v8_prove_terminal (policy,
           fact_root, runtime, operation_uuid, expected_revision,
@@ -8919,6 +9061,11 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
   if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,
             expected);
+  if (live)
+    (void) wyl_fact_graph_runtime_manager_open_admission (runtime, &key);
+  else
+    (void) wyl_fact_graph_runtime_manager_evict_closed (runtime, &key,
+        NULL);
   g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);
   wyl_policy_offline_restore_record_free (expected);
   *out_forced = rc == WYRELOG_E_OK;
@@ -8934,9 +9081,14 @@ HTTP_COMMIT_FIXTURE = """\
 static void
 facts_route_handler (SoupServer *server, SoupServerMessage *msg)
 {
+    wyrelog_error_t rc = wyl_daemon_policy_write_acquire (ctx, msg,
+            WYL_DAEMON_POLICY_WRITE_OWNER_FACT_RESTORE, &write);
     if (rc == WYRELOG_E_OK && exact_scope && terminal_matches_operation) {
+      if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)
+        rc = wyl_daemon_policy_write_finish_result (&write, WYRELOG_E_OK);
       g_autoptr (GString) response = g_string_new ("{\\"scope\\":");
       g_string_append (response, ",\\"failure_code\\":null}");
+      return;
     }
     if (rc == WYRELOG_E_OK && commit) {
 #ifdef G_OS_WIN32
@@ -8993,6 +9145,15 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg)
         rc = WYRELOG_E_OK;
       }
     }
+    if (rc == WYRELOG_E_OK && force_clear) {
+      WylFactOfflineRestoreJournal finished = { 0 };
+      rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear (write.store,
+              ctx->fact_root, runtime, values[5], expected_revision,
+              30 * G_USEC_PER_SEC, &forced, &finished);
+      wyl_fact_offline_restore_journal_clear (&finished);
+    }
+    if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)
+      rc = wyl_daemon_policy_write_finish_result (&write, rc);
 }
 """
 
@@ -16909,6 +17070,25 @@ TENANT_FORCE_CALL_LINES = (
     "    rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,\n"
     "            expected);\n"
 )
+TENANT_FORCE_SETTLE_LINES = (
+    "  if (live)\n"
+    "    (void) wyl_fact_graph_runtime_manager_open_admission (runtime,"
+    " &key);\n"
+)
+TENANT_FORCE_RELEASE_LINE = (
+    "  g_clear_pointer (&lease, wyl_fact_root_writer_lease_release);\n"
+)
+
+
+def tenant_force_release_moved(before: str):
+    """The forced clear of TENANT_RESUME_FIXTURE with its lease release
+    moved in front of ``before``."""
+    def transform(text: str) -> str:
+        return tenant_force_clear_replaced(
+            before, TENANT_FORCE_RELEASE_LINE + before)(
+                tenant_force_clear_replaced(
+                    TENANT_FORCE_RELEASE_LINE, "")(text))
+    return transform
 
 
 def tenant_resume_one_replaced(old: str, new: str):
@@ -17855,6 +18035,54 @@ RESUME_MUTANTS = (
          + "  /* rc = wyl_policy_store_offline_restore_load (policy, x); */\n",
          1),
      "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the lease released after the bind", TV5,
+     tenant_force_release_moved(TENANT_FORCE_RELOAD_LINES),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the lease released before the settling", TV5,
+     tenant_force_release_moved(TENANT_FORCE_SETTLE_LINES),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the lease never released", TV5,
+     tenant_force_clear_replaced(TENANT_FORCE_RELEASE_LINE, ""),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the lease released twice", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_RELEASE_LINE,
+         TENANT_FORCE_RELEASE_LINE + TENANT_FORCE_RELEASE_LINE),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the lease released only on commit", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_RELEASE_LINE,
+         "  if (rc == WYRELOG_E_OK)\n" + TENANT_FORCE_RELEASE_LINE),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: the lease released in a braced branch", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_RELEASE_LINE,
+         "  if (rc == WYRELOG_E_OK) {\n" + TENANT_FORCE_RELEASE_LINE
+         + "  }\n"),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: another pointer released", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_RELEASE_LINE,
+         TENANT_FORCE_RELEASE_LINE.replace("&lease", "&other")),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: a goto with the lease held", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_LEASE_LINE,
+         TENANT_FORCE_LEASE_LINE
+         + "  if (rc != WYRELOG_E_OK)\n    goto out;\n"),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: a g_return_val_if_fail with the lease held", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_LEASE_LINE,
+         TENANT_FORCE_LEASE_LINE
+         + "  g_return_val_if_fail (lease != NULL, WYRELOG_E_INVALID);\n"),
+     "E_TENANT_FORCE_ORDER"),
+    ("tenant force clear: an early return with the lease held", TV5,
+     tenant_force_clear_replaced(
+         TENANT_FORCE_LEASE_LINE,
+         TENANT_FORCE_LEASE_LINE
+         + "  if (rc != WYRELOG_E_OK)\n    return rc;\n"),
+     "E_TENANT_FORCE_ORDER"),
     ("tenant force clear: forced twice", TV5,
      tenant_force_clear_replaced(
          TENANT_FORCE_CALL_LINES,
@@ -17907,11 +18135,78 @@ def http_tenant_cleanup_first(text: str) -> str:
     return text[:start] + text[middle:end] + text[start:middle] + text[end:]
 
 
+HTTP_FORCE_LINES = (
+    "    if (rc == WYRELOG_E_OK && force_clear) {\n"
+    "      WylFactOfflineRestoreJournal finished = { 0 };\n"
+    "      rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear"
+    " (write.store,\n"
+    "              ctx->fact_root, runtime, values[5], expected_revision,\n"
+    "              30 * G_USEC_PER_SEC, &forced, &finished);\n"
+    "      wyl_fact_offline_restore_journal_clear (&finished);\n"
+    "    }\n"
+)
+HTTP_FINISH_LINES = (
+    "    if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)\n"
+    "      rc = wyl_daemon_policy_write_finish_result (&write, rc);\n"
+)
+HTTP_RECEIPT_FINISH_LINES = (
+    "        rc = wyl_daemon_policy_write_finish_result (&write,"
+    " WYRELOG_E_OK);\n"
+)
+HTTP_ACQUIRE_LINES = (
+    "    wyrelog_error_t rc = wyl_daemon_policy_write_acquire (ctx, msg,\n"
+    "            WYL_DAEMON_POLICY_WRITE_OWNER_FACT_RESTORE, &write);\n"
+)
+
+
+def http_force_moved(text: str, before: str, after: str) -> str:
+    """The force-clear block moved from its place to between ``before``
+    and ``after``, which are adjacent in ``text`` once it is gone."""
+    text = text.replace(HTTP_FORCE_LINES, "", 1)
+    return text.replace(before + after, before + HTTP_FORCE_LINES + after, 1)
+
+
 def http_else_added(lines: str):
     return replace(HTTP_COMMIT_ELSE_LINE, HTTP_COMMIT_ELSE_LINE + lines, 1)
 
 
 HTTP_MUTANTS = (
+    ("http: force clear after the policy write finishes",
+     lambda text: http_force_moved(text, HTTP_FINISH_LINES, "}\n"),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: force clear between the finish and a later policy write",
+     lambda text: http_force_moved(text, HTTP_FINISH_LINES, "}\n").replace(
+         HTTP_FORCE_LINES + "}\n", HTTP_FORCE_LINES
+         + "    rc = wyl_daemon_policy_write_acquire (ctx, msg, 0, &write);\n"
+         + HTTP_FINISH_LINES + "}\n", 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: policy write finished before the force", replace(
+        HTTP_FORCE_LINES, HTTP_FINISH_LINES + HTTP_FORCE_LINES, 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: policy write finished inside the force block", replace(
+        "      WylFactOfflineRestoreJournal finished = { 0 };\n",
+        "      WylFactOfflineRestoreJournal finished = { 0 };\n"
+        "      rc = wyl_daemon_policy_write_finish_result (&write, rc);\n", 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: force in the receipt branch after its finish",
+     lambda text: http_force_moved(text, HTTP_RECEIPT_FINISH_LINES,
+                                   "      g_autoptr"),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: the receipt branch no longer returns", replace(
+        "null}\");\n      return;\n", "null}\");\n", 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: force clear before the policy write is taken",
+     lambda text: http_force_moved(text, "{\n", HTTP_ACQUIRE_LINES),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: force clear with no policy write",
+     replace(HTTP_ACQUIRE_LINES, "    wyrelog_error_t rc = WYRELOG_E_OK;\n"),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: a second force clear caller in the file", lambda text: text
+     + "\nstatic void\nother_handler (void)\n{\n" + HTTP_FORCE_LINES
+     + "}\n", "E_TENANT_FORCE_SERIALIZED"),
+    ("http: force clear called twice in the handler", replace(
+        HTTP_FORCE_LINES, HTTP_FORCE_LINES + HTTP_FORCE_LINES),
+     "E_TENANT_FORCE_SERIALIZED"),
     ("http: gate back to macOS and Windows", replace(
         "#ifdef G_OS_WIN32\n",
         "#if defined(__APPLE__) || defined(G_OS_WIN32)\n"),
@@ -18603,6 +18898,26 @@ def self_test() -> None:
         if mutated == HTTP_COMMIT_FIXTURE:
             raise ContractError(f"self-test mutant did not apply: {label}")
         expect_failure(label, expected, check_http_source, mutated)
+    # The forced clear's one caller across the sources (#1619).
+    callers = {HTTP_SOURCE: HTTP_COMMIT_FIXTURE,
+               RESUME_SOURCE: TENANT_RESUME_FIXTURE,
+               PREPARE_SOURCE: PREPARE_FIXTURE}
+    check_force_callers(callers)
+    other = "\nstatic void\nother (void)\n{\n" + HTTP_FORCE_LINES + "}\n"
+    for label, name, text in (
+            ("force clear: a caller in another source",
+             "wyrelog/daemon/other.c", other),
+            ("force clear: a caller in the resume source", RESUME_SOURCE,
+             TENANT_RESUME_FIXTURE + other),
+            ("force clear: no caller in the http source", HTTP_SOURCE,
+             HTTP_COMMIT_FIXTURE.replace(HTTP_FORCE_LINES, "", 1))):
+        expect_failure(label, "E_TENANT_FORCE_SERIALIZED",
+                       check_force_callers, {**callers, name: text})
+    # A call in a comment or a literal is no caller.
+    check_force_callers({**callers, "wyrelog/daemon/other.c":
+                         "/* " + TENANT_FORCE_CLEAR + " (x); */\n"
+                         "const char *s = \"" + TENANT_FORCE_CLEAR
+                         + " (\";\n"})
     for label, transform, expected in PREPARE_MUTANTS:
         mutated = transform(PREPARE_FIXTURE)
         if mutated == PREPARE_FIXTURE:
