@@ -143,7 +143,7 @@ handoff for this graph.
 
 ## Restart and response-loss recovery
 
-The durable journal records the operation tuple, revision, per-graph progress, selected schema, and decision. States exposed by status include `PREPARING`, `PREPARED`, `COMMITTING`, `ACTIVE`, `ABORTING`, `ABORTED`, `COMMITTED`, and `UNKNOWN`. `PREPARING` means BEGIN was durably recorded and preparation can continue. `PREPARED` has no commit decision yet and can be aborted, including a tenant journal already bound to its old provisioning operations whose commit admission was refused. Once COMMIT is durable, `COMMITTING` must be resumed; it cannot be aborted. A terminal receipt remains after the live journal and claim are removed, so status can still confirm a completed operation by UUID.
+The durable journal records the operation tuple, revision, per-graph progress, selected schema, and decision. States exposed by status include `PREPARING`, `PREPARED`, `COMMITTING`, `ACTIVE`, `ABORTING`, `ABORTED`, `COMMITTED`, `COMMITTED_FORCED`, and `UNKNOWN`. `COMMITTED_FORCED` is a tenant restore finished by a [forced clear](#forced-clear); the daemon's own JSON says `committed` and adds the header `X-Wyrelog-Restore-Terminal-Proof: forced`. `PREPARING` means BEGIN was durably recorded and preparation can continue. `PREPARED` has no commit decision yet and can be aborted, including a tenant journal already bound to its old provisioning operations whose commit admission was refused. Once COMMIT is durable, `COMMITTING` must be resumed; it cannot be aborted. A terminal receipt remains after the live journal and claim are removed, so status can still confirm a completed operation by UUID.
 
 ### Restart immediately before COMMIT
 
@@ -287,7 +287,8 @@ causes clear on retry once they are gone:
   a graph that is DEGRADED in policy, and no daemon request returns a graph
   from DEGRADED to ACTIVE; if the quota is not full, treat the refusal as one
   that persists (below). A forced clear then finishes the restore but leaves
-  that graph DEGRADED; see [Forced clear](#forced-clear).
+  that graph DEGRADED, and it also permanently seals the tenant's healthy
+  ACTIVE graphs; see [Forced clear](#forced-clear).
 
 Never move or delete `facts.duckdb` or a WAL-family file
 (`facts.duckdb.wal`, `facts.duckdb.wal.checkpoint` or
@@ -329,8 +330,7 @@ refusing: status reports `COMMITTED` with `publication_eligible: true` and
 each `resume` answers `403 restore_refused`. It seals graphs, and a sealed
 graph stays sealed: no daemon request or `wyctl` command unseals a graph,
 and `wyctl tenant unseal` does not clear a graph's seal. Use it only after
-ruling out
-every retryable cause in [macOS tenant restores after
+ruling out every retryable cause in [macOS tenant restores after
 COMMIT](#macos-tenant-restores-after-commit): a busy graph (`409`), a full
 concurrent-open quota, and the other refusals listed there that clear once
 their cause is gone. Forcing past one of those seals graphs a later `resume`
@@ -354,9 +354,8 @@ finishes as a `resume` would and nothing is sealed. Only if the proof
 refuses does it seal each ACTIVE graph whose sole provisioning operation is
 still the restore's replacement, and write a committed receipt marked forced.
 A DEGRADED graph, a graph already sealed, and a graph another operation has
-taken over since are each left as they are. It does no
-file I/O beyond the normal terminal proof, and it never moves or deletes a
-file.
+taken over since are each left as they are. It does no file I/O beyond the
+normal terminal proof, and it never moves or deletes a file.
 
 The answer is `COMMITTED` with `publication_eligible: false`, and exit `0`
 either way, with `next_command=-`. `wyctl` reports `COMMITTED_FORCED` in
@@ -367,9 +366,26 @@ A `500` or a lost response is exit `9`: read `status` with the same UUID
 before anything else.
 
 Afterwards each sealed graph refuses queries. To bring its data back,
-restore it again: seal the tenant (`wyctl tenant seal`), then run a
-[graph restore](#graph-restore) of each sealed graph from a trusted bundle,
-or a new tenant restore with a new UUID.
+restore it again. A restore begins only while the tenant is sealed
+(`wyctl tenant seal`), and a restore that commits makes the tenant active
+again, so seal the tenant before each begin:
+
+- A [graph restore](#graph-restore) of each sealed graph from a trusted
+  bundle, one at a time, sealing the tenant again before the next one. A
+  graph the forced clear left ACTIVE, because another operation had taken
+  it over, keeps its data and is not sealed; it serves again once the
+  tenant is active.
+- A new tenant restore with a new UUID. It needs every graph of the tenant
+  sealed and error-free, so first, while the tenant is still active, seal
+  any graph the forced clear left ACTIVE with `wyctl graph seal`. That seal
+  is permanent too, and the tenant restore replaces that graph's data with
+  the bundle's copy, discarding what the other operation wrote since. The
+  daemon refuses a graph seal once the tenant is sealed
+  (`400 tenant_sealed`). A graph left DEGRADED makes a tenant restore
+  impossible.
+
+If a restore of a forced graph is refused with `403`, record the tenant,
+the graph, the UUID and the revision, and escalate.
 
 A graph the forced clear left DEGRADED has no such way back. `wyctl graph
 seal` refuses a graph that is not ACTIVE, a graph or tenant restore selects

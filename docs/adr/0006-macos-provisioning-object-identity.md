@@ -2203,7 +2203,7 @@ States and crash windows:
   evidence it was selected with, each replacement row verified, the tenant
   and the graphs `ACTIVE` and unsealed in policy, the tenant claim gone, and
   the runtimes closed; the restore itself does not reopen them before the
-  v8 unseal, though an operator unseal or a boot can. Promotion at
+  v8 unseal, though a boot can (no request unseals a graph). Promotion at
   F+1 answers `WYRELOG_E_POLICY`, its predicate requiring v7.
 - A lost commit response: the call answers `WYRELOG_E_IO` with the
   promotion durable. After a reload the journal is v8 at F+1; promotion at
@@ -2383,9 +2383,10 @@ the macOS tenant commit path), and leave in place, neither deleted nor moved, a
 WAL-family name that survives a clean absorb (`step/wal-left`). No retry
 finishes after a substituted or cloned main, a volume migration or snapshot
 rollback, a row diverged from its record, or a graph-scoped operation that
-interloped after promotion. Abort is refused after COMMIT and no operator path
-clears a stuck macOS v8 journal (#1594); the restore runbook documents the
-retry path.
+interloped after promotion. Abort is refused after COMMIT; a journal whose
+proof refuses for good is finished by the forced clear, which seals its
+graphs permanently (#1594, see "macOS tenant forced clear"). The restore
+runbook documents the retry path and when to force.
 
 Daemon reachability: since #1303 U6-12 the daemon's tenant commit brings a
 macOS tenant journal to decision COMMIT through bind-all
@@ -2546,6 +2547,310 @@ What the guard and the tests do not cover, for promotion and the v8 proof:
   A main on a shifted device cannot be reached without forging the
   journal; the locator's `device` case covers it.
 
+### macOS tenant forced clear (#1594)
+
+A tenant restore at journal v8 (`TENANT_PUBLISHED`) whose terminal proof
+refuses for good cannot finish, and abort is barred after COMMIT. The
+causes that do not clear on retry are listed under "macOS tenant terminal
+proof": a substituted or cloned main, a volume migration or snapshot
+rollback, a row diverged from its record, a graph-scoped operation that
+interloped after promotion, and a WAL the absorb leaves for a `DEGRADED`
+graph. #1594 adds a forced clear for that journal, on Linux and macOS
+behind the v8 proof's own gate (off both it answers `WYRELOG_E_POLICY`):
+`wyl_fact_offline_restore_tenant_commit_v8_force_clear` in
+`wyrelog/fact/offline-restore-resume-private.c`, its store half
+`wyl_policy_store_tenant_restore_v8_force_terminalize` in
+`wyrelog/policy/store.c`, `POST /facts/restore/force-clear` and
+`wyctl fact restore force-clear`. Its commits ship in one PR, in this
+order: C1 (`c984066c`) the receipt column, C2 (`528264dd`) the store
+force, C3 (`d668f571`) the fact-layer force, C4 (`8714a74f`) the daemon
+route and C5 (`6bcd588a`) the client, `wyctl` and the runbook.
+
+The fact-layer force runs in this order:
+
+1. It loads the journal and the record. A stale revision, or a record that
+   does not hold the journal's bytes, is `WYRELOG_E_BUSY`; a journal that
+   is not a tenant `COMMIT` at v8 with at least one graph is
+   `WYRELOG_E_POLICY`.
+2. It runs the v8 terminal proof once. `WYRELOG_E_OK` finishes the restore
+   normally, with `*out_forced` FALSE and a receipt whose proof is
+   `proved`. Any answer other than `WYRELOG_E_POLICY` (`BUSY`, `IO`,
+   `NOT_FOUND`, `CANCELLED`) is returned as is and nothing is forced. Only
+   the proof's `WYRELOG_E_POLICY` goes on.
+3. The proof has released its root writer lease. The force takes it again
+   and binds the fact root, `wyl_policy_store_bind_fact_root_authorized`,
+   and holds both until the graphs are settled. A refusal of either is the
+   root's, not the graphs', and is returned as is, never forced.
+4. Before it closes any graph it reloads the record, which must keep the
+   revision and the `journal_blob` of the first load, else
+   `WYRELOG_E_BUSY`.
+5. It closes every journal graph's admission, minting a `CLOSED` entry
+   for a graph the runtime does not hold, and drains each against one
+   deadline; a spent deadline is `WYRELOG_E_BUSY`.
+6. After the last drain it reloads the record again, with the same
+   requirement.
+7. It calls the store's force-terminalize once with that record.
+8. It settles the graphs: a graph whose authority reads `ACTIVE` (one the
+   store left to another operation) has its admission reopened, and every
+   other graph's runtime is evicted, as after a seal. `*out_forced` is TRUE
+   as soon as the store committed, even if the eviction or the decode of
+   the output then fails.
+
+If the force refuses after it closed graphs, it reloads once more. A
+journal gone or changed means another caller finished or moved the restore:
+its `ACTIVE` graphs are reopened, and with the journal gone the others are
+evicted as after a force. A journal still at P, or one that cannot be read,
+keeps the closed graphs closed, which is fail-closed. A journal gone after
+the store call failed, with a forced receipt, means the force committed and
+only its answer was lost, so `*out_forced` is TRUE while the error stands.
+A failed reopen is ignored: the next boot sets admission from the durable
+state.
+
+The store half is one publication transaction under the coordinator fence.
+It answers a record that is not the expected one `WYRELOG_E_BUSY`, and
+refuses with `WYRELOG_E_POLICY`:
+
+- a journal that is not a published tenant `COMMIT` at v8, by the same
+  predicates as the v8 reacquire (`tenant_published_journal_check`, shared
+  with `wyl_policy_store_tenant_restore_reacquire_v8_prove`);
+- a tenant claim for the operation or the tenant, so promotion has not
+  committed;
+- another journal for the tenant (a successor or a graph-scoped restore
+  must finish first);
+- replacement rows other than exactly one per journal graph;
+- a graph whose lifecycle state and sealed flag are not one of
+  (`active`, 0), (`sealed`, 1) or (`degraded`, 0).
+
+It does not read the tenant row, and it does not compare the replacement
+rows' other columns: their divergence is one of the causes being forced.
+
+Then the pin rule. It seals a graph only if the graph is `ACTIVE` and
+unsealed and its sole provisioning row's `op_uuid` is the
+`replacement_uuid` of its replacement row, whatever that row's phase or
+attempt. The seal is the `UPDATE` of `wyl_policy_store_seal_fact_graph`:
+`SEALED`, sealed, and the lifecycle generation advanced by one. Every other
+graph is left as it is:
+
+| Graph at the force | Sealed by the force | History |
+|---|---|---|
+| `ACTIVE`, sole provisioning row is its replacement's | yes | `sealed` |
+| `DEGRADED` | no | `degraded` |
+| `SEALED` already | no; the generation is unchanged | `sealed` |
+| `ACTIVE`, provisioning taken over by another operation | no | `active` |
+
+The coordinator's critique resolution F2 also asked the pin to require the
+provisioning row's phase `active` and attempt 0. The code does not: a row
+of the replacement that left `active` is still the restore's, so the force
+seals it and fails closed (`tenant-published-force/provisioning-phase`).
+Such a graph has no production recovery, as a `DEGRADED` leftover has
+none: both restore begins require exactly one provisioning row per graph
+(`provisioning->len != 1` is `WYRELOG_E_POLICY` in
+`wyrelog/fact/offline-restore-begin-private.c`) in phase `active`
+(`provisioning_matches`, the same file), so neither a graph nor a tenant
+restore admits it.
+The force does not refuse a successor: a later operation owns the graphs,
+so they fail the pin and stay as they are
+(`tenant-published-force/successor-style`).
+
+The force writes one terminal history row per replacement row, copied as
+the row stands: `replacement_uuid`, the phase and the generations, attempt
+0, and `terminal_lifecycle_state` the graph's state after the seal. A
+taken-over graph's row therefore reads `active` and still names the
+restore's `replacement_uuid`, not the operation that owns the graph now.
+It then writes the committed receipt with `terminal_proof` `'forced'` and
+removes the replacement rows, the terminal guard and the journal, through
+the same tail as terminalize (`offline_restore_terminal_release_locked`,
+which writes `'proved'` for terminalize).
+
+The force does no file I/O beyond the normal v8 proof, and it never moves
+or deletes a file: the WAL-family name, the substituted main and every
+other name stay where they were. The macOS cases and the Linux case
+compare a snapshot of every name in both graph directories before and
+after.
+
+SEALED is permanent. No daemon request or `wyctl` command unseals a graph,
+and `wyctl tenant unseal` clears only the tenant's seal;
+`wyl_handle_unseal_fact_graph` has no caller. The way back for a forced
+graph's data is a new restore, and both kinds select only sealed graphs:
+
+- A graph restore admits a graph that is `SEALED`, materialized and
+  error-free under a sealed tenant, with one provisioning row in phase
+  `active` (`target_matches` in
+  `wyrelog/fact/offline-restore-begin-private.c`, and the reservation's
+  predicate in `wyrelog/policy/store.c`). Its commit makes the tenant
+  active again (`wyl_policy_store_graph_restore_selected_promote_with_effect`),
+  so the tenant is sealed again before each graph restore begins.
+- A tenant restore needs every graph of the tenant in the manifest,
+  `SEALED`, materialized and with `last_error_class` `none`, with one
+  provisioning row in phase `active`, under a sealed tenant (the same
+  begin checks). A graph the pin left `ACTIVE` must be sealed first with
+  `wyctl graph seal`, while the tenant is still active: the daemon answers
+  a graph seal under a sealed tenant with `400 tenant_sealed`. A graph
+  left `DEGRADED` makes a tenant restore impossible.
+
+`tenant-published-force/graph-restore` asserts only that, once the tenant
+is sealed, a graph restore reservation of a forced-sealed graph is
+admitted. A graph or tenant restore carried to its end after a force is
+untested; that is an open item. Forcing past a cause that would have
+cleared on retry (a stray name, a second link, a full concurrent-open
+quota, a `BUSY` graph) seals graphs a later `resume` would have finished.
+That cost is permanent and stated: the runbook requires ruling out the
+retryable causes first, and `wyctl` never suggests `force-clear` in
+`next_command`. Since C2 the two graph-scope unseal fallbacks in the commit
+authority also refuse a forced receipt, as defence in depth; a forced
+receipt is tenant-only today.
+
+A graph the force leaves `DEGRADED` has no production recovery. The graph
+seal refuses a graph that is not `ACTIVE` (`wyl_policy_store_seal_fact_graph`
+answers `WYRELOG_E_POLICY`), both restores select only sealed graphs, and
+graph reconciliation, the only path from `DEGRADED` to `ACTIVE`, runs only
+through `wyl_handle_reconcile_fact_graph`, which nothing calls (see the
+limits of the macOS tenant commit path). A follow-up issue for a recovery
+path is to be filed; its number is not known yet. The runbook escalates the
+case.
+
+Authorization and audit. The route is authorized by `wr.sys.admin`,
+checked at `__wr_default`, not by `wr.tenant.manage`: the force waives the
+terminal proof. It takes tenant scope, `expected_revision`, `confirmed`
+`"true"` and no bundle; anything else answers 400 before authorization. It
+runs under the same `FACT_RESTORE` policy write as `resume` and `abort`,
+with a 30-second drain. In a daemon built with `WYL_HAS_AUDIT`, a force the
+store committed emits one `restore_force_clear` lifecycle audit event per
+journal graph, with outcome `forced`, even when the request then answers
+with an error; a replay never emits one. The events are emitted after the
+policy write finishes, so they are not durable across a crash, and they
+are untested: the test binary builds `wyrelog/daemon/http.c` without
+`WYL_HAS_AUDIT`.
+
+Receipts. C1 adds the receipts column `terminal_proof`, `'proved'` or
+`'forced'`, `NOT NULL DEFAULT 'proved'`, whose `CHECK` and the open-time
+content check (`invalid_receipt_sql`) allow `'forced'` only for a committed
+tenant receipt. `migrate_offline_restore_receipt_graph_count` returns early
+for a table in the `terminal_proof` or the `graph_count` form and carries a
+legacy table to the `graph_count` form; then
+`migrate_offline_restore_receipt_terminal_proof` runs `ALTER TABLE ... ADD
+COLUMN` on a `graph_count`-form table, in the same schema savepoint. Every
+older row reads `proved`, which is true of them: each was written by an
+abort or a terminalize that proved its outcome. The migration is one-way:
+an older binary refuses the migrated table. It is the third such one-way
+migration of the offline restore tables, after the receipt `graph_count`
+and the terminal history `terminal_lifecycle_state`, and the second of the
+receipts table; going back means restoring a policy-store backup taken
+before the upgrade.
+
+On the wire the body is unchanged. The daemon reads whether a receipt was
+forced from the durable receipt alone (`set_restore_receipt_response` in
+`wyrelog/daemon/http.c`), never from the library's `*out_forced`, and adds
+`X-Wyrelog-Restore-Terminal-Proof: forced`, so the first answer and every
+replay from `force-clear`, `resume` or `status` carry the same body and
+header. A receipt replay, as for `resume`, does not compare
+`expected_revision`. The client maps a tenant-scope `status`, `resume` or
+`force-clear` answer that decodes as `COMMITTED` and carries the header to
+`WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED_FORCED`, appended to the enum;
+`wyctl` prints `COMMITTED_FORCED` with `next_command=-` and exit `0`. A
+graph-scope answer is never mapped. A client older than C5 reads a forced
+receipt as `COMMITTED`.
+
+Crash windows and lost answers. The only durable mutation is the store's
+one transaction, so the force has no partial durable state.
+
+| Window | State after it | What the next request does |
+|---|---|---|
+| Proof refused, crash before the store call | Nothing durable; runtimes may be closed (volatile) | The retry runs the proof again; the next boot sets admission from the durable state. |
+| Store transaction rolled back (any refusal) | Policy unchanged, journal at P | Retry; `resume` still works. |
+| Store committed, answer lost | Journal gone, receipt committed and forced, graphs sealed | A retried `force-clear`, `status` or `resume` answers 200 `committed` from the receipt with the header. The library reload answers `WYRELOG_E_NOT_FOUND`. |
+| Store committed, then the eviction or the decode fails | As above; `*out_forced` TRUE with an error | The daemon answers 200 from the receipt (`daemon-tenant-force/force-clear-lost-answer`, through the tenant-v8-force-after-terminalize checkpoint). |
+| A concurrent `resume` terminalized first | Receipt committed and proved | The `force-clear` retry answers 200 from the receipt with no header. In the daemon the policy write serializes the two; in the library the force's reload answers `WYRELOG_E_NOT_FOUND` with nothing forced (`force-refusals`). |
+| Crash between the store commit and the audit | Receipt forced, graphs sealed | The audit events are lost; a replay does not emit them. |
+
+Tests:
+
+- `tests/test-fact-offline-restore-journal-store.c`:
+  `receipt-terminal-proof-migration` (a `graph_count`-form store migrates,
+  older rows read `proved`, a legacy table is carried through
+  `graph_count` and then `terminal_proof` in one `create_schema`, and the
+  migrated SQL matches a fresh store's),
+  `receipt-terminal-proof-migration-rollback` and
+  `receipt-terminal-proof-check`; `tenant-published-force/*`: `unmoved`,
+  `degraded`, `sealed`, `foreign-provisioning`, `old-provisioning`,
+  `interloped-graph`, `successor-style` and `provisioning-phase` force with
+  the history above; `claim`, `graph-state`, `row-graph`, `missing-row`,
+  `other-journal` and `not-v8` refuse with `WYRELOG_E_POLICY` and `stale`
+  with `WYRELOG_E_BUSY`; `replay` answers `WYRELOG_E_NOT_FOUND` the second
+  time; `row-diverged` (the replacement row's phase moved off `verified`)
+  forces in the same connection, and the encrypted store reopens after
+  the force with the graph sealed and the receipt forced; `graph-restore`
+  as above.
+- `tests/test-fact-offline-backup-source.c`, macOS
+  (`macos/tenant/v8/recovery/force-*`, suite
+  `fact-offline-restore-macos-tenant-v8-recovery`): `force-substituted`
+  (also across a policy store and runtime restart, whose boot pass reports
+  both graphs sealed and refuses snapshots), `force-wal-left` (the
+  `.wal.checkpoint` keeps its bytes), `force-interloped`, `force-refusals`,
+  `force-gone`, `force-lost-answer`, `force-proved` and `force-busy`.
+- Linux library: `restore-unseal-recovery/tenant-published-force-substituted`
+  (suite `fact-offline-restore-unseal-recovery`) forces a restore whose
+  alpha main was replaced by a copy on a new inode. It has never run
+  locally; its result is known only from the ubuntu CI runner, where it
+  must report `ok`.
+- Daemon (`daemon-tenant-force/*`, suite
+  `fact-offline-restore-daemon-tenant-force`, Linux and macOS):
+  `force-clear` (malformed requests 400, `wr.tenant.manage` alone 403
+  `restore_denied`, a stale revision 409, the clear 200 with the header,
+  identical replays from `force-clear`, `resume` and `status`, `abort` 404,
+  both graphs `SEALED` with history `sealed`, status through the real
+  client `COMMITTED_FORCED`, and after a daemon restart status still
+  replays and snapshots are refused), `force-clear-proved` and
+  `force-clear-lost-answer`.
+- `tests/test-wyctl-basic.c`: `/wyctl/fact-restore-force-clear-forced`,
+  `-proved`, `-usage` and `-refused`, and
+  `/wyctl/fact-restore-status-forced` and `/wyctl/fact-restore-resume-forced`.
+
+The guard (`tests/test-darwin-restore-bind-wiring.py`) lists the force
+among the tenant dispatchers (E_TENANT_RESUME_FENCE) and pins its order
+(E_TENANT_FORCE_ORDER): one proof as `rc = <proof> (`, then
+`if (rc != WYRELOG_E_POLICY)` returning rc, then the lease, the bind, a
+reload before the first close, the close and drain loop, a reload after the
+last drain, and one store call.
+
+The comments in `tests/meson.build` record the times on one Apple M2 Max.
+Inside `fact-offline-restore-daemon-tenant-v8` the five daemon cases took
+48.8 seconds alone and 205.3 inside the full run, past the 150-second
+split rule, so the three force cases run in their own suite,
+`fact-offline-restore-daemon-tenant-force`: 33.7 seconds alone, and 104.8
+and 112.1 seconds inside two full runs (the C4 and the C5 trees; the
+`tests/meson.build` comment carries 104.8). CI runs it as part of the
+named secure-DuckDB step in `.github/workflows/ci-pr.yml` and
+`ci-main.yml`, and the main `fact-offline-backup-source` run excludes it;
+Linux is unmeasured.
+`fact-offline-restore-macos-tenant-v8-recovery`, with the eight force
+cases, holds 13 cases: 46.1 seconds alone and 127.4 inside the full run.
+The Linux case's addition to `fact-offline-restore-unseal-recovery` is not
+measured.
+
+What the guard and the tests do not cover, for the forced clear:
+
+- The settle step reads each graph's authority
+  (`wyl_policy_store_read_graph_authority`) and then reopens or evicts its
+  runtime. A library caller that skips the daemon's policy-write
+  serialization can seal the graph between the read and the reopen, and
+  the force then reopens a sealed graph's admission (E-3). The daemon's
+  graph seal acquires the same policy write as `force-clear`
+  (`graph_seal_handler`), so no daemon request reaches this window.
+- E_TENANT_FORCE_ORDER does not pin where the root writer lease is
+  released (critique N1).
+- A library `WYRELOG_E_BUSY` reaching the daemon's BUSY-to-CONFLICT reload
+  for `force-clear` is untested.
+- The library's lost-answer branch, where the store call failed, the
+  journal is gone and the receipt is forced, is untested.
+  `force-lost-answer` loses the commit in a way that leaves the reload
+  unreadable, so it covers only the fail-closed side: `WYRELOG_E_IO`,
+  `*out_forced` FALSE and both runtimes closed.
+- The audit emission is untested (above).
+- When the policy write's finish fails on the receipt replay exit, the
+  handler returns without setting a response. This predates #1594; it is a
+  follow-up.
+
 ### macOS tenant resume_one
 
 `wyl_fact_offline_restore_tenant_commit_resume_one` runs on macOS since #1303
@@ -2676,9 +2981,11 @@ comment, which carries 120.0.
 
 Current limits of the macOS tenant commit path:
 
-- Abort is barred after COMMIT, and no request clears a tenant journal that
-  cannot finish, such as a v8 journal whose proof keeps refusing (#1594). The
-  restore runbook documents the retry path and escalation.
+- Abort is barred after COMMIT. A v8 journal whose proof keeps refusing is
+  finished only by the forced clear, which seals its graphs permanently
+  (#1594, see "macOS tenant forced clear"); a journal before v8 that cannot
+  finish has no such request. The restore runbook documents the retry path,
+  the forced clear and escalation.
 - A graph re-provisioned under another operation with valid evidence between
   the bind and admission is refused only by the store decide's pin of the bound
   operation (`p.op_uuid=?8 AND p.phase='active'`, in the tenant admission's
@@ -2985,8 +3292,8 @@ the handler answers 403 (`POLICY`) with the receipt committed and the runtime
 closed, and a retry answers 200 from the receipt. The restore handler never
 reopens that runtime, after this tail failure or after a promotion whose
 response was lost (`IO`, then 200 from the receipt): it stays closed until
-boot opens the graph through the `ACTIVE` evidence or refuses it, unless
-another path, such as an operator unseal, opens it first. No test seam
+boot opens the graph through the `ACTIVE` evidence or refuses it; no daemon
+request or `wyctl` command unseals a graph (#1594). No test seam
 reaches that tail failure through the handler, so this is accepted on
 reasoning. Since #1303 U5-16 commit admission produces that journal through
 the daemon, and `daemon-macos-commit/*` drives the whole path over HTTP,
@@ -3178,7 +3485,7 @@ recovery-eligible keeps the store's answer,
 `BUSY`. This changes the Linux behaviour as well (Windows restore entry
 points refuse before any tail; the shared code is ungated, so a future
 Windows tail inherits the rule): before it, a restore tail unsealed a
-sealed graph durably, the operator's unseal without the operator's write
+sealed graph durably, the equivalent of a graph unseal without its write
 lease, and answered `BUSY` for a degraded, provisioning or unsealed legacy
 graph. On Linux the published proof's receipt branch has no
 authority check, so a replay of the `FINALIZED` journal after a later seal
@@ -3215,8 +3522,9 @@ refusal; `tests/test-fact-offline-backup-source.c` pins both tails
 A published tenant restore terminalizes over operator lifecycle movement
 (#1569). Between the publication and the terminal receipt each restored
 graph is `ACTIVE` at D+1 with reconciliation R, where D and R are its
-replacement's generations; an operator may seal and unseal it, and a
-direct caller may degrade it. Both the v8 proof and the terminalize
+replacement's generations; an operator may seal it, and a direct caller
+may unseal it (`wyl_handle_unseal_fact_graph`, which no request calls) or
+degrade it. Both the v8 proof and the terminalize
 accept a graph only while its own `ACTIVE`, attempt-0 replacement
 provisioning row still backs it, the predecessor's row is gone, the
 tenant is exactly as published, and the graph's state is one some
@@ -3278,7 +3586,9 @@ could happen even after the seal returned. S2 now closes admission with
 entry `CLOSED` when the runtime holds none, and refresh never overrides an
 existing entry's admission, so the late refresh answers `BUSY`. S5 evicts
 the minted entry like any other, which leaves it `CLOSED` and `EVICTED` and
-out of status listings; an operator unseal rebuilds and reopens it. If the
+out of status listings; a graph unseal through the handle
+(`wyl_handle_unseal_fact_graph`, which no request calls) rebuilds and
+reopens it. If the
 durable write is known not to have committed, the compensation reopens the
 minted entry, `OPEN` and `EMPTY`, which is what a later refresh would have
 minted; a graph refused at S4, such as one still provisioning, is left that

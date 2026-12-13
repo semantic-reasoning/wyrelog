@@ -119,7 +119,7 @@ replays its proved receipt, with no header.
 | `200 committed`, `publication_eligible: false` | Cleared: the header is present if the proof was forced, absent if it passed; a retry, `resume` or `status` replays the receipt |
 | `400 restore_invalid_request` | Graph scope, `confirmed` not `true`, no revision, or a bundle or digest named |
 | `401` / `403 restore_denied` | No valid session, or no `wr.sys.admin` |
-| `403 restore_refused` | Not a published tenant COMMIT, or the policy store refused the force (a claim left, another restore journal for the tenant, replacement rows or a graph state it cannot seal) |
+| `403 restore_refused` | Not a published tenant COMMIT, the fact root could not be bound, or the policy store refused the force (a claim left, another restore journal for the tenant, a journal graph without exactly one replacement row, or a graph whose lifecycle state and sealed flag are not active and unsealed, sealed and sealed, or degraded and unsealed). A graph another operation has taken over is skipped, not refused |
 | `404 restore_not_found` | No journal and no committed receipt for the UUID, tenant and scope; or the terminal proof answered not found with the journal still live, so read `status` |
 | `409 restore_conflict` / `restore_in_progress` | Stale revision / a graph still busy or the restore moved during the request |
 | `409 restore_cancelled` | The terminal proof was cancelled; nothing was forced |
