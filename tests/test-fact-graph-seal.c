@@ -1463,6 +1463,59 @@ test_reconcile_degraded_rebuilds_before_reopening (void)
   remove_tree (root);
 }
 
+/* A handle without a root writer lease is refused POLICY before the replay
+ * coordinator is taken. */
+static void
+test_restore_reconcile_handle_without_root_lease (void)
+{
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *root = wyl_test_make_secure_fact_root
+        ("wyl-restore-reconcile-no-lease-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_autofree gchar *policy_path = g_build_filename (root, "policy.sqlite",
+          NULL);
+  {
+    g_autoptr (wyl_policy_store_t) policy = NULL;
+    g_assert_cmpint (wyl_policy_store_open (policy_path, &policy), ==,
+        WYRELOG_E_OK);
+    g_assert_cmpint (wyl_policy_store_create_schema (policy), ==,
+        WYRELOG_E_OK);
+  }
+  g_autoptr (WylHandle) handle = NULL;
+  WylHandleOpenOptions options = {.policy_store_path = policy_path };
+  g_assert_cmpint (wyl_handle_open_with_options (&options, &handle), ==,
+      WYRELOG_E_OK);
+  g_autoptr (WylServiceAuthWriteLease) lease = NULL;
+  g_assert_cmpint (wyl_service_auth_authority_acquire_write
+        (wyl_handle_get_service_auth_authority (handle), handle, NULL,
+      &lease), ==, WYRELOG_E_OK);
+  PublicationLockTrace trace = { 0 };
+  g_mutex_init (&trace.mutex);
+  trace.events = g_array_new (FALSE, FALSE,
+          sizeof (WylFactPublicationLockEvent));
+  wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a", .graph_id = "orders",
+  };
+  WylFactGraphReconcileForRestoreOutcome outcome = { 0 };
+  wyl_fact_publication_lock_event_set_hook (publication_lock_trace_event,
+      &trace);
+  wyrelog_error_t rc = wyl_handle_reconcile_fact_graph_for_restore (handle,
+          lease, &info, G_TIME_SPAN_SECOND, &outcome);
+  wyl_fact_publication_lock_event_set_hook (NULL, NULL);
+  g_assert_cmpint (wyl_service_auth_write_lease_release_terminal (&lease),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
+  g_assert_false (outcome.durable_applied);
+  g_assert_cmpint (outcome.store_rc, ==, WYRELOG_E_OK);
+  g_assert_cmpint (outcome.store_result, ==,
+      WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION);
+  g_assert_cmpuint (trace.events->len, ==, 0);
+  g_array_free (trace.events, TRUE);
+  g_mutex_clear (&trace.mutex);
+  g_clear_object (&handle);
+  remove_tree (root);
+}
+
 typedef struct
 {
   GMutex mutex;
@@ -4044,6 +4097,9 @@ main (int argc, char **argv)
       test_unseal_rebuilds_before_reopening);
   g_test_add_func ("/fact-graph-seal/reconcile-degraded-rebuilds-before-reopening",
       test_reconcile_degraded_rebuilds_before_reopening);
+  g_test_add_func
+    ("/fact-graph-seal/restore-reconcile-handle-without-root-lease",
+      test_restore_reconcile_handle_without_root_lease);
   g_test_add_func ("/fact-graph-seal/concurrent-unseal-converges",
       test_concurrent_unseal_converges_after_loser_abort);
   g_test_add_func ("/fact-graph-seal/publication-blocks-external-open",

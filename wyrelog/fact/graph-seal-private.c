@@ -2,11 +2,13 @@
 #include "graph-seal-private.h"
 
 #include <string.h>
+#include <glib/gstdio.h>
 
 #include "replay-private.h"
 #include "../wyl-handle-private.h"
 #include "graph-artifact-namespace-private.h"
 #include "graph-locator-private.h"
+#include "store-open-private.h"
 
 G_GNUC_INTERNAL wyrelog_error_t
 wyl_fact_artifact_namespace_open_provisioned_pair_internal
@@ -863,6 +865,344 @@ finish:
   wyl_fact_artifact_namespace_free (artifact_namespace);
   wyl_fact_graph_key_clear (&key);
   return rc;
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+#define RESTORE_RECONCILE_WAL_NAMES 3
+
+/* Which WAL-family names the held directory has, one flag per name.  This
+ * is the TERMINAL re-proof's tenant_v8_wal_present, re-implemented here
+ * because a guard pins that file.  A name the directory reports absent
+ * (NOT_FOUND) is absent and one it opens is present; any other answer,
+ * such as POLICY for a name that is not a plain private file, is returned
+ * as itself. */
+static wyrelog_error_t
+restore_reconcile_wal_scan (WylFactGraphDirectory *directory,
+    gboolean present[RESTORE_RECONCILE_WAL_NAMES])
+{
+  static const gchar *const wal_names[RESTORE_RECONCILE_WAL_NAMES] = {
+    "facts.duckdb.wal", "facts.duckdb.wal.checkpoint",
+    "facts.duckdb.wal.recovery",
+  };
+  for (guint i = 0; i < RESTORE_RECONCILE_WAL_NAMES; i++) {
+    gint fd = -1;
+    wyrelog_error_t rc = wyl_fact_graph_directory_open_file (directory,
+            wal_names[i], FALSE, &fd);
+    if (fd >= 0)
+      g_close (fd, NULL);
+    present[i] = rc == WYRELOG_E_OK;
+    if (rc != WYRELOG_E_OK && rc != WYRELOG_E_NOT_FOUND)
+      return rc;
+  }
+  return WYRELOG_E_OK;
+}
+
+/* Whether any WAL-family name is present, as restore_reconcile_wal_scan
+ * reads them. */
+static wyrelog_error_t
+restore_reconcile_wal_present (WylFactGraphDirectory *directory,
+    gboolean *out_present)
+{
+  gboolean present[RESTORE_RECONCILE_WAL_NAMES] = { FALSE };
+  wyrelog_error_t rc = restore_reconcile_wal_scan (directory, present);
+  *out_present = FALSE;
+  for (guint i = 0; i < RESTORE_RECONCILE_WAL_NAMES; i++)
+    *out_present = *out_present || present[i];
+  return rc;
+}
+
+/* After a writable open was attempted: a name present before that is gone
+ * now means DuckDB folded it, and the main changed whatever rc says.  A
+ * scan that fails cannot tell, so the outcome is unknown.  Answers the
+ * scan's rc, and *out_remaining whether any name is still present. */
+static wyrelog_error_t
+restore_reconcile_absorb_rescan (WylFactGraphDirectory *directory,
+    const gboolean before[RESTORE_RECONCILE_WAL_NAMES],
+    gboolean *out_remaining,
+    WylFactGraphReconcileForRestoreOutcome *outcome)
+{
+  gboolean after[RESTORE_RECONCILE_WAL_NAMES] = { FALSE };
+  wyrelog_error_t rc = restore_reconcile_wal_scan (directory, after);
+  *out_remaining = FALSE;
+  if (rc != WYRELOG_E_OK) {
+    outcome->outcome_unknown = TRUE;
+    return rc;
+  }
+  for (guint i = 0; i < RESTORE_RECONCILE_WAL_NAMES; i++) {
+    if (before[i] && !after[i])
+      outcome->durable_applied = TRUE;
+    *out_remaining = *out_remaining || after[i];
+  }
+  return WYRELOG_E_OK;
+}
+
+/* The main, opened read-only so nothing is created; absent is POLICY. */
+static wyrelog_error_t
+restore_reconcile_main_present (WylFactGraphDirectory *directory)
+{
+  gint fd = -1;
+  wyrelog_error_t rc = wyl_fact_graph_directory_open_file (directory,
+          "facts.duckdb", FALSE, &fd);
+  if (fd >= 0)
+    g_close (fd, NULL);
+  return rc == WYRELOG_E_NOT_FOUND ? WYRELOG_E_POLICY : rc;
+}
+
+/* DEGRADED: validate with the artifact lease, check the WAL-family names
+ * again once the validation closed, then the one store transaction. */
+static wyrelog_error_t
+restore_reconcile_degraded (wyl_policy_store_t *policy,
+    const gchar *fact_root, WylFactRootWriterLease *root_lease,
+    const wyl_policy_fact_graph_info_t *graph_info,
+    WylFactGraphDirectory *directory, guint64 lifecycle_generation,
+    guint64 reconciliation_generation,
+    WylFactGraphReconcileForRestoreOutcome *outcome)
+{
+  WylFactArtifactNamespace *artifact_namespace = NULL;
+  WylFactArtifactMutationLease *artifact_lease = NULL;
+  wyl_policy_fact_graph_info_t current = { 0 };
+  gboolean present = FALSE;
+  wyrelog_error_t rc = acquire_graph_artifact_lease (policy, fact_root,
+          graph_info, &artifact_namespace, &artifact_lease);
+  if (rc == WYRELOG_E_OK && artifact_lease == NULL)
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = read_unsealed_graph_info (policy, graph_info->tenant_id,
+            graph_info->graph_id, &current);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_replay_validate_graph_with_artifact_lease (policy,
+            fact_root, &current, artifact_namespace, artifact_lease);
+  clear_unseal_graph_info (&current);
+  if (rc == WYRELOG_E_OK) {
+    outcome->validated = TRUE;
+    rc = seal_step_fault
+          (WYL_FACT_GRAPH_SEAL_PHASE_RESTORE_RECONCILE_VALIDATED);
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = restore_reconcile_wal_present (directory, &present);
+  if (rc == WYRELOG_E_OK && present)
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_verify (root_lease);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_mutation_lease_revalidate (artifact_lease);
+  if (rc == WYRELOG_E_OK) {
+    WylPolicyAuthorityMutationResult result =
+        WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION;
+    rc = wyl_policy_store_reconcile_fact_graph_sealed (policy,
+            graph_info->tenant_id, graph_info->graph_id, lifecycle_generation,
+            reconciliation_generation, &result);
+    outcome->store_rc = rc;
+    outcome->store_result = result;
+    if (rc != WYRELOG_E_OK)
+      outcome->outcome_unknown = rc != WYRELOG_E_CONFLICT
+          && rc != WYRELOG_E_POLICY && rc != WYRELOG_E_BUSY;
+    else if (result == WYL_POLICY_AUTHORITY_MUTATION_APPLIED)
+      outcome->durable_applied = TRUE;
+    else if (result == WYL_POLICY_AUTHORITY_MUTATION_STALE)
+      rc = WYRELOG_E_BUSY;
+    else if (result == WYL_POLICY_AUTHORITY_MUTATION_NOT_FOUND)
+      rc = WYRELOG_E_NOT_FOUND;
+    else if (result != WYL_POLICY_AUTHORITY_MUTATION_UNCHANGED_REPLAY)
+      rc = WYRELOG_E_POLICY;
+  }
+  wyl_fact_artifact_mutation_lease_free (artifact_lease);
+  wyl_fact_artifact_namespace_free (artifact_namespace);
+  return rc;
+}
+
+/* SEALED with a WAL-family name: a writable open without provisioning
+ * recovery and a clean close let DuckDB fold the WAL into the main, as the
+ * v8 absorb does; a name that survives is POLICY. */
+static wyrelog_error_t
+restore_reconcile_absorb (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactRootWriterLease *root_lease,
+    const wyl_policy_fact_graph_info_t *graph_info,
+    WylFactGraphDirectory *directory,
+    WylFactGraphReconcileForRestoreOutcome *outcome)
+{
+#ifndef WYL_HAS_SECURE_DUCKDB_BRIDGE
+  /* Only the secure bridge opens a provisioned graph. */
+  (void) policy;
+  (void) fact_root;
+  (void) root_lease;
+  (void) graph_info;
+  (void) directory;
+  (void) outcome;
+  return WYRELOG_E_POLICY;
+#else
+  wyl_fact_store_t *store = NULL;
+  gboolean before[RESTORE_RECONCILE_WAL_NAMES] = { FALSE };
+  gboolean remaining = FALSE;
+  /* As before the DEGRADED store transaction: the root is still ours. */
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_verify (root_lease);
+  if (rc == WYRELOG_E_OK)
+    rc = restore_reconcile_wal_scan (directory, before);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  rc = wyl_fact_store_open_provisioned_graph_no_recovery (policy, fact_root,
+          graph_info->tenant_id, graph_info->graph_id, TRUE, &store);
+  if (rc != WYRELOG_E_OK) {
+    /* A failed open may still have folded a name before it failed. */
+    (void) restore_reconcile_absorb_rescan (directory, before, &remaining,
+        outcome);
+    return rc;
+  }
+  rc = wyl_fact_store_close_final (store);
+  if (rc == WYRELOG_E_OK)
+    rc = seal_step_fault (WYL_FACT_GRAPH_SEAL_PHASE_RESTORE_RECONCILE_CLOSED);
+  if (rc != WYRELOG_E_OK) {
+    outcome->outcome_unknown = TRUE;
+    return rc;
+  }
+  rc = restore_reconcile_absorb_rescan (directory, before, &remaining,
+          outcome);
+  if (rc == WYRELOG_E_OK && remaining)
+    rc = WYRELOG_E_POLICY;
+  /* A clean fold rewrote the main's bytes: durable, whatever follows. */
+  if (rc == WYRELOG_E_OK) {
+    outcome->absorbed = TRUE;
+    outcome->durable_applied = TRUE;
+  }
+  return rc;
+#endif
+}
+#endif
+
+wyrelog_error_t
+wyl_fact_graph_reconcile_for_restore
+  (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactRootWriterLease *root_lease,
+    const wyl_policy_fact_graph_info_t *graph_info,
+    WylFactGraphRuntimeManager *manager, gint64 drain_timeout_us,
+    WylFactGraphReconcileForRestoreOutcome *out_outcome)
+{
+  WylFactGraphReconcileForRestoreOutcome scratch = { 0 };
+  WylFactGraphReconcileForRestoreOutcome *outcome =
+      out_outcome != NULL ? out_outcome : &scratch;
+  memset (outcome, 0, sizeof *outcome);
+  outcome->store_result = WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION;
+  if (policy == NULL || fact_root == NULL || root_lease == NULL
+      || graph_info == NULL || manager == NULL
+      || graph_info->tenant_id == NULL || graph_info->graph_id == NULL)
+    return WYRELOG_E_INVALID;
+#if !defined(__linux__) && !defined(__APPLE__)
+  (void) drain_timeout_us;
+  return WYRELOG_E_POLICY;
+#else
+  /* Steps 1-3 read only: a refusal here leaves even the runtime as is. */
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_verify (root_lease);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  rc = wyl_policy_store_read_graph_authority (policy, graph_info->tenant_id,
+          graph_info->graph_id, &authority);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  WylPolicyGraphLifecycleState state = authority->lifecycle_state;
+  guint64 lifecycle_generation = authority->lifecycle_generation;
+  guint64 reconciliation_generation = authority->reconciliation_generation;
+  gboolean identity = authority->has_store_identity;
+  wyl_policy_graph_authority_record_free (authority);
+  rc = wyl_policy_store_reconcile_fact_graph_sealed_admit (policy,
+          graph_info->tenant_id, graph_info->graph_id);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  if ((state != WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED
+      && state != WYL_POLICY_GRAPH_LIFECYCLE_SEALED) || !identity)
+    return WYRELOG_E_POLICY;
+
+  WylFactGraphKey key = { 0 };
+  rc = wyl_fact_graph_key_init (&key, graph_info->tenant_id,
+          graph_info->graph_id);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+
+  /* Step 4: closed, drained and quiesced, so neither a runtime build nor a
+   * restore can reach the files until the token is released. */
+  WylFactGraphAdmission previous = WYL_FACT_GRAPH_ADMISSION_CLOSED;
+  rc = wyl_fact_graph_runtime_manager_close_admission_with_previous (manager,
+          &key, &previous, NULL);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    rc = wyl_fact_graph_runtime_manager_close_admission_or_mint (manager,
+            &key, NULL);
+  gboolean closed = rc == WYRELOG_E_OK;
+  if (rc == WYRELOG_E_OK) {
+    WylFactGraphRuntimeStatus drained = { 0 };
+    rc = wyl_fact_graph_runtime_manager_drain (manager, &key,
+            drain_timeout_us, &drained);
+    wyl_fact_graph_runtime_status_clear (&drained);
+  }
+  /* The drain waited already: a graph not quiescent now is BUSY. */
+  WylFactGraphQuiescenceToken *token = NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_runtime_manager_quiesce (manager, &key, 0, &token);
+  if (rc == WYRELOG_E_OK)
+    rc = seal_step_fault (WYL_FACT_GRAPH_SEAL_PHASE_RESTORE_RECONCILE_QUIESCED);
+  if (rc == WYRELOG_E_OK) {
+    WylPolicyGraphAuthorityRecord *held = NULL;
+    rc = wyl_policy_store_read_graph_authority (policy,
+            graph_info->tenant_id, graph_info->graph_id, &held);
+    if (rc == WYRELOG_E_OK && (held->lifecycle_state != state
+        || held->lifecycle_generation != lifecycle_generation
+        || held->reconciliation_generation != reconciliation_generation))
+      rc = WYRELOG_E_BUSY;
+    wyl_policy_graph_authority_record_free (held);
+  }
+
+  /* Step 5, then 6 or 7. */
+  WylFactGraphDirectory directory = WYL_FACT_GRAPH_DIRECTORY_INIT;
+  gboolean present = FALSE;
+  if (rc == WYRELOG_E_OK) {
+    rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
+            graph_info->tenant_id, graph_info->graph_id, FALSE, &directory);
+    if (rc == WYRELOG_E_NOT_FOUND)
+      rc = WYRELOG_E_POLICY;
+  }
+  if (rc == WYRELOG_E_OK)
+    rc = restore_reconcile_main_present (&directory);
+  if (rc == WYRELOG_E_OK)
+    rc = restore_reconcile_wal_present (&directory, &present);
+  if (rc == WYRELOG_E_OK && state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED)
+    rc = present ? WYRELOG_E_POLICY
+        : restore_reconcile_degraded (policy, fact_root, root_lease,
+            graph_info, &directory, lifecycle_generation,
+            reconciliation_generation, outcome);
+  else if (rc == WYRELOG_E_OK && present)
+    rc = restore_reconcile_absorb (policy, fact_root, root_lease, graph_info,
+            &directory, outcome);
+  wyl_fact_graph_directory_clear (&directory);
+  /* CONFLICT means a pending restore and nothing else: from the store only,
+   * never from the validation or the absorb. */
+  if (rc == WYRELOG_E_CONFLICT && outcome->store_rc != WYRELOG_E_CONFLICT)
+    rc = WYRELOG_E_POLICY;
+
+  /* Step 8.  evict_closed refuses while any quiescence is held, ours too,
+   * so the token goes first; the admission stays CLOSED across, since the
+   * token restores the CLOSED it found.  A refusal hands back an OPEN
+   * admission only to a graph still DEGRADED for certain. */
+  g_clear_pointer (&token, wyl_fact_graph_quiescence_token_release);
+  if (closed && rc == WYRELOG_E_OK) {
+    gboolean evicted = FALSE;
+    wyrelog_error_t evict_rc = wyl_fact_graph_runtime_manager_evict_closed
+          (manager, &key, &evicted);
+    if (evict_rc == WYRELOG_E_INVALID
+        && wyl_fact_graph_runtime_manager_close_admission (manager, &key)
+        == WYRELOG_E_OK)
+      evict_rc = wyl_fact_graph_runtime_manager_evict_closed (manager, &key,
+              &evicted);
+    outcome->engine_evicted = evict_rc == WYRELOG_E_OK && evicted;
+    if (evict_rc != WYRELOG_E_OK && evict_rc != WYRELOG_E_BUSY
+        && evict_rc != WYRELOG_E_NOT_FOUND)
+      rc = evict_rc;
+  } else if (closed && previous == WYL_FACT_GRAPH_ADMISSION_OPEN
+      && state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED
+      && !outcome->durable_applied && !outcome->outcome_unknown) {
+    (void) wyl_fact_graph_runtime_manager_open_admission (manager, &key);
+  }
+  wyl_fact_graph_key_clear (&key);
+  return rc;
+#endif
 }
 
 wyrelog_error_t

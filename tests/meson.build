@@ -3049,6 +3049,30 @@ if get_option('enable_fact_store').allowed()
     )
   endif
 
+  # The recovery of a forced graph for restore (#1619).  Its cases need a
+  # provisioned graph, so they live apart from fact-graph-seal, whose case
+  # count and Windows ceiling are measured; only the handle's no-root-lease
+  # refusal, which needs no bridge, stays there.
+  if get_option('enable_secure_duckdb_bridge').enabled() and host_machine.system() != 'windows'
+    test_fact_graph_restore_reconcile = executable(
+      'test-fact-graph-restore-reconcile',
+      'test-fact-graph-restore-reconcile.c',
+      'fact-test-support.c',
+      c_args : ['-DWYL_HAS_FACT_STORE', '-DWYL_HAS_SECURE_DUCKDB_BRIDGE',
+        '-DWYL_TEST_HANDLE_SEAMS'] + fact_test_support_c_args,
+      include_directories : include_directories('../wyrelog'),
+      dependencies : [wyrelog_handle_test_seams_dep, duckdb_dep, sqlite_dep]
+          + fact_test_support_deps,
+    )
+    # 24 cases ran 34.88 s and 33.79 s alone on macOS (build-1303, about
+    # 1.4 s a case); loaded full runs have taken two to three times a
+    # suite's own cost, so 150 s keeps room above 105 s.  Recount before
+    # raising it.
+    test('fact-graph-restore-reconcile', test_fact_graph_restore_reconcile,
+      timeout : 150,
+    )
+  endif
+
   test_fact_compound = executable('test-fact-compound',
     'test-fact-compound.c',
     c_args : [

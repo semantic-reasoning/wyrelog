@@ -363,6 +363,16 @@ jobs:
             fact-seal-unseal-coordination \
             --print-errorlogs
 
+      # The recovery of a forced graph for restore (#1619) needs a
+      # provisioned graph, so only a secure-bridge build registers it.
+      - name: Test forced graph recovery for restore with secure DuckDB
+        run: |
+          meson compile -C build-secure-duckdb -j 3 \
+            test-fact-graph-restore-reconcile
+          meson test -C build-secure-duckdb --no-rebuild \
+            fact-graph-restore-reconcile \
+            --print-errorlogs
+
       # Offline restore exists only in secure-bridge builds, so this is the
       # one place CI can see it.  Its artifact-observation race (#1348) went
       # unnoticed because no job ran it.  fact-offline-backup-source runs for
