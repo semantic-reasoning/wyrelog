@@ -486,6 +486,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/daemon-macos-tenant-commit',
             '-x', '/fact-offline-backup-source/daemon-tenant-v8',
             '-x', '/fact-offline-backup-source/daemon-tenant-force',
+            '-x', '/fact-offline-backup-source/daemon-tenant-force-busy-raced',
             '-x', '/fact-offline-backup-source/macos/tenant'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
@@ -579,6 +580,19 @@ if get_option('enable_fact_store').allowed() and \
   test('fact-offline-restore-daemon-tenant-force',
     test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/daemon-tenant-force'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # The forced clear's BUSY and its raced store answer (#1619), on Linux
+  # and macOS: one HTTP case, the same walk to a refused v8 terminal proof,
+  # then a force-clear the library answers BUSY and a direct clear whose
+  # store call finds the record already forced.  9.5 to 9.7 seconds alone
+  # on one Apple M2 Max.  Linux is unmeasured; CI runs it as a named step
+  # (ci-pr.yml and ci-main.yml) and the main run above excludes it.
+  test('fact-offline-restore-daemon-tenant-force-busy-raced',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/daemon-tenant-force-busy-raced'],
     protocol : 'tap',
     timeout : 300,
   )
