@@ -129,7 +129,8 @@ In a daemon built with audit, a forced clear the store committed also emits
 one `restore_force_clear` audit event per graph, with the operation UUID and
 the outcome `forced`, even if the request then answers with an error. It is
 emitted only by the request that forced the clear, not by a replay.
-`wyctl` has no command for this route yet.
+`wyctl fact restore force-clear` sends this request and reports a forced
+receipt's state as `COMMITTED_FORCED`.
 
 ## `wyctl` workflow
 
@@ -186,10 +187,12 @@ answers `committed`, with `publication_eligible: true`, and needs another
 `resume`: for the live journal `wyctl` prints `next_command` as `resume` at the
 journal revision and exits `8`, and for the receipt (and any graph restore,
 whose `COMMITTED` is final) it prints `next_command=-` and exits `0`. A
-`resume` refused again with `403 restore_refused` exits `4`; the runbook's
-escalation applies. A `resume` of a finished operation answers `200`
-and replays its receipt. Once commit has been decided, `abort --confirm` is
-refused with `403 restore_refused` and `resume` is the only forward action.
+`resume` refused again with `403 restore_refused` exits `4`: rule out the
+retryable causes the runbook lists, and only then use its forced clear
+(`wyctl fact restore force-clear`). A `resume` of a finished operation
+answers `200` and replays its receipt. Once commit has been decided,
+`abort --confirm` is refused with `403 restore_refused` and `resume` is the
+only forward action.
 Some macOS requests block the daemon's HTTP loop for a long time: a fresh graph
 `resume` takes about 22 s per GiB of restored main; a tenant `commit` hashes
 every stage once per graph plus once and replays each graph (1.04 s for two

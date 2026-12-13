@@ -81,7 +81,7 @@ wyctl --daemon-url "$DAEMON_URL" fact restore commit \
   --guard-loc-class "$GUARD_LOC_CLASS" --guard-risk "$GUARD_RISK"
 ```
 
-The revision values above illustrate the sequence. Always use the revision returned by the preceding command. A successful commit publishes the selected restore and automatically completes the normal lifecycle handoff, including unseal and replay. Do not manually unseal a successfully committed restore, with one exception: a graph you seal after commit and before `resume` has finished is left sealed. The restore keeps your seal, terminalizes over it and records the graph as `sealed` in its terminal history; unseal that graph when you are ready (#1569).
+The revision values above illustrate the sequence. Always use the revision returned by the preceding command. A successful commit publishes the selected restore and automatically completes the normal lifecycle handoff, including unseal and replay. Do not manually unseal a successfully committed restore. A graph you seal after commit and before `resume` has finished is left sealed: the restore keeps your seal, terminalizes over it and records the graph as `sealed` in its terminal history (#1569). A graph seal is permanent; no daemon request or `wyctl` command unseals a graph.
 
 ## Graph restore
 
@@ -197,8 +197,11 @@ graph. A tenant seal is refused as busy for the same window, until
 
 A graph you seal after promotion stays sealed: `resume`
 finishes over it without unsealing it, records it as `sealed` in the
-terminal history, and leaves its runtime closed until you unseal it or the
-daemon restarts. Unseal it when you are ready (#1569).
+terminal history, and leaves its runtime closed (#1569). Sealing a graph is
+permanent: no daemon request or `wyctl` command unseals a graph, and
+`wyctl tenant unseal` does not clear a graph's seal
+([operator runbook](operator-runbook.md)). The way back for its data is a
+new restore.
 
 A tenant `resume` runs one step of the restore per request and answers
 `COMMITTING` with the journal's revision, which a companion step leaves
@@ -211,10 +214,11 @@ not finished; run `resume` again. For the live tenant journal `wyctl` prints
 exits `8` (in progress). For the terminal receipt it prints `next_command=-`
 and exits `0`. A graph restore's `COMMITTED` answer is final even with
 `publication_eligible: true`, so it keeps `next_command=-` and exit `0`. If
-that `resume` is refused again with `403 restore_refused` (a persistent v8
-refusal, #1594), the command exits `4`: do not loop on it; the escalation
-below applies. A `resume` of an operation that has already finished answers
-`200` and replays its terminal receipt.
+that `resume` is refused again with `403 restore_refused`, the command
+exits `4`: do not loop on it. Rule out the retryable causes below first;
+only a refusal that persists without them calls for a
+[forced clear](#forced-clear). A `resume` of an operation that has already
+finished answers `200` and replays its terminal receipt.
 
 ### macOS tenant restores after COMMIT
 
@@ -246,9 +250,9 @@ at an older revision, and there only `resume` goes forward. After a `500`,
 status reports `PREPARED`, with the same choice, or `COMMITTING` if the COMMIT
 decision became durable before the failure.
 
-After COMMIT, abort is refused and no forced clear exists for a tenant
-restore ([#1594](https://github.com/semantic-reasoning/wyrelog/issues/1594)),
-so a file removed by mistake can leave the restore unable to finish. While
+After COMMIT, abort is refused, and a [forced clear](#forced-clear) applies
+only once the restore is promoted, so a file removed by mistake before then
+can leave the restore unable to finish. While
 status reports `COMMITTING`, the restore has not been promoted: do not move,
 rename or remove any file in a graph directory or the tenant's directory.
 The old main at its rollback name, among others, is required by a later
@@ -282,7 +286,8 @@ causes clear on retry once they are gone:
   (`docs/operator-runbook.md`, "Tenant Resource Quotas"). The fold also refuses
   a graph that is DEGRADED in policy, and no daemon request returns a graph
   from DEGRADED to ACTIVE; if the quota is not full, treat the refusal as one
-  that persists (below).
+  that persists (below). A forced clear then finishes the restore but leaves
+  that graph DEGRADED; see [Forced clear](#forced-clear).
 
 Never move or delete `facts.duckdb` or a WAL-family file
 (`facts.duckdb.wal`, `facts.duckdb.wal.checkpoint` or
@@ -291,8 +296,8 @@ hold committed rows, and they are lost silently once the file is gone and
 the proof passes. A refusal that persists when none of these causes is
 present, such as a substituted or cloned main file, a volume migration or
 snapshot rollback, or a replacement that diverged from its record, does not
-clear on retry. Record the UUID, the revision and the `failure_code`, and
-escalate (#1594).
+clear on retry. Record the UUID, the revision and the `failure_code`; the way
+forward is a [forced clear](#forced-clear).
 
 The `resume` that retries a refused terminal proof and finishes the restore
 answers `200` with the terminal receipt: `COMMITTED` with
@@ -300,8 +305,9 @@ answers `200` with the terminal receipt: `COMMITTED` with
 the completion test above. If the proof refused again, status still reports
 `COMMITTED` with `publication_eligible: true`, and a `404` came from the proof.
 If that `404` persists, record the UUID, the revision and the `failure_code`,
-and escalate (#1594); never recreate, move or remove `facts.duckdb` or a
-WAL-family file.
+and escalate; a forced clear does not help, because it answers the proof's
+`404` as is and forces only a refusal. Never recreate, move or remove
+`facts.duckdb` or a WAL-family file.
 
 If a mutation response is lost, malformed or mismatched, keep the original UUID and inspect status before retrying. Never create a new UUID for an uncertain operation. If BEGIN may not have reached the daemon, run status with `--retry-begin` and the original bundle tuple. The CLI offers a retry `begin` only when status returns `failure_code=restore_not_found`; an `UNKNOWN` state by itself is not sufficient:
 
@@ -315,6 +321,61 @@ wyctl --daemon-url "$DAEMON_URL" fact restore status \
 ```
 
 Only this unknown-BEGIN recovery uses `--retry-begin`. It retains the original UUID, destination, bundle and digest. Follow the returned state; do not run a fresh begin with a different tuple.
+
+### Forced clear
+
+`force-clear` finishes a promoted tenant restore whose terminal proof keeps
+refusing: status reports `COMMITTED` with `publication_eligible: true` and
+each `resume` answers `403 restore_refused`. It seals graphs, and a sealed
+graph stays sealed: no daemon request or `wyctl` command unseals a graph,
+and `wyctl tenant unseal` does not clear a graph's seal. Use it only after
+ruling out
+every retryable cause in [macOS tenant restores after
+COMMIT](#macos-tenant-restores-after-commit): a busy graph (`409`), a full
+concurrent-open quota, and the other refusals listed there that clear once
+their cause is gone. Forcing past one of those seals graphs a later `resume`
+would have finished. `wyctl` never suggests it in `next_command`.
+
+It needs the `wr.sys.admin` permission in `__wr_default`, which is checked
+there; `wr.tenant.manage` alone answers `403`. It takes tenant scope, the
+UUID, the revision status reports and `--confirm`, and no bundle:
+
+```sh
+wyctl --daemon-url "$DAEMON_URL" fact restore force-clear \
+  --scope tenant --tenant "$TENANT" --uuid "$OPERATION_UUID" \
+  --revision 7 --confirm --format json \
+  --access-token-file "$TOKEN_FILE" \
+  --guard-timestamp "$GUARD_TIMESTAMP_US" \
+  --guard-loc-class "$GUARD_LOC_CLASS" --guard-risk "$GUARD_RISK"
+```
+
+It runs the normal terminal proof first; if that passes, the restore
+finishes as a `resume` would and nothing is sealed. Only if the proof
+refuses does it seal each ACTIVE graph whose sole provisioning operation is
+still the restore's replacement, and write a committed receipt marked forced.
+A DEGRADED graph, a graph already sealed, and a graph another operation has
+taken over since are each left as they are. It does no
+file I/O beyond the normal terminal proof, and it never moves or deletes a
+file.
+
+The answer is `COMMITTED` with `publication_eligible: false`, and exit `0`
+either way, with `next_command=-`. `wyctl` reports `COMMITTED_FORCED` in
+`state` when the graphs were sealed, and `COMMITTED` when the proof passed;
+`status` and `resume` for the same UUID report the same. Over HTTP the
+forced receipt carries the header `X-Wyrelog-Restore-Terminal-Proof: forced`.
+A `500` or a lost response is exit `9`: read `status` with the same UUID
+before anything else.
+
+Afterwards each sealed graph refuses queries. To bring its data back,
+restore it again: seal the tenant (`wyctl tenant seal`), then run a
+[graph restore](#graph-restore) of each sealed graph from a trusted bundle,
+or a new tenant restore with a new UUID.
+
+A graph the forced clear left DEGRADED has no such way back. `wyctl graph
+seal` refuses a graph that is not ACTIVE, a graph or tenant restore selects
+only a sealed graph, and no daemon request returns a graph from DEGRADED to
+ACTIVE. Record the tenant, the graph, the UUID and the revision, and
+escalate.
 
 ## Failure responses and safe next actions
 

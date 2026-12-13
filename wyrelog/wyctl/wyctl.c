@@ -4378,6 +4378,8 @@ fact_restore_state_name (WylClientFactRestoreState state)
     case WYL_CLIENT_FACT_RESTORE_STATE_ABORTING: return "ABORTING";
     case WYL_CLIENT_FACT_RESTORE_STATE_ABORTED: return "ABORTED";
     case WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED: return "COMMITTED";
+    case WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED_FORCED:
+      return "COMMITTED_FORCED";
     case WYL_CLIENT_FACT_RESTORE_STATE_UNKNOWN:
     default: return "UNKNOWN";
   }
@@ -4479,6 +4481,9 @@ fact_restore_next_command (const gchar *operation,
         if (!fact_restore_is_live_promoted (request, result))
           return g_strdup ("-");
         verb = "resume"; revision = TRUE; break;
+      /* A forced receipt is final.  No answer ever suggests force-clear:
+       * the runbook decides when to use it (#1594). */
+      case WYL_CLIENT_FACT_RESTORE_STATE_COMMITTED_FORCED:
       case WYL_CLIENT_FACT_RESTORE_STATE_ACTIVE:
       case WYL_CLIENT_FACT_RESTORE_STATE_ABORTED:
         return g_strdup ("-");
@@ -4685,9 +4690,13 @@ run_fact_restore (const WyctlOptions *global_opts, const gchar *operation,
   gboolean bundle_op = g_strcmp0 (operation, "dry-run") == 0 || g_strcmp0 (operation, "begin") == 0 ||
       g_strcmp0 (operation, "prepare") == 0 || g_strcmp0 (operation, "commit") == 0;
   gboolean needs_uuid = g_strcmp0 (operation, "dry-run") != 0;
+  gboolean force_clear = g_strcmp0 (operation, "force-clear") == 0;
   gboolean needs_revision = g_strcmp0 (operation, "prepare") == 0 || g_strcmp0 (operation, "commit") == 0 ||
-      g_strcmp0 (operation, "resume") == 0 || g_strcmp0 (operation, "abort") == 0;
-  gboolean needs_confirm = g_strcmp0 (operation, "begin") == 0 || g_strcmp0 (operation, "commit") == 0 || g_strcmp0 (operation, "abort") == 0;
+      g_strcmp0 (operation, "resume") == 0
+      || g_strcmp0 (operation, "abort") == 0 || force_clear;
+  gboolean needs_confirm = g_strcmp0 (operation, "begin") == 0
+      || g_strcmp0 (operation, "commit") == 0
+      || g_strcmp0 (operation, "abort") == 0 || force_clear;
   gboolean is_status = g_strcmp0 (operation, "status") == 0;
   gboolean has_bundle = opts.bundle != NULL || opts.digest != NULL;
   gboolean bundle_pair = opts.bundle != NULL && opts.bundle[0] != '\0' &&
@@ -4703,7 +4712,8 @@ run_fact_restore (const WyctlOptions *global_opts, const gchar *operation,
       (needs_revision && !parse_positive_uint64 (opts.revision_arg, &revision)) ||
       (!needs_revision && opts.revision_arg != NULL) ||
       (needs_confirm && !opts.confirm) ||
-      (!needs_confirm && opts.confirm)) {
+      (!needs_confirm && opts.confirm) ||
+      (force_clear && g_strcmp0 (opts.scope, "tenant") != 0)) {
     g_printerr ("wyctl: missing or invalid options for fact restore %s\n", operation);
     return 2;
   }
@@ -4734,7 +4744,9 @@ run_fact_restore (const WyctlOptions *global_opts, const gchar *operation,
     .scope = g_strcmp0 (opts.scope, "graph") == 0 ? WYL_CLIENT_FACT_RESTORE_SCOPE_GRAPH : WYL_CLIENT_FACT_RESTORE_SCOPE_TENANT,
     .tenant_id = opts.tenant, .graph_id = opts.graph, .bundle_path = opts.bundle,
     .trusted_manifest_sha256 = opts.digest, .operation_uuid = opts.uuid,
-    .expected_revision = revision, .confirmed = (g_strcmp0 (operation, "begin") == 0 || g_strcmp0 (operation, "commit") == 0),
+    .expected_revision = revision,
+    .confirmed = (g_strcmp0 (operation, "begin") == 0
+        || g_strcmp0 (operation, "commit") == 0 || force_clear),
     .guard_timestamp = guard_timestamp, .guard_loc_class = opts.guard_loc_class, .guard_risk = guard_risk
   };
   WylClientFactRestoreResult result = { 0 };
@@ -4745,6 +4757,8 @@ run_fact_restore (const WyctlOptions *global_opts, const gchar *operation,
   else if (g_strcmp0 (operation, "commit") == 0) rc = wyl_client_fact_restore_commit (client, &request, &result);
   else if (g_strcmp0 (operation, "resume") == 0) rc = wyl_client_fact_restore_resume (client, &request, &result);
   else if (g_strcmp0 (operation, "abort") == 0) rc = wyl_client_fact_restore_abort (client, &request, &result);
+  else if (force_clear)
+    rc = wyl_client_fact_restore_force_clear (client, &request, &result);
   else rc = wyl_client_fact_restore_status (client, &request, &result);
   gboolean mutation = needs_uuid && !is_status;
   if (rc == WYRELOG_E_IO && mutation
@@ -4804,6 +4818,8 @@ run_fact_restore_command (const WyctlOptions *global_opts, gint argc,
     return run_fact_restore (global_opts, "resume", argc - 1, argv + 1);
   if (g_strcmp0 (argv[1], "abort") == 0)
     return run_fact_restore (global_opts, "abort", argc - 1, argv + 1);
+  if (g_strcmp0 (argv[1], "force-clear") == 0)
+    return run_fact_restore (global_opts, "force-clear", argc - 1, argv + 1);
   if (g_strcmp0 (argv[1], "status") == 0)
     return run_fact_restore (global_opts, "status", argc - 1, argv + 1);
   g_printerr ("wyctl: unknown fact restore operation\n");
