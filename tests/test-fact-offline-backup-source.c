@@ -35248,19 +35248,22 @@ daemon_tenant_expect_cleared (DaemonCommit *d, const gchar *operation,
  *     restore_not_found; no journal, a committed forced receipt at P, both
  *     graphs SEALED, recorded sealed, their runtimes closed; after a daemon
  *     restart over the same root and policy, status as before, both graphs
- *     still SEALED and a snapshot of each refused
+ *     still SEALED and a snapshot of each refused; one restore_force_clear
+ *     audit call per graph from the forcing request, the first failed,
+ *     and none from the replays
  *   force-clear-proved
  *     the proof refusing once and then not: force-clear at P | 200
  *     committed at P, not eligible, no proof header, as status then
  *     replays it, which the client reads as COMMITTED; a proved receipt,
- *     both graphs ACTIVE, READY and OPEN
+ *     both graphs ACTIVE, READY and OPEN; no lifecycle audit call
  *   force-clear-lost-answer
  *     the proof refusing every time, and the force failing with IO once
  *     the store committed it, *out_forced TRUE: force-clear at P | 200
  *     committed at P, not eligible, forced, from the receipt; its retry,
  *     resume and status | the same body and header; the store as in
  *     force-clear, and each graph's runtime entry an EVICTED tombstone
- *     with admission closed */
+ *     with admission closed; one restore_force_clear audit call per
+ *     graph, none from the replays */
 static wyrelog_error_t
 daemon_tenant_force_lost (const gchar *point, gpointer data)
 {
@@ -35279,6 +35282,12 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
   g_assert_true (proved || lost || g_str_equal (mode, "force-clear"));
   DaemonCommit d = { .tenant = TRUE };
   daemon_commit_init (&d);
+  /* Every lifecycle audit call this daemon makes.  The test binary builds
+   * the daemon without WYL_HAS_AUDIT, so this observes the call and its
+   * arguments only; the audit event and the sink are not exercised here. */
+  g_autoptr (GPtrArray) audits = g_ptr_array_new_with_free_func (g_free);
+  wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
+      audits);
   guint status = 0;
   g_autofree gchar *committed = daemon_commit_post (&d, "commit", 5,
           &status);
@@ -35360,10 +35369,29 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
   if (lost)
     wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
       (daemon_tenant_force_lost, &lost_fired);
+  /* No request so far forced anything, so none was audited. */
+  g_assert_cmpuint (audits->len, ==, 0);
+  /* Fail the first audit emission of the forced clear.  The answer does
+   * not depend on it, and the forced receipt and each graph's terminal
+   * history, asserted below, still record the force: they, not the audit
+   * event, are its durable record. */
+  if (!proved && !lost)
+    wyl_daemon_http_fail_next_fact_op_audit_for_test (d.http.server);
   g_autofree gchar *cleared = daemon_tenant_expect_cleared (&d,
           "force-clear", promoted, promoted, proof);
   wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL, NULL);
   g_assert_cmpuint (lost_fired, ==, lost ? 1 : 0);
+  /* One restore_force_clear event per journal graph from the request that
+   * forced the clear, even when it then answers from the receipt; none
+   * for a clear the proof allowed. */
+  g_assert_cmpuint (audits->len, ==, proved ? 0 : G_N_ELEMENTS (graphs));
+  for (guint i = 0; i < audits->len; i++) {
+    g_autofree gchar *expected = g_strdup_printf
+          ("restore-http-admin restore_force_clear tenant-a/%s %s forced%s",
+            graphs[i],
+            daemon_commit_operation, i == 0 && !lost ? " failed" : "");
+    g_assert_cmpstr (g_ptr_array_index (audits, i), ==, expected);
+  }
   if (!proved) {
     wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
       (NULL, NULL);
@@ -35382,6 +35410,8 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
   g_autofree gchar *replayed = daemon_tenant_expect_cleared (&d, "status",
           0, promoted, proof);
   g_assert_cmpstr (replayed, ==, cleared);
+  /* Replays answer from the receipt and audit nothing. */
+  g_assert_cmpuint (audits->len, ==, proved ? 0 : G_N_ELEMENTS (graphs));
   /* The client reads the header: COMMITTED_FORCED if forced, else
    * COMMITTED. */
   WylClientFactRestoreRequest status_request = {
@@ -35415,9 +35445,13 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
       /* The seal is durable: a restarted daemon's boot replay keeps both
        * graphs closed, and still answers from the forced receipt. */
       daemon_commit_restart (&d);
+      wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
+          audits);
       g_autofree gchar *rebooted = daemon_tenant_expect_cleared (&d,
               "status", 0, promoted, proof);
       g_assert_cmpstr (rebooted, ==, cleared);
+      /* Nor does the restarted daemon's replay. */
+      g_assert_cmpuint (audits->len, ==, G_N_ELEMENTS (graphs));
     }
     for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
       WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
@@ -35472,6 +35506,8 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
     g_assert_cmpuint (receipt->graph_count, ==, 2);
     wyl_policy_offline_restore_receipt_free (receipt);
   }
+  wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
+      NULL);
   daemon_commit_clear (&d);
 }
 #else

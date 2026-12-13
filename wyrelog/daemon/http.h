@@ -534,9 +534,18 @@ void wyl_daemon_http_fail_next_policy_write_finalize_for_test
   (SoupServer * server, WylDaemonPolicyWriteFinalizeFault fault);
 void wyl_daemon_http_fail_next_policy_write_acquire_for_test
   (SoupServer * server, WylDaemonPolicyWriteAcquireFault fault);
-/* Fail the next fact append/retract audit emission (issue #546), so a test can
- * prove that a durably committed batch is not reported as uncommitted. */
+/* Fail the next fact op (append/retract/update) or fact lifecycle audit
+ * emission, whichever comes first (issue #546), so a test can prove that a
+ * durably committed batch is not reported as uncommitted. */
 void wyl_daemon_http_fail_next_fact_op_audit_for_test (SoupServer * server);
+/* Append each later fact lifecycle audit call to records, a caller-owned
+ * array freeing its elements with g_free, as "actor action tenant/graph
+ * batch_id outcome", ending " failed" when the fault above failed it; NULL
+ * stops.  It observes the call whether or not the daemon is built with
+ * WYL_HAS_AUDIT, and says nothing about the event the audit sink would
+ * receive. */
+void wyl_daemon_http_record_fact_lifecycle_audit_for_test (SoupServer * server,
+    GPtrArray * records);
 #if defined(WYL_HAS_FACT_STORE) && defined(WYL_TEST_HANDLE_SEAMS)
 typedef struct wyl_fact_store_t wyl_fact_store_t;
 typedef wyrelog_error_t (*WylDaemonFactStoreSetupForTest)

@@ -610,6 +610,7 @@ typedef struct _WylDaemonHttpContext
   GThread *retained_resolver_release_thread;
   gboolean fail_next_decide_authority_handoff;
   gboolean fail_next_fact_op_audit;
+  GPtrArray *fact_lifecycle_audit_records;
 #if defined(WYL_HAS_FACT_STORE) && defined(WYL_TEST_HANDLE_SEAMS)
   WylDaemonFactStoreSetupForTest next_fact_store_setup;
   gpointer next_fact_store_setup_data;
@@ -4057,6 +4058,18 @@ void wyl_daemon_http_fail_next_fact_op_audit_for_test (SoupServer *server)
     return;
   g_mutex_lock (&ctx->lock);
   ctx->fail_next_fact_op_audit = TRUE;
+  g_mutex_unlock (&ctx->lock);
+}
+
+void
+wyl_daemon_http_record_fact_lifecycle_audit_for_test (SoupServer *server,
+    GPtrArray *records)
+{
+  WylDaemonHttpContext *ctx = wyl_daemon_http_get_context (server);
+  if (ctx == NULL)
+    return;
+  g_mutex_lock (&ctx->lock);
+  ctx->fact_lifecycle_audit_records = records;
   g_mutex_unlock (&ctx->lock);
 }
 
@@ -15064,6 +15077,11 @@ emit_fact_lifecycle_audit (WylDaemonHttpContext *ctx, const gchar *actor,
   g_mutex_lock (&ctx->lock);
   gboolean fail_once = ctx->fail_next_fact_op_audit;
   ctx->fail_next_fact_op_audit = FALSE;
+  if (ctx->fact_lifecycle_audit_records != NULL)
+    g_ptr_array_add (ctx->fact_lifecycle_audit_records,
+        g_strdup_printf ("%s %s %s/%s %s %s%s", actor, action, tenant, graph,
+        batch_id != NULL ? batch_id : "", outcome,
+        fail_once ? " failed" : ""));
   g_mutex_unlock (&ctx->lock);
   if (fail_once)
     return WYRELOG_E_INTERNAL;
