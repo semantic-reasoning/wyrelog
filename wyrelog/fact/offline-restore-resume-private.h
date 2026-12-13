@@ -108,7 +108,15 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_commit_resume_one
  * output failed, or the store's answer was lost after it committed (the
  * journal gone and its receipt forced), the output is empty, and a reload
  * answers NOT_FOUND.  Any other error leaves *out_forced FALSE and the
- * output empty.  Linux and macOS. */
+ * output empty.  It holds the root writer lease it took until every graph
+ * is settled.  The caller must serialize it against every other writer of
+ * the restore and of graph authority, as the daemon does by calling it
+ * only inside its policy write (#1619): the lease does not exclude a
+ * policy writer, so between the reload and the store call, and between
+ * the store call and the reopen that reads each graph's authority, a
+ * concurrent writer could move a graph to another operation and have its
+ * admission reopened or its runtime evicted under that operation.  Linux
+ * and macOS. */
 wyrelog_error_t wyl_fact_offline_restore_tenant_commit_v8_force_clear
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
