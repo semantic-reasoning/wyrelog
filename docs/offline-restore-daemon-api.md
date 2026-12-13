@@ -60,6 +60,11 @@ then return the receipt, including after a lost COMMIT or resume response.
 Terminal receipt responses retain the operation scope and destination, UUID,
 final revision, and graph count, with `publication_eligible: false`, the
 terminal state, and no failure code.
+If the policy write a receipt replay holds cannot be released, the daemon
+answers `500 policy_write_cleanup_failed` instead of the receipt, for
+`status`, `resume` and `abort` in either scope and for `force-clear`. The
+replay changed nothing, but this daemon now refuses policy writes,
+`status` included: restart it, then read `status`.
 New receipts persist the operation's graph count at terminalization. A
 pre-existing tenant-scope aborted receipt can have `graph_count: 0` after
 upgrade because its journal and terminal history were already removed, so no
@@ -124,6 +129,7 @@ replays its proved receipt, with no header.
 | `409 restore_conflict` / `restore_in_progress` | Stale revision / a graph still busy or the restore moved during the request |
 | `409 restore_cancelled` | The terminal proof was cancelled; nothing was forced |
 | `500 restore_operation_failed` | Outcome unknown: read `status` |
+| `500 policy_write_cleanup_failed` | The policy write could not be released, including on a receipt replay, which changes nothing. A clear may have committed: read `status` after a daemon restart, since this daemon now refuses policy writes |
 
 In a daemon built with audit, a forced clear the store committed also emits
 one `restore_force_clear` audit event per graph, with the operation UUID and

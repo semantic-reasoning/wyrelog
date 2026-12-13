@@ -17865,6 +17865,8 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
         if (rc == WYRELOG_E_OK)
           set_restore_receipt_response (msg, receipt, graph_scope, values[1],
               values[2], values[5]);
+        else
+          set_json_error (msg, 500, "policy_write_cleanup_failed");
         wyl_policy_offline_restore_receipt_free (receipt);
         sodium_memzero (digest, sizeof digest);
         if (root_lease_scope.active) {
