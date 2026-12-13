@@ -241,6 +241,7 @@ use the revision it reports.
 | `403` | `restore_refused` | A proof or policy refusal | Read `status`: a refused `commit` can leave it bound to the old provisioning operations; see below for `resume` | See below. |
 | `404` | `restore_not_found` | No live journal for the UUID; or, with the journal still live, a step that did not find something it needs (at the terminal proof a missing graph directory, a WAL file with no main, or the graph's runtime check) | Absent, terminal or live | Read `status` and apply the completion test above. |
 | `500` | `restore_operation_failed` | An I/O or other failure | Unknown until read | Read `status`; do not assume a rollback. |
+| `500` | `policy_write_cleanup_failed` | The daemon could not release the policy write the request held, including on a receipt replay | Unknown until read | Restart the daemon, which refuses policy writes until then, then read `status`. Do not retry under a new UUID. |
 
 A `commit` refused with `403` before the COMMIT decision leaves a `PREPARED`
 journal: retry `commit` with the revision status reports, or abort it. Read

@@ -35453,6 +35453,25 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
       wyl_fact_graph_key_clear (&key);
     }
   }
+  if (proved) {
+    /* A receipt replay whose policy write fails to finish answers 500
+     * policy_write_cleanup_failed, as every route does, and leaves the
+     * receipt as it was.  The fault latches authority unavailable, so this
+     * is the last request; maintenance must not consume it first. */
+    wyl_daemon_http_suspend_service_auth_maintenance_for_test
+      (d.http.server);
+    wyl_daemon_http_fail_next_policy_write_finalize_for_test (d.http.server,
+        WYL_DAEMON_POLICY_WRITE_FINALIZE_FAULT_PREVALIDATION);
+    daemon_commit_expect (&d, "status", 0, 500,
+        "policy_write_cleanup_failed");
+    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+          (d.policy, daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
+    g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+    g_assert_false (receipt->terminal_proof_forced);
+    g_assert_cmpuint (receipt->final_revision, ==, promoted);
+    g_assert_cmpuint (receipt->graph_count, ==, 2);
+    wyl_policy_offline_restore_receipt_free (receipt);
+  }
   daemon_commit_clear (&d);
 }
 #else
