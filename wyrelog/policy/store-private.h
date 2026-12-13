@@ -675,6 +675,14 @@ wyrelog_error_t wyl_policy_store_reconcile_graph_authority
     const gchar * graph_id, guint64 expected_lifecycle_generation,
     guint64 expected_reconciliation_generation,
     WylPolicyAuthorityMutationResult * out_result);
+/* One transaction DEGRADED -> ACTIVE -> SEALED for restore recovery (#1619).
+ * CONFLICT while a restore journal or claim exists for the tenant; POLICY
+ * unless exactly one active provisioning row names the graph's store. */
+wyrelog_error_t wyl_policy_store_reconcile_fact_graph_sealed
+  (wyl_policy_store_t * store, const gchar * tenant_id,
+    const gchar * graph_id, guint64 expected_lifecycle_generation,
+    guint64 expected_reconciliation_generation,
+    WylPolicyAuthorityMutationResult * out_result);
 wyrelog_error_t wyl_policy_store_transition_tenant_authority
   (wyl_policy_store_t * store, const gchar * tenant_id,
     WylPolicyTenantLifecycleState expected_state,

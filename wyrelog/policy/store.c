@@ -24553,6 +24553,168 @@ wyl_policy_store_reconcile_graph_authority (wyl_policy_store_t *store,
   return graph_authority_mutation_complete (store, &frame, rc);
 }
 
+/* Caller holds an active mutation frame.  Answers CONFLICT while any offline
+ * restore journal or claim exists for the tenant, and POLICY unless the graph
+ * has exactly one provisioning row, in phase active, naming its store. */
+static wyrelog_error_t
+reconcile_fact_graph_sealed_admit (wyl_policy_store_t *store,
+    const gchar *tenant_id, const gchar *graph_id)
+{
+  sqlite3_stmt *stmt = NULL;
+  wyrelog_error_t rc = prepare_stmt (store->db,
+          "SELECT EXISTS(SELECT 1 FROM fact_offline_restore_journals "
+          "WHERE tenant_id=?1) OR "
+          "EXISTS(SELECT 1 FROM fact_offline_restore_tenant_claims "
+          "WHERE tenant_id=?1) OR "
+          "EXISTS(SELECT 1 FROM fact_offline_restore_graph_claims "
+          "WHERE tenant_id=?1),"
+          "(SELECT count(*) FROM fact_graph_provisioning "
+          "WHERE tenant_id=?1 AND graph_id=?2),"
+          "(SELECT count(*) FROM fact_graph_provisioning p JOIN fact_graphs g "
+          "ON g.tenant_id=p.tenant_id AND g.graph_id=p.graph_id "
+          "AND g.store_uuid=p.store_uuid WHERE p.tenant_id=?1 "
+          "AND p.graph_id=?2 AND p.phase='active');", &stmt);
+  if (rc == WYRELOG_E_OK
+      && (bind_text (stmt, 1, tenant_id) != WYRELOG_E_OK
+      || bind_text (stmt, 2, graph_id) != WYRELOG_E_OK))
+    rc = WYRELOG_E_IO;
+  if (rc == WYRELOG_E_OK) {
+    int step = sqlite3_step (stmt);
+    if (step != SQLITE_ROW)
+      rc = graph_authority_sqlite_error (step);
+    else if (sqlite3_column_int (stmt, 0) != 0)
+      rc = WYRELOG_E_CONFLICT;
+    else if (sqlite3_column_int64 (stmt, 1) != 1
+        || sqlite3_column_int64 (stmt, 2) != 1)
+      rc = WYRELOG_E_POLICY;
+  }
+  sqlite3_finalize (stmt);
+  return rc;
+}
+
+/* Recovery of a DEGRADED graph for restore (#1619): one transaction takes it
+ * through the two edges the authority trigger already admits, DEGRADED ->
+ * ACTIVE (reconciliation +1, error class none) and ACTIVE -> SEALED, so no
+ * reader, crash or boot pass sees it ACTIVE.
+ *
+ * Answers, with nothing changed on any refusal:
+ * - rc CONFLICT while any offline restore journal or claim exists for the
+ *   tenant;
+ * - result NOT_FOUND for an unknown graph, UNCHANGED_REPLAY for a graph
+ *   already SEALED at exactly the generations this call would have written,
+ *   STALE for other expected generations, ILLEGAL_TRANSITION for a graph not
+ *   DEGRADED at its own generations;
+ * - rc POLICY unless the graph has exactly one provisioning row, in phase
+ *   active, naming its store_uuid (a restore begin would refuse it);
+ * - BUSY/IO from SQLite as the neighbouring authority mutations do.
+ *
+ * The caller validates the graph's files first: clearing last_error_class is
+ * the reconciliation's claim that the cause is gone (ADR 0002).  A refusal
+ * keeps the recorded class. */
+wyrelog_error_t
+wyl_policy_store_reconcile_fact_graph_sealed (wyl_policy_store_t *store,
+    const gchar *tenant_id, const gchar *graph_id,
+    guint64 expected_lifecycle_generation,
+    guint64 expected_reconciliation_generation,
+    WylPolicyAuthorityMutationResult *out_result)
+{
+  if (store == NULL || store->db == NULL || out_result == NULL
+      || !wyl_policy_store_tenant_id_is_valid (tenant_id)
+      || !fact_graph_customer_name_is_valid (graph_id)
+      || expected_lifecycle_generation > G_MAXINT64
+      || expected_reconciliation_generation > G_MAXINT64)
+    return WYRELOG_E_INVALID;
+  *out_result = WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION;
+  GraphAuthorityMutationFrame frame;
+  wyrelog_error_t rc = graph_authority_mutation_begin (store, &frame);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  WylPolicyGraphAuthorityRecord *record = NULL;
+  rc = wyl_policy_store_read_graph_authority (store, tenant_id, graph_id,
+          &record);
+  if (rc == WYRELOG_E_NOT_FOUND) {
+    *out_result = WYL_POLICY_AUTHORITY_MUTATION_NOT_FOUND;
+    return graph_authority_mutation_complete (store, &frame, WYRELOG_E_OK);
+  }
+  if (rc != WYRELOG_E_OK)
+    return graph_authority_mutation_complete (store, &frame, rc);
+  gboolean can_advance = expected_lifecycle_generation < G_MAXINT64 - 1
+      && expected_reconciliation_generation < G_MAXINT64;
+  gboolean replay = can_advance
+      && record->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_SEALED
+      && record->last_error_class == WYL_POLICY_GRAPH_ERROR_NONE
+      && record->lifecycle_generation == expected_lifecycle_generation + 2
+      && record->reconciliation_generation ==
+      expected_reconciliation_generation + 1;
+  gboolean current = record->lifecycle_generation ==
+      expected_lifecycle_generation
+      && record->reconciliation_generation ==
+      expected_reconciliation_generation;
+  gboolean degraded =
+      record->lifecycle_state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED;
+  wyl_policy_graph_authority_record_free (record);
+  if (replay) {
+    *out_result = WYL_POLICY_AUTHORITY_MUTATION_UNCHANGED_REPLAY;
+    return graph_authority_mutation_complete (store, &frame, WYRELOG_E_OK);
+  }
+  rc = reconcile_fact_graph_sealed_admit (store, tenant_id, graph_id);
+  if (rc != WYRELOG_E_OK)
+    return graph_authority_mutation_complete (store, &frame, rc);
+  if (!current) {
+    *out_result = WYL_POLICY_AUTHORITY_MUTATION_STALE;
+    return graph_authority_mutation_complete (store, &frame, WYRELOG_E_OK);
+  }
+  if (!degraded || !can_advance)
+    return graph_authority_mutation_complete (store, &frame, WYRELOG_E_OK);
+
+  static const gchar *const updates[] = {
+    "UPDATE fact_graphs SET lifecycle_state='active',"
+    "last_error_class='none',sealed=0,"
+    "lifecycle_generation=lifecycle_generation+1,"
+    "reconciliation_generation=reconciliation_generation+1,"
+    "updated_at=unixepoch() WHERE tenant_id=?1 AND graph_id=?2 "
+    "AND lifecycle_state='degraded' AND lifecycle_generation=?3 "
+    "AND reconciliation_generation=?4;",
+    "UPDATE fact_graphs SET lifecycle_state='sealed',sealed=1,"
+    "lifecycle_generation=lifecycle_generation+1,"
+    "sealed_at=unixepoch(),updated_at=unixepoch() "
+    "WHERE tenant_id=?1 AND graph_id=?2 AND lifecycle_state='active' "
+    "AND sealed=0 AND lifecycle_generation=?3+1 "
+    "AND reconciliation_generation=?4+1;",
+  };
+  for (guint i = 0; rc == WYRELOG_E_OK && i < G_N_ELEMENTS (updates); i++) {
+    sqlite3_stmt *stmt = NULL;
+    gboolean applied = FALSE;
+    rc = prepare_stmt (store->db, updates[i], &stmt);
+    if (rc == WYRELOG_E_OK
+        && (bind_text (stmt, 1, tenant_id) != WYRELOG_E_OK
+        || bind_text (stmt, 2, graph_id) != WYRELOG_E_OK
+        || sqlite3_bind_int64 (stmt, 3,
+        (sqlite3_int64) expected_lifecycle_generation) != SQLITE_OK
+        || sqlite3_bind_int64 (stmt, 4,
+        (sqlite3_int64) expected_reconciliation_generation) != SQLITE_OK))
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK)
+      rc = authority_update_step (store, stmt, FALSE, &applied);
+    sqlite3_finalize (stmt);
+    /* The rows were read in this transaction: an UPDATE that matches none
+     * is a store fault, not a classification. */
+    if (rc == WYRELOG_E_OK && !applied)
+      rc = WYRELOG_E_IO;
+    if (rc == WYRELOG_E_OK && i == 0)
+      rc = graph_authority_mutation_checkpoint (store,
+              WYL_POLICY_GRAPH_AUTHORITY_MUTATION_FAIL_AFTER_UPDATE);
+  }
+  if (rc == WYRELOG_E_OK) {
+    *out_result = WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+    rc = graph_authority_mutation_checkpoint (store,
+            WYL_POLICY_GRAPH_AUTHORITY_MUTATION_FAIL_BEFORE_FINISH);
+  }
+  if (rc != WYRELOG_E_OK)
+    *out_result = WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION;
+  return graph_authority_mutation_complete (store, &frame, rc);
+}
+
 static gboolean
 tenant_normal_transition_is_legal (WylPolicyTenantLifecycleState from,
     WylPolicyTenantLifecycleState to)

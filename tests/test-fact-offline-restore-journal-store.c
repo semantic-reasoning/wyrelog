@@ -4113,6 +4113,293 @@ tenant_published_force_graph_restore_tenant_active (void)
       0);
 }
 
+/* Every row the reconcile-to-sealed operation could touch, each column
+ * rendered with its storage class, so a refusal can be shown to leave them
+ * byte for byte. */
+static gchar *
+reconcile_sealed_rows (wyl_policy_store_t *store)
+{
+  static const gchar *const queries[] = {
+    "SELECT * FROM tenants ORDER BY tenant_id;",
+    "SELECT * FROM fact_graphs ORDER BY tenant_id,graph_id;",
+    "SELECT * FROM fact_graph_provisioning ORDER BY op_uuid;",
+    "SELECT * FROM fact_offline_restore_journals ORDER BY operation_uuid;",
+    "SELECT * FROM fact_offline_restore_tenant_claims ORDER BY tenant_id;",
+    "SELECT * FROM fact_offline_restore_graph_claims ORDER BY graph_id;",
+  };
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  GString *rows = g_string_new (NULL);
+  for (guint q = 0; q < G_N_ELEMENTS (queries); q++) {
+    sqlite3_stmt *stmt = NULL;
+    g_assert_cmpint (sqlite3_prepare_v2 (db, queries[q], -1, &stmt, NULL),
+        ==, SQLITE_OK);
+    int step;
+    while ((step = sqlite3_step (stmt)) == SQLITE_ROW) {
+      for (int c = 0; c < sqlite3_column_count (stmt); c++) {
+        const guint8 *bytes = sqlite3_column_blob (stmt, c);
+        int length = sqlite3_column_bytes (stmt, c);
+        g_string_append_printf (rows, "%d:", sqlite3_column_type (stmt, c));
+        for (int i = 0; i < length; i++)
+          g_string_append_printf (rows, "%02x", bytes[i]);
+        g_string_append_c (rows, ',');
+      }
+      g_string_append_c (rows, '\n');
+    }
+    g_assert_cmpint (step, ==, SQLITE_DONE);
+    sqlite3_finalize (stmt);
+    g_string_append (rows, "--\n");
+  }
+  return g_string_free (rows, FALSE);
+}
+
+static void
+reconcile_sealed_transition (wyl_policy_store_t *store,
+    WylPolicyGraphLifecycleState from, WylPolicyGraphLifecycleState to,
+    guint64 lifecycle, guint64 reconciliation)
+{
+  WylPolicyAuthorityMutationResult result =
+      WYL_POLICY_AUTHORITY_MUTATION_STALE;
+  g_assert_cmpint (wyl_policy_store_transition_graph_authority (store,
+      "tenant-a", "alpha", from, to,
+      to == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED ?
+      WYL_POLICY_GRAPH_ERROR_OPEN : WYL_POLICY_GRAPH_ERROR_NONE, lifecycle,
+      reconciliation, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
+}
+
+/* The published restore is forced, which leaves alpha SEALED 13/12 with
+ * its promoted provisioning row active and no journal or claim; a direct
+ * authority caller then degrades it to 14/12 (#1619). */
+static void
+reconcile_sealed_fixture (wyl_policy_store_t **out_store)
+{
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (out_store, &record);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
+        (*out_store, record), ==, WYRELOG_E_OK);
+  wyl_policy_offline_restore_record_free (record);
+  reconcile_sealed_transition (*out_store, WYL_POLICY_GRAPH_LIFECYCLE_SEALED,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED, 13, 12);
+  g_autofree gchar *alpha = published_graph_authority (*out_store, "alpha");
+  g_assert_cmpstr (alpha, ==, "degraded/14/12");
+}
+
+/* Answers the operation's rc and asserts that a refusal left every row. */
+static wyrelog_error_t
+reconcile_sealed_refused (wyl_policy_store_t *store, const gchar *graph_id,
+    guint64 lifecycle, guint64 reconciliation,
+    WylPolicyAuthorityMutationResult *out_result)
+{
+  g_autofree gchar *before = reconcile_sealed_rows (store);
+  wyrelog_error_t rc = wyl_policy_store_reconcile_fact_graph_sealed (store,
+          "tenant-a", graph_id, lifecycle, reconciliation, out_result);
+  g_autofree gchar *after = reconcile_sealed_rows (store);
+  g_assert_cmpstr (after, ==, before);
+  return rc;
+}
+
+/* One transaction takes DEGRADED through ACTIVE to SEALED: lifecycle +2,
+ * reconciliation +1, error class cleared to none, provisioning untouched.
+ * The same request again is an unchanged replay. */
+static void
+reconcile_sealed_applied (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  reconcile_sealed_fixture (&store);
+  g_assert_cmpint (row_count (store, "fact_graphs WHERE graph_id='alpha' AND "
+      "last_error_class='open'"), ==, 1);
+  g_autofree gchar *zeta = published_graph_authority (store, "zeta");
+  WylPolicyAuthorityMutationResult result =
+      WYL_POLICY_AUTHORITY_MUTATION_STALE;
+  g_assert_cmpint (wyl_policy_store_reconcile_fact_graph_sealed (store,
+      "tenant-a", "alpha", 14, 12, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_assert_cmpstr (alpha, ==, "sealed/16/13");
+  g_assert_cmpint (row_count (store, "fact_graphs WHERE graph_id='alpha' AND "
+      "sealed=1 AND last_error_class='none' AND store_uuid='"
+      PUBLISHED_STORE_ALPHA "'"), ==, 1);
+  g_autofree gchar *zeta_after = published_graph_authority (store, "zeta");
+  g_assert_cmpstr (zeta_after, ==, zeta);
+  g_assert_cmpint (row_count (store, "fact_graph_provisioning WHERE "
+      "graph_id='alpha'"), ==, 1);
+  g_assert_cmpint (row_count (store, "fact_graph_provisioning WHERE "
+      "op_uuid='" PUBLISHED_NEW_ALPHA "' AND phase='active' AND "
+      "attempt=0"), ==, 1);
+
+  result = WYL_POLICY_AUTHORITY_MUTATION_STALE;
+  g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 14, 12,
+      &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_UNCHANGED_REPLAY);
+}
+
+/* Expected generations that are not the graph's own answer STALE. */
+static void
+reconcile_sealed_stale (void)
+{
+  static const guint64 generations[][2] = {
+    { 13, 12 }, { 15, 12 }, { 14, 11 }, { 14, 13 },
+  };
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  reconcile_sealed_fixture (&store);
+  for (guint i = 0; i < G_N_ELEMENTS (generations); i++) {
+    WylPolicyAuthorityMutationResult result =
+        WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+    g_assert_cmpint (reconcile_sealed_refused (store, "alpha",
+        generations[i][0], generations[i][1], &result), ==, WYRELOG_E_OK);
+    g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_STALE);
+  }
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_assert_cmpstr (alpha, ==, "degraded/14/12");
+}
+
+/* Only a DEGRADED graph is reconciled: SEALED and ACTIVE at their own
+ * generations are illegal, and an unknown graph is NOT_FOUND. */
+static void
+reconcile_sealed_not_degraded (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
+        (store, record), ==, WYRELOG_E_OK);
+  wyl_policy_offline_restore_record_free (record);
+  WylPolicyAuthorityMutationResult result =
+      WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+  g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 13, 12,
+      &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==,
+      WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION);
+  reconcile_sealed_transition (store, WYL_POLICY_GRAPH_LIFECYCLE_SEALED,
+      WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE, 13, 12);
+  result = WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+  g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 14, 12,
+      &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==,
+      WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION);
+  result = WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+  g_assert_cmpint (reconcile_sealed_refused (store, "omega", 14, 12,
+      &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_NOT_FOUND);
+}
+
+/* A published (v8) journal still pending for the tenant refuses CONFLICT:
+ * a reconciliation count would feed the force and terminalize predicates. */
+static void
+reconcile_sealed_pending_journal (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  wyl_policy_offline_restore_record_free (record);
+  reconcile_sealed_transition (store, WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED, 12, 12);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==, 1);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_tenant_claims"),
+      ==, 0);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_graph_claims"),
+      ==, 0);
+  WylPolicyAuthorityMutationResult result =
+      WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+  g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 13, 12,
+      &result), ==, WYRELOG_E_CONFLICT);
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_assert_cmpstr (alpha, ==, "degraded/13/12");
+}
+
+/* A graph restore begun through the store on a sibling graph of the same
+ * tenant (journal and graph claim) refuses CONFLICT.  A claim cannot outlive
+ * its journal (foreign key), so the claim clauses are not tested alone. */
+static void
+reconcile_sealed_pending_claim (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  reconcile_sealed_fixture (&store);
+  g_assert_cmpint (sqlite3_exec (wyl_policy_store_get_db (store),
+      "INSERT INTO fact_graphs(tenant_id,graph_id,storage_uri,storage_path,"
+      "schema_version,owner_scope,created_at,updated_at) VALUES"
+      "('tenant-a','beta','file:///beta','/beta',1,'tenant-a',1,1);",
+      NULL, NULL, NULL), ==, SQLITE_OK);
+  g_autoptr (GBytes) manifest = manifest_bytes ("beta");
+  g_autoptr (GPtrArray) targets = target_graphs ("beta");
+  g_auto (WylFactOfflineRestoreJournal) initial = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_init (&initial, manifest,
+      OP_B, WYL_FACT_OFFLINE_RESTORE_SCOPE_GRAPH, "beta", 31, 32, targets,
+      WYL_FACT_OFFLINE_RESTORE_CONFIRMATION_EXPLICIT,
+      WYL_FACT_OFFLINE_RESTORE_MANIFEST_AUTHENTICATED), ==, WYRELOG_E_OK);
+  WylFactOfflineRestoreStoreResult created = 0;
+  g_auto (WylFactOfflineRestoreJournal) current = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_create (store,
+      &initial, &created, &current), ==, WYRELOG_E_OK);
+  g_assert_cmpint (created, ==, WYL_FACT_OFFLINE_RESTORE_STORE_APPLIED);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==, 1);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_graph_claims "
+      "WHERE graph_id='beta'"), ==, 1);
+  WylPolicyAuthorityMutationResult result =
+      WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+  g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 14, 12,
+      &result), ==, WYRELOG_E_CONFLICT);
+
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_assert_cmpstr (alpha, ==, "degraded/14/12");
+}
+
+/* A graph whose provisioning is not exactly one active row naming its
+ * store is refused POLICY: a restore begin would still refuse it.  The
+ * table is UNIQUE(tenant_id,graph_id), so a second row cannot be planted. */
+static void
+reconcile_sealed_provisioning (void)
+{
+  static const gchar *const tampers[] = {
+    "UPDATE fact_graph_provisioning SET phase='degraded' "
+    "WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';",
+    "UPDATE fact_graph_provisioning SET phase='verified' "
+    "WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';",
+    "UPDATE fact_graph_provisioning SET store_uuid='"
+    PUBLISHED_STORE_ZETA "' WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';",
+    "DELETE FROM fact_graph_provisioning WHERE op_uuid='"
+    PUBLISHED_NEW_ALPHA "';",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (tampers); i++) {
+    g_autoptr (wyl_policy_store_t) store = NULL;
+    reconcile_sealed_fixture (&store);
+    exec_unguarded (wyl_policy_store_get_db (store), tampers[i]);
+    WylPolicyAuthorityMutationResult result =
+        WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
+    g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 14, 12,
+        &result), ==, WYRELOG_E_POLICY);
+    g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+    g_assert_cmpstr (alpha, ==, "degraded/14/12");
+  }
+}
+
+/* A failure after the first UPDATE, or after both, rolls the pair back to
+ * DEGRADED; the next attempt then applies. */
+static void
+reconcile_sealed_fault (void)
+{
+  static const WylPolicyGraphAuthorityMutationFailStage stages[] = {
+    WYL_POLICY_GRAPH_AUTHORITY_MUTATION_FAIL_AFTER_UPDATE,
+    WYL_POLICY_GRAPH_AUTHORITY_MUTATION_FAIL_BEFORE_FINISH,
+  };
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  reconcile_sealed_fixture (&store);
+  for (guint i = 0; i < G_N_ELEMENTS (stages); i++) {
+    wyl_policy_store_graph_authority_mutation_fail_once (store, stages[i]);
+    WylPolicyAuthorityMutationResult result =
+        WYL_POLICY_AUTHORITY_MUTATION_STALE;
+    g_assert_cmpint (reconcile_sealed_refused (store, "alpha", 14, 12,
+        &result), ==, WYRELOG_E_IO);
+  }
+  WylPolicyAuthorityMutationResult result =
+      WYL_POLICY_AUTHORITY_MUTATION_STALE;
+  g_assert_cmpint (wyl_policy_store_reconcile_fact_graph_sealed (store,
+      "tenant-a", "alpha", 14, 12, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_assert_cmpstr (alpha, ==, "sealed/16/13");
+}
+
 int
 main (int argc, char **argv)
 {
@@ -4239,6 +4526,20 @@ main (int argc, char **argv)
       tenant_published_force_graph_restore_store_uuid);
   g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/graph-restore-tenant-active",
       tenant_published_force_graph_restore_tenant_active);
+  g_test_add_func ("/fact/offline-restore-journal-store/reconcile-sealed/applied",
+      reconcile_sealed_applied);
+  g_test_add_func ("/fact/offline-restore-journal-store/reconcile-sealed/stale",
+      reconcile_sealed_stale);
+  g_test_add_func ("/fact/offline-restore-journal-store/reconcile-sealed/not-degraded",
+      reconcile_sealed_not_degraded);
+  g_test_add_func ("/fact/offline-restore-journal-store/reconcile-sealed/pending-journal",
+      reconcile_sealed_pending_journal);
+  g_test_add_func ("/fact/offline-restore-journal-store/reconcile-sealed/pending-claim",
+      reconcile_sealed_pending_claim);
+  g_test_add_func ("/fact/offline-restore-journal-store/reconcile-sealed/provisioning",
+      reconcile_sealed_provisioning);
+  g_test_add_func ("/fact/offline-restore-journal-store/reconcile-sealed/fault",
+      reconcile_sealed_fault);
   static const struct
   {
     const gchar *name;
