@@ -3657,7 +3657,8 @@ static const PublishedForceCase force_row_graph = {
   .prove_rc = WYRELOG_E_POLICY, .force_rc = WYRELOG_E_POLICY,
 };
 /* alpha's provisioning still belongs to its replacement but has left
- * 'active': the force fails closed and seals it. */
+ * 'active'.  Only SQL that drops the triggers reaches this state
+ * (provisioning-phase-unreachable); the force fails closed and seals it. */
 static const PublishedForceCase force_provisioning_phase = {
   .tamper = "UPDATE fact_graph_provisioning SET phase='published' "
       "WHERE graph_id='alpha';",
@@ -3871,29 +3872,113 @@ tenant_published_force_row_diverged (void)
   remove_test_directory (directory);
 }
 
-/* SEALED is permanent; the way back for a forced graph is a new restore,
- * which admits only a sealed graph (#1594).  Once its tenant is sealed, a
- * graph restore reservation of a forced-sealed graph is admitted. */
+/* Only SQL that drops the triggers can take a promoted replacement's
+ * provisioning row off 'active' (#1619).  Before and after the force, every
+ * guarded UPDATE to another phase aborts, with or without an attempt bump.
+ * The table has no DELETE trigger, so a DELETE goes through; that is the
+ * one gap.  A re-INSERT in any other phase then aborts. */
 static void
-tenant_published_force_graph_restore (void)
+tenant_published_force_provisioning_phase_unreachable (void)
 {
+  static const gchar *const phases[] = {
+    "reserved", "staged", "published", "verified", "degraded",
+    "restore_selected",
+  };
   g_autoptr (wyl_policy_store_t) store = NULL;
   WylPolicyOfflineRestoreRecord *record = NULL;
   published_tenant_fixture (&store, &record);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  for (guint forced = 0; forced < 2; forced++) {
+    if (forced == 1)
+      g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
+            (store, record), ==, WYRELOG_E_OK);
+    for (guint i = 0; i < G_N_ELEMENTS (phases); i++) {
+      for (guint bump = 0; bump < 2; bump++) {
+        gchar *sql = sqlite3_mprintf ("UPDATE fact_graph_provisioning SET "
+                "phase='%q',attempt=attempt+%u,updated_at=unixepoch() "
+                "WHERE op_uuid='%q';", phases[i], bump, PUBLISHED_NEW_ALPHA);
+        g_assert_cmpint (sqlite3_exec (db, sql, NULL, NULL, NULL), ==,
+            SQLITE_CONSTRAINT_TRIGGER);
+        const gchar *message = "illegal provisioning phase transition";
+        if (g_str_equal (phases[i], "restore_selected"))
+          message = "restore selection is recovery owned";
+        else if (bump == 1)
+          message = "invalid provisioning retry attempt";
+        g_assert_cmpstr (sqlite3_errmsg (db), ==, message);
+        sqlite3_free (sql);
+      }
+    }
+    g_assert_cmpint (row_count (store, "fact_graph_provisioning WHERE "
+        "op_uuid='" PUBLISHED_NEW_ALPHA "' AND phase='active' AND "
+        "attempt=0"), ==, 1);
+  }
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_assert_cmpstr (alpha, ==, "sealed/13/12");
+
+  g_assert_cmpint (sqlite3_exec (db, "BEGIN IMMEDIATE;", NULL, NULL, NULL),
+      ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_exec (db, "DELETE FROM fact_graph_provisioning "
+      "WHERE op_uuid='" PUBLISHED_NEW_ALPHA "';", NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  g_assert_cmpint (sqlite3_changes (db), ==, 1);
+  /* The last insert is 'restore_selected' at the sealed graph's own 13/12,
+   * so only the missing companion_synced replacement refuses it. */
+  for (guint i = 0; i <= G_N_ELEMENTS (phases); i++) {
+    gboolean sealed = i == G_N_ELEMENTS (phases);
+    gchar *sql = sqlite3_mprintf ("INSERT INTO fact_graph_provisioning("
+            "op_uuid,tenant_id,graph_id,store_uuid,stage_basename,"
+            "expected_lifecycle_generation,expected_reconciliation_generation,"
+            "phase,attempt,created_at,updated_at) VALUES('%q','tenant-a',"
+            "'alpha','%q','provision-%q.sqlite',%d,12,'%q',0,unixepoch(),"
+            "unixepoch());", PUBLISHED_NEW_ALPHA, PUBLISHED_STORE_ALPHA,
+            PUBLISHED_NEW_ALPHA, sealed ? 13 : 11,
+            sealed ? "restore_selected" : phases[i]);
+    g_assert_cmpint (sqlite3_exec (db, sql, NULL, NULL, NULL), ==,
+        SQLITE_CONSTRAINT_TRIGGER);
+    g_assert_cmpstr (sqlite3_errmsg (db), ==,
+        "provisioning authority mismatch");
+    sqlite3_free (sql);
+  }
+  g_assert_cmpint (row_count (store, "fact_graph_provisioning WHERE "
+      "graph_id='alpha'"), ==, 0);
+  g_assert_cmpint (sqlite3_exec (db, "ROLLBACK;", NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  g_assert_cmpint (row_count (store, "fact_graph_provisioning WHERE "
+      "op_uuid='" PUBLISHED_NEW_ALPHA "' AND phase='active'"), ==, 1);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+#define PUBLISHED_STORE_FOREIGN "018f22d0-7b6d-7a5b-8c31-1234567890a4"
+
+/* Forces the published restore, re-seals the tenant when asked, then takes
+ * a graph restore of alpha whose manifest names store_uuid up to its
+ * replacement reservation.  Answers the reservation's rc and result. */
+static wyrelog_error_t
+forced_alpha_graph_restore_reserve (wyl_policy_store_t *store,
+    const gchar *store_uuid, gboolean reseal,
+    WylPolicyOfflineRestoreStoreResult *out_result)
+{
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_load (store, OP_A,
+      &record), ==, WYRELOG_E_OK);
   g_autofree gchar *digest = published_schema_digest (store, "alpha");
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
         (store, record), ==, WYRELOG_E_OK);
   wyl_policy_offline_restore_record_free (record);
-  exec_unguarded (wyl_policy_store_get_db (store),
-      "UPDATE tenants SET lifecycle_state='sealed',sealed=1,"
-      "lifecycle_generation=35,sealed_generation=2 "
-      "WHERE tenant_id='tenant-a';");
+  gint64 tenant_generation = 33;
+  if (reseal) {
+    exec_unguarded (wyl_policy_store_get_db (store),
+        "UPDATE tenants SET lifecycle_state='sealed',sealed=1,"
+        "lifecycle_generation=35,sealed_generation=2 "
+        "WHERE tenant_id='tenant-a';");
+    tenant_generation = 35;
+  }
 
   WylFactOfflineBackupManifest manifest = { 0 };
   g_assert_cmpint (wyl_fact_offline_backup_manifest_init
         (&manifest, "tenant-a", 7), ==, WYRELOG_E_OK);
   WylFactOfflineBackupArtifact alpha = {
-    .graph_id = "alpha", .store_uuid = PUBLISHED_STORE_ALPHA,
+    .graph_id = "alpha", .store_uuid = (gchar *) store_uuid,
     .format_version = 1, .path_encoding_version = 1,
     .schema_digest = digest, .logical_bytes = 10,
     .physical_bytes = 4096, .checksum = "sha256:alpha",
@@ -3916,8 +4001,9 @@ tenant_published_force_graph_restore (void)
   g_ptr_array_add (targets, target);
   g_auto (WylFactOfflineRestoreJournal) initial = { 0 };
   g_assert_cmpint (wyl_fact_offline_restore_journal_init (&initial,
-      manifest_blob, OP_B, WYL_FACT_OFFLINE_RESTORE_SCOPE_GRAPH, "alpha", 35,
-      32, targets, WYL_FACT_OFFLINE_RESTORE_CONFIRMATION_EXPLICIT,
+      manifest_blob, OP_B, WYL_FACT_OFFLINE_RESTORE_SCOPE_GRAPH, "alpha",
+      tenant_generation, 32, targets,
+      WYL_FACT_OFFLINE_RESTORE_CONFIRMATION_EXPLICIT,
       WYL_FACT_OFFLINE_RESTORE_MANIFEST_AUTHENTICATED), ==, WYRELOG_E_OK);
   WylFactOfflineRestoreStoreResult result = 0;
   g_auto (WylFactOfflineRestoreJournal) current = { 0 };
@@ -3953,21 +4039,78 @@ tenant_published_force_graph_restore (void)
   const WylPolicyGraphRestoreReplacementReservation reservation = {
     .operation_uuid = OP_B, .tenant_id = "tenant-a", .graph_id = "alpha",
     .old_provisioning_uuid = PUBLISHED_NEW_ALPHA,
-    .store_uuid = PUBLISHED_STORE_ALPHA,
-    .tenant_lifecycle_generation = 35,
+    .store_uuid = store_uuid,
+    .tenant_lifecycle_generation = tenant_generation,
     .tenant_reconciliation_generation = 32,
     .graph_lifecycle_generation = 13, .graph_reconciliation_generation = 12,
     .journal_revision = current.revision, .journal_blob = blob,
   };
-  WylPolicyOfflineRestoreStoreResult reserve_result =
-      WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
   WylPolicyGraphRestoreReplacementRecord *row = NULL;
-  g_assert_cmpint (wyl_policy_store_graph_restore_replacement_reserve (store,
-      &reservation, &reserve_result, &row), ==, WYRELOG_E_OK);
-  g_assert_cmpint (reserve_result, ==,
-      WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
-  g_assert_nonnull (row);
+  wyrelog_error_t rc = wyl_policy_store_graph_restore_replacement_reserve
+        (store, &reservation, out_result, &row);
+  /* First reservations only: a replay would answer a row without APPLIED. */
+  g_assert_true ((rc == WYRELOG_E_OK && *out_result ==
+      WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED) == (row != NULL));
   wyl_policy_graph_restore_replacement_record_free (row);
+  return rc;
+}
+
+/* SEALED is permanent; the way back for a forced graph is a new restore,
+ * which admits only a sealed graph (#1594).  Once its tenant is sealed, a
+ * graph restore reservation of a forced-sealed graph is admitted. */
+static void
+tenant_published_force_graph_restore (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  wyl_policy_offline_restore_record_free (record);
+  WylPolicyOfflineRestoreStoreResult result =
+      WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  g_assert_cmpint (forced_alpha_graph_restore_reserve (store,
+      PUBLISHED_STORE_ALPHA, TRUE, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_APPLIED);
+  g_assert_cmpint (row_count (store, "fact_graph_restore_replacements"), ==,
+      1);
+}
+
+/* The forced graph keeps its store identity: a reservation that names
+ * another store is STALE and writes no row (#1619). */
+static void
+tenant_published_force_graph_restore_store_uuid (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  wyl_policy_offline_restore_record_free (record);
+  WylPolicyOfflineRestoreStoreResult result =
+      WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  g_assert_cmpint (forced_alpha_graph_restore_reserve (store,
+      PUBLISHED_STORE_FOREIGN, TRUE, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_STALE);
+  g_assert_cmpint (row_count (store, "fact_graph_restore_replacements"), ==,
+      0);
+}
+
+/* The force leaves the tenant ACTIVE.  Until it is sealed again, a
+ * reservation for the forced graph is STALE and writes no row (#1619). */
+static void
+tenant_published_force_graph_restore_tenant_active (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  wyl_policy_offline_restore_record_free (record);
+  WylPolicyOfflineRestoreStoreResult result =
+      WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
+  g_assert_cmpint (forced_alpha_graph_restore_reserve (store,
+      PUBLISHED_STORE_ALPHA, FALSE, &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_POLICY_OFFLINE_RESTORE_STORE_STALE);
+  g_assert_cmpint (row_count (store, "tenants WHERE tenant_id='tenant-a' "
+      "AND lifecycle_state='active' AND sealed=0 AND "
+      "lifecycle_generation=33 AND reconciliation_generation=32"), ==, 1);
+  g_assert_cmpint (row_count (store, "fact_graph_restore_replacements"), ==,
+      0);
 }
 
 int
@@ -4090,6 +4233,12 @@ main (int argc, char **argv)
       tenant_published_force_row_diverged);
   g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/graph-restore",
       tenant_published_force_graph_restore);
+  g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/provisioning-phase-unreachable",
+      tenant_published_force_provisioning_phase_unreachable);
+  g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/graph-restore-store-uuid",
+      tenant_published_force_graph_restore_store_uuid);
+  g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/graph-restore-tenant-active",
+      tenant_published_force_graph_restore_tenant_active);
   static const struct
   {
     const gchar *name;
