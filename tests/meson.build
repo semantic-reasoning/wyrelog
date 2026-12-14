@@ -487,6 +487,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/daemon-tenant-v8',
             '-x', '/fact-offline-backup-source/daemon-tenant-force',
             '-x', '/fact-offline-backup-source/daemon-tenant-force-busy-raced',
+            '-x', '/fact-offline-backup-source/daemon-tenant-force-graph-restores',
             '-x', '/fact-offline-backup-source/macos/tenant'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
@@ -593,6 +594,20 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/daemon-tenant-force-busy-raced'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # Graph restores after the forced clear (#1619), on Linux and macOS: one
+  # HTTP case, the same walk to a refused v8 terminal proof and a forced
+  # clear, then a graph restore of each diverged graph, refused under the
+  # ACTIVE tenant and committed once it is sealed.  13.5 to 14.2 seconds
+  # alone on one Apple M2 Max (meson's figure for three runs).  Linux is
+  # unmeasured; CI runs it as a named step (ci-pr.yml and ci-main.yml) and
+  # the main run above excludes it.
+  test('fact-offline-restore-daemon-tenant-force-graph-restores',
+    test_offline_backup_source,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/daemon-tenant-force-graph-restores'],
     protocol : 'tap',
     timeout : 300,
   )
