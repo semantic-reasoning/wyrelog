@@ -98,7 +98,7 @@ else
   duckdb_provider = 'none'
 endif
 
-wirelog_version = '>= 0.72.0'
+wirelog_version = '>= 0.73.0'
 libchronoid_version = '>= 1.2.0'
 
 subdir('meson/wirelog-dependency')
