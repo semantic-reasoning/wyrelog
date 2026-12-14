@@ -6,18 +6,15 @@ Production registration and replay now enable the qualified positive recursive
 subset; unsafe negative cycles remain refused.
 
 The original qualification baseline was Wyrelog `c462944d` and Wirelog
-`9cb295ad49280c2562e29148796d1ac7ec69c2ef`. Qualification uses that pinned
-source **plus** `0002-easy-snapshot-completeness.patch`. The patch fixes
-[Wirelog #2345](https://github.com/semantic-reasoning/wirelog/issues/2345).
-An unpatched provider at the same version is not equivalent.
+`9cb295ad49280c2562e29148796d1ac7ec69c2ef` with a downstream snapshot patch.
 
-The current pinned provider is Wirelog `0.72.0`, commit
-`a782f54cdc13fa36dafb98ec4c80901cf240d3fe`, with both downstream package patches
-retained. The release still needs the optional-benchmarks overlay and the easy
-snapshot completeness overlay. Dependency selection requires at least `0.72.0`
-and the existing API/capability probes; an unpatched `0.72.0` provider still
-fails the completeness probe. Re-run the qualification commands below when
-changing the pin; the historical baseline alone does not qualify a new release.
+The current provider is Wirelog `0.73.0`, pinned to commit
+`ab4ca8f5c7110acd897b60bc9da16ea6faf911d3` with the optional-benchmarks overlay.
+This release includes the fix for partial recursive snapshots from
+[Wirelog #2345](https://github.com/semantic-reasoning/wirelog/issues/2345).
+Dependency selection requires at least `0.73.0` and checks the parser,
+source inspection, and iteration-limit capabilities. Re-run the qualification
+commands below whenever the provider pin changes.
 
 ## Executable contract
 
@@ -109,21 +106,15 @@ to serial evaluation even with two configured workers. This verifies
 callback suppression even when the requested output is outside the capped
 stratum or would otherwise emit nothing.
 
-The downstream patch suppresses easy-facade callbacks while the raw session
-reports `eval_stratum_iteration_capped`, and converts otherwise-successful
-capped completion to `WIRELOG_ERR_EXEC`. Existing error mapping takes
-precedence; pending-input and retry state are retained. This does not alter
-the raw backend's continuation behavior, promise rollback to a prior published
-engine, or make all possible errors transactionally atomic. It protects the
-easy snapshot's complete-model contract only, not raw/advanced/STEP facades.
+Wirelog returns `WIRELOG_ERR_ITERATION_LIMIT` when an evaluation reaches the
+iteration limit, suppresses snapshot callbacks for that call, and retains
+pending input for retry. Wyrelog maps the error to `WYRELOG_E_EXEC`.
 
-`WIRELOG_EASY_SNAPSHOT_COMPLETENESS_VERSION >= 1` identifies this narrow
-provider contract. The dependency selector rejects unmarked/older system
-headers and uses the patched pinned fallback, or reports an actionable error
-with `--wrap-mode=nofallback`. It also refuses an unpatched fallback. The
-provider must ship matching headers and library; the macro is an admission
-contract, not a substitute for behavioral tests. Remove the package patch
-only after a new pinned upstream provides and passes the same contract.
+`WIRELOG_ITERATION_LIMIT_VERSION >= 1` identifies the provider capability.
+The dependency selector checks the headers for both the system provider and
+the pinned fallback. With `--wrap-mode=nofallback`, an incompatible system
+provider produces an error. The behavioral tests below exercise the linked
+library and verify that retries can recover a complete model.
 
 ## Reproduction and validation commands
 

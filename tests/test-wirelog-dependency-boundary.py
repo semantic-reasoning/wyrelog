@@ -36,7 +36,7 @@ if root_meson.count(selector_call) != 1:
 selector_offset = root_meson.index(selector_call)
 for required_input in (
     "cc = meson.get_compiler('c')",
-    "wirelog_version = '>= 0.72.0'",
+    "wirelog_version = '>= 0.73.0'",
     "force_fallback_for = get_option('force_fallback_for')",
     "wrap_mode = get_option('wrap_mode')",
 ):
@@ -158,9 +158,6 @@ def source_header(kind):
     macro = ("" if kind == "missing_source_macro" else
              "#define WIRELOG_SOURCE_QUERY_VERSION " +
              ("0" if kind == "old_source_macro" else "1") + "\n")
-    if kind != "missing_snapshot_macro":
-        macro += ("#define WIRELOG_EASY_SNAPSHOT_COMPLETENESS_VERSION " +
-                  ("0" if kind == "old_snapshot_macro" else "1") + "\n")
     result = ("#pragma once\n#include <stdbool.h>\n#include <stdint.h>\n" + macro +
               "typedef struct wirelog_easy_session wirelog_easy_session_t;\n"
               "typedef enum { WIRELOG_SOURCE_QUERY_OK = 0 } "
@@ -170,6 +167,16 @@ def source_header(kind):
                    else "wirelog_source_query_status_t")
         result += " " + source_api_name(name) + "(wirelog_easy_session_t *s, " + args + ");\n"
     return result
+
+
+def iteration_limit_header(kind):
+    macro = ("" if kind == "missing_iteration_limit_macro" else
+             "#define WIRELOG_ITERATION_LIMIT_VERSION " +
+             ("0" if kind == "old_iteration_limit_macro" else "1") + "\n")
+    return "#pragma once\n" + macro + (
+        "typedef enum { WIRELOG_OK = 0, WIRELOG_ERR_ITERATION_LIMIT = 9 } "
+        "wirelog_error_t;\n"
+    )
 
 
 def source_definitions(kind):
@@ -185,7 +192,7 @@ def source_definitions(kind):
 
 
 def provider_header(kind, provider):
-    if "source" in kind or "snapshot" in kind:
+    if "source" in kind or "iteration_limit" in kind:
         kind = "compatible"
     marker = f"WIRELOG_PROVIDER_{provider.upper()}"
     declaration = ""
@@ -207,7 +214,7 @@ typedef struct wirelog_program wirelog_program_t;
 
 
 def provider_source(kind, provider):
-    if "source" in kind or "snapshot" in kind:
+    if "source" in kind or "iteration_limit" in kind:
         kind = "compatible"
     if kind == "compatible":
         return f"""#include <string.h>
@@ -235,7 +242,7 @@ wirelog_program_relation_has_input(wirelog_program_t *program,
 
 
 def install_system_provider(scenario_dir, kind):
-    version = "0.71.0" if kind == "old_version" else "0.72.0"
+    version = "0.72.0" if kind == "old_version" else "0.73.0"
     if kind == "old_version":
         kind = "compatible"
     source_dir = scenario_dir / "system-source"
@@ -250,6 +257,7 @@ def install_system_provider(scenario_dir, kind):
 )
 wirelog_lib = static_library('wirelog', 'wirelog.c', install : true)
 install_headers('wirelog/wirelog-parser.h', 'wirelog/wirelog-easy.h',
+  'wirelog/wirelog.h',
   subdir : 'wirelog')
 pkg = import('pkgconfig')
 pkg.generate(wirelog_lib,
@@ -266,6 +274,7 @@ pkg.generate(wirelog_lib,
         provider_header(kind, "system"),
     )
     write(source_dir / "wirelog" / "wirelog-easy.h", source_header(kind))
+    write(source_dir / "wirelog" / "wirelog.h", iteration_limit_header(kind))
     write(source_dir / "wirelog.c", provider_source(kind, "system") +
           source_definitions(kind))
     env = nested_meson_environment()
@@ -311,7 +320,7 @@ option('benchmarks', type : 'boolean', value : true)
     if kind == "forbidden":
         write(
             fallback / "meson.build",
-            """project('wirelog', 'c', version : '0.72.0')
+            """project('wirelog', 'c', version : '0.73.0')
 error('compatible system selection configured the fallback fixture')
 """,
         )
@@ -319,7 +328,7 @@ error('compatible system selection configured the fallback fixture')
     write(
         fallback / "meson.build",
         """project('wirelog', 'c',
-  version : '0.72.0',
+  version : '0.73.0',
   meson_version : '>= 1.1.0',
   default_options : ['c_std=c17'],
 )
@@ -336,6 +345,7 @@ endif
         provider_header(kind, "fallback"),
     )
     write(fallback / "wirelog" / "wirelog-easy.h", source_header(kind))
+    write(fallback / "wirelog" / "wirelog.h", iteration_limit_header(kind))
     write(fallback / "wirelog.c", provider_source(kind, "fallback") +
           source_definitions(kind))
     write(fallback / "benchmark.c",
@@ -387,7 +397,7 @@ def prepare_selection_fixture(scenario_dir, system_kind, fallback_kind,
   default_options : ['c_std=c17'],
 )
 cc = meson.get_compiler('c')
-wirelog_version = '>= 0.72.0'
+wirelog_version = '>= 0.73.0'
 force_fallback_for = get_option('force_fallback_for')
 wrap_mode = get_option('wrap_mode')
 subdir('meson/wirelog-dependency')
@@ -429,7 +439,7 @@ FALLBACK_SIGNATURE = (
 )
 NOFALLBACK = (
     "--wrap-mode=nofallback refuses the pinned Wirelog fallback required "
-    f"to satisfy {required_api}, source-query v1 and easy snapshot completeness v1."
+    f"to satisfy {required_api}, source-query v1 and iteration-limit reporting v1."
 )
 
 
@@ -590,15 +600,15 @@ with tempfile.TemporaryDirectory(prefix="wyrelog-wirelog-boundary-") as temp:
                            "old_source_macro", ["--force-fallback-for=wirelog"],
                            [FALLBACK_SOURCE])
 
-    for kind in ("missing_snapshot_macro", "old_snapshot_macro"):
-        diagnostic = "System Wirelog candidate lacks easy snapshot completeness v1."
+    for kind in ("missing_iteration_limit_macro", "old_iteration_limit_macro"):
+        diagnostic = "System Wirelog candidate lacks iteration-limit reporting v1."
         successful_scenario(base, kind, kind, "compatible", "fallback",
                             messages=[diagnostic])
         setup_failure_scenario(base, "nofallback-" + kind, kind, "compatible",
                                ["--wrap-mode=nofallback"], [diagnostic, NOFALLBACK])
         setup_failure_scenario(base, "fallback-" + kind, "compatible", kind,
                                ["--force-fallback-for=wirelog"],
-                               ["Pinned Wirelog fallback lacks easy snapshot completeness v1"])
+                               ["Pinned Wirelog fallback lacks iteration-limit reporting v1"])
 
 
 print("Wirelog dependency boundary: OK")

@@ -74,16 +74,16 @@ int main(void) {
   return result;
 }
 '''
-# Same-version providers can still expose successful partial snapshots.
-wirelog_snapshot_probe = '''
-#include <wirelog/wirelog-easy.h>
-#if !defined(WIRELOG_EASY_SNAPSHOT_COMPLETENESS_VERSION) || WIRELOG_EASY_SNAPSHOT_COMPLETENESS_VERSION < 1
-#error Wirelog easy snapshot completeness v1 is required
+# The facade must report iteration limits instead of returning partial models.
+wirelog_iteration_limit_probe = '''
+#include <wirelog/wirelog.h>
+#if !defined(WIRELOG_ITERATION_LIMIT_VERSION) || WIRELOG_ITERATION_LIMIT_VERSION < 1
+#error Wirelog iteration-limit reporting v1 is required
 #endif
-int main(void) { return 0; }
+int main(void) { return WIRELOG_ERR_ITERATION_LIMIT == WIRELOG_OK; }
 '''
-wirelog_snapshot_system_error = 'System Wirelog candidate lacks easy snapshot completeness v1.'
-wirelog_snapshot_fallback_error = 'Pinned Wirelog fallback lacks easy snapshot completeness v1; apply package diffs.'
+wirelog_iteration_limit_system_error = 'System Wirelog candidate lacks iteration-limit reporting v1.'
+wirelog_iteration_limit_fallback_error = 'Pinned Wirelog fallback lacks iteration-limit reporting v1.'
 
 wirelog_source_signature_error = 'System Wirelog candidate lacks source-query v1 signatures.'
 wirelog_source_link_error = 'System Wirelog candidate cannot link source-query v1 functions.'
@@ -109,7 +109,7 @@ wirelog_fallback_signature_error = (
 )
 wirelog_nofallback_error = (
   '--wrap-mode=nofallback refuses the pinned Wirelog fallback required '
-  + 'to satisfy wirelog_program_relation_has_input, source-query v1 and easy snapshot completeness v1.'
+  + 'to satisfy wirelog_program_relation_has_input, source-query v1 and iteration-limit reporting v1.'
 )
 
 wirelog_force_fallback = (
@@ -142,10 +142,10 @@ if not wirelog_force_fallback
         dependencies : wirelog_system_candidate,
         name : 'system Wirelog source-query v1 link')
       wirelog_system_rejection = wirelog_source_link_error
-    elif not cc.compiles(wirelog_snapshot_probe,
+    elif not cc.compiles(wirelog_iteration_limit_probe,
         dependencies : wirelog_system_candidate,
-        name : 'system Wirelog easy snapshot completeness v1')
-      wirelog_system_rejection = wirelog_snapshot_system_error
+        name : 'system Wirelog iteration-limit reporting v1')
+      wirelog_system_rejection = wirelog_iteration_limit_system_error
     else
       wirelog_dep = wirelog_system_candidate
     endif
@@ -163,9 +163,17 @@ if not wirelog_dep.found()
     error(wirelog_system_rejection + ' ' + wirelog_nofallback_error)
   endif
 
+  wirelog_fallback_options = ['tests=false', 'documentation=false', 'benchmarks=false']
+  # GCC 16 on x86-64 Linux can fail to link Wirelog with -O3 and LTO.
+  # A custom build type keeps Meson from replacing Wirelog's -Os with -O3.
+  if (host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64'
+      and cc.get_id() == 'gcc' and cc.version().version_compare('>=16')
+      and cc.version().version_compare('<17'))
+    wirelog_fallback_options += ['buildtype=custom', 'optimization=s', 'debug=false']
+  endif
   wirelog_proj = subproject('wirelog',
     version : wirelog_version,
-    default_options : ['tests=false', 'documentation=false', 'benchmarks=false'],
+    default_options : wirelog_fallback_options,
   )
   wirelog_consumer_args = []
   if host_machine.system() == 'windows'
@@ -198,11 +206,11 @@ if not wirelog_dep.found()
     error(wirelog_source_fallback_error)
   endif
 
-  if not cc.compiles(wirelog_snapshot_probe,
+  if not cc.compiles(wirelog_iteration_limit_probe,
       args : wirelog_consumer_args,
       include_directories : [wirelog_inc, wirelog_src_inc],
-      name : 'pinned Wirelog easy snapshot completeness v1')
-    error(wirelog_snapshot_fallback_error)
+      name : 'pinned Wirelog iteration-limit reporting v1')
+    error(wirelog_iteration_limit_fallback_error)
   endif
 
   wirelog_dep = declare_dependency(
