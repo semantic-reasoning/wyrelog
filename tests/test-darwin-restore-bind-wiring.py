@@ -1135,8 +1135,17 @@ not used on it.
   top-level ``return;`` after it and closes before the force.  The force
   relies on the policy write to serialize it against every other restore
   writer, so it is never called outside one; and no other source under
-  wyrelog/ calls it (E_TENANT_FORCE_SERIALIZED, #1619).  Not judged: a
-  conditional return in that block, or a finish behind a helper.
+  wyrelog/ calls it (E_TENANT_FORCE_SERIALIZED, #1619).  A finish here is
+  a call of any of wyl_daemon_policy_write_finish,
+  wyl_daemon_policy_write_finish_result, wyl_daemon_policy_write_finalize
+  and wyl_daemon_policy_write_clear.  The same rule holds the graph
+  lifecycle routes to the write: graph_seal_handler and
+  graph_reconcile_handler each take one wyl_daemon_policy_write_acquire
+  and then make the file's only call of their handle function
+  (wyl_handle_seal_fact_graph, wyl_handle_reconcile_fact_graph_for_restore)
+  with no finish between.  Not judged: a conditional return in that block,
+  a finish behind a helper, or a helper that hides a release or sets the
+  lease to NULL.
 
 Admission rules (check_prepare_source), on
 wyrelog/fact/offline-restore-prepare-private.c with c_code_only:
@@ -3614,6 +3623,21 @@ HTTP_SOURCE = "wyrelog/daemon/http.c"
 HTTP_FORCE_HANDLER = "facts_route_handler"
 HTTP_WRITE_ACQUIRE = "wyl_daemon_policy_write_acquire"
 HTTP_WRITE_FINISH = "wyl_daemon_policy_write_finish_result"
+# Every call that ends a policy write, so a finish spelled another way still
+# counts as one.
+HTTP_WRITE_FINISHES = (
+    "wyl_daemon_policy_write_finish",
+    HTTP_WRITE_FINISH,
+    "wyl_daemon_policy_write_finalize",
+    "wyl_daemon_policy_write_clear",
+)
+# The graph lifecycle routes that hold the policy write around their handle
+# call (#1619 D3): each handler and the handle function only it calls.
+HTTP_GRAPH_WRITE_HANDLERS = (
+    ("graph_seal_handler", "wyl_handle_seal_fact_graph"),
+    ("graph_reconcile_handler",
+     "wyl_handle_reconcile_fact_graph_for_restore"),
+)
 PREPARE_SOURCE = "wyrelog/fact/offline-restore-prepare-private.c"
 LOCATOR_SOURCE = "wyrelog/fact/graph-locator-private.c"
 SHAPE_CORE = "darwin_post_publish_namespace"
@@ -6382,13 +6406,15 @@ def check_http_source(source: str) -> None:
     handler = function_body(source, HTTP_FORCE_HANDLER)
     force = call_positions(handler, TENANT_FORCE_CLEAR)
     acquire = call_positions(handler, HTTP_WRITE_ACQUIRE)
-    finish = call_positions(handler, HTTP_WRITE_FINISH)
+    finish = sorted(at for name in HTTP_WRITE_FINISHES
+                    for at in call_positions(handler, name))
     # The handler takes a policy write in more than one branch: the force
     # follows one acquire, and a finish follows the force before the next
     # one.  Between that acquire and the force the one finish allowed is
     # the receipt branch's, which returns before its block closes, and the
     # force lies after that block.  Not judged: a finish whose return is
-    # itself conditional, or one reached through a helper function.
+    # itself conditional, one reached through a helper function, or a
+    # helper that hides a release or sets the lease to NULL.
     before = [at for at in acquire if len(force) == 1 and at < force[0]]
     after = [at for at in acquire if len(force) == 1 and at > force[0]]
     early = [at for at in finish
@@ -6406,8 +6432,24 @@ def check_http_source(source: str) -> None:
             f" {HTTP_WRITE_FINISH} between, in a block that returns and"
             f" closes before the force, and before the {HTTP_WRITE_FINISH}"
             f" that follows the force, ahead of any later"
-            f" {HTTP_WRITE_ACQUIRE}"
+            f" {HTTP_WRITE_ACQUIRE}; a finish is any of"
+            f" {', '.join(HTTP_WRITE_FINISHES)}"
         )
+    for name, call in HTTP_GRAPH_WRITE_HANDLERS:
+        body = function_body(source, name)
+        calls = call_positions(body, call)
+        acquire = call_positions(body, HTTP_WRITE_ACQUIRE)
+        between = [at for name_ in HTTP_WRITE_FINISHES
+                   for at in call_positions(body, name_)
+                   if acquire and calls and acquire[0] < at < calls[0]]
+        if (count_calls(source, call) != 1 or len(calls) != 1
+                or len(acquire) != 1 or acquire[0] > calls[0] or between):
+            raise ContractError(
+                f"E_TENANT_FORCE_SERIALIZED: {call} must be called exactly"
+                f" once in {HTTP_SOURCE}, inside {name}, after its one"
+                f" {HTTP_WRITE_ACQUIRE} and with no policy write finish"
+                " between"
+            )
 
 
 def http_finish_returns(text: str, finish: int, force: int) -> bool:
@@ -9154,6 +9196,31 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg)
     }
     if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)
       rc = wyl_daemon_policy_write_finish_result (&write, rc);
+}
+
+static void
+graph_seal_handler (SoupServer *server, SoupServerMessage *msg)
+{
+  g_auto (WylDaemonPolicyWrite) write = { 0 };
+  wyrelog_error_t rc = wyl_daemon_policy_write_acquire (ctx, msg,
+          WYL_DAEMON_POLICY_WRITE_OWNER_GRAPH_SEAL, &write);
+  if (rc == WYRELOG_E_OK) {
+    rc = wyl_handle_seal_fact_graph (ctx->handle, write.lease,
+            &lookup.info, 50 * 1000, &outcome);
+  }
+}
+
+static void
+graph_reconcile_handler (SoupServer *server, SoupServerMessage *msg)
+{
+  g_auto (WylDaemonPolicyWrite) write = { 0 };
+  wyrelog_error_t rc = wyl_daemon_policy_write_acquire (ctx, msg,
+          WYL_DAEMON_POLICY_WRITE_OWNER_GRAPH_RECONCILE, &write);
+  if (rc == WYRELOG_E_OK) {
+    handled = TRUE;
+    rc = wyl_handle_reconcile_fact_graph_for_restore (ctx->handle,
+            write.lease, &lookup.info, 50 * 1000, &outcome);
+  }
 }
 """
 
@@ -18170,7 +18237,52 @@ def http_else_added(lines: str):
     return replace(HTTP_COMMIT_ELSE_LINE, HTTP_COMMIT_ELSE_LINE + lines, 1)
 
 
+HTTP_SEAL_ACQUIRE_LINES = (
+    "  wyrelog_error_t rc = wyl_daemon_policy_write_acquire (ctx, msg,\n"
+    "          WYL_DAEMON_POLICY_WRITE_OWNER_GRAPH_SEAL, &write);\n"
+)
+HTTP_RECONCILE_ACQUIRE_LINES = (
+    "  wyrelog_error_t rc = wyl_daemon_policy_write_acquire (ctx, msg,\n"
+    "          WYL_DAEMON_POLICY_WRITE_OWNER_GRAPH_RECONCILE, &write);\n"
+)
+HTTP_RECONCILE_CALL_LINES = (
+    "    rc = wyl_handle_reconcile_fact_graph_for_restore (ctx->handle,\n"
+    "            write.lease, &lookup.info, 50 * 1000, &outcome);\n"
+)
+
 HTTP_MUTANTS = (
+    ("http: a plain finish before the force", replace(
+        HTTP_FORCE_LINES,
+        "    wyl_daemon_policy_write_finish (&write);\n" + HTTP_FORCE_LINES, 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: a clear before the force", replace(
+        HTTP_FORCE_LINES,
+        "    wyl_daemon_policy_write_clear (&write);\n" + HTTP_FORCE_LINES, 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: graph seal without its policy write", replace(
+        HTTP_SEAL_ACQUIRE_LINES,
+        "  wyrelog_error_t rc = WYRELOG_E_OK;\n", 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: graph reconcile without its policy write", replace(
+        HTTP_RECONCILE_ACQUIRE_LINES,
+        "  wyrelog_error_t rc = WYRELOG_E_OK;\n", 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: graph reconcile before its policy write", lambda text: text
+     .replace(HTTP_RECONCILE_CALL_LINES, "", 1)
+     .replace(HTTP_RECONCILE_ACQUIRE_LINES,
+              "  wyrelog_error_t rc = WYRELOG_E_OK;\n"
+              + HTTP_RECONCILE_CALL_LINES.replace("    rc =", "  rc =", 1)
+              + HTTP_RECONCILE_ACQUIRE_LINES.replace(
+                  "  wyrelog_error_t rc =", "  rc =", 1), 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: graph reconcile after a finalize", replace(
+        "    handled = TRUE;\n",
+        "    handled = TRUE;\n"
+        "    wyl_daemon_policy_write_finalize (&write);\n", 1),
+     "E_TENANT_FORCE_SERIALIZED"),
+    ("http: a second graph reconcile caller in the file", lambda text: text
+     + "\nstatic void\nother_handler (void)\n{\n"
+     + HTTP_RECONCILE_CALL_LINES + "}\n", "E_TENANT_FORCE_SERIALIZED"),
     ("http: force clear after the policy write finishes",
      lambda text: http_force_moved(text, HTTP_FINISH_LINES, "}\n"),
      "E_TENANT_FORCE_SERIALIZED"),

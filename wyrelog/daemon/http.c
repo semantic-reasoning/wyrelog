@@ -794,7 +794,8 @@ typedef enum
   X (FACT_RESTORE, fact_restore) \
   X (RULE_PACK_REGISTER, rule_pack_register) \
   X (DATA_CREDENTIAL, data_credential) \
-  X (FACT_PHYSICAL_QUOTA_RECOMPUTE, fact_physical_quota_recompute)
+  X (FACT_PHYSICAL_QUOTA_RECOMPUTE, fact_physical_quota_recompute) \
+  X (GRAPH_RECONCILE, graph_reconcile)
 
 typedef enum
 {
@@ -15218,6 +15219,134 @@ graph_seal_handler (SoupServer *server, SoupServerMessage *msg,
   set_graph_mutation_json (msg, tenant, graph, "sealed", TRUE);
 }
 
+/* Recover a graph a forced restore clear left DEGRADED, or SEALED with a
+ * WAL-family name, so a restore can begin again (#1619).  The graph ends
+ * SEALED and never serves, so the operation runs under an active or a sealed
+ * tenant alike: it is authorized as critical system administration at the
+ * default tenant, the way the graph-scope restore authenticates, and no
+ * tenant gate applies.  Order: authorization, policy write, registry lookup,
+ * then the handle (root writer lease, coordinator).
+ *
+ * The answer is chosen from the outcome before the return code, and never
+ * from the store's own result, which is diagnostics only:
+ * - outcome unknown: 500 graph_mutation_failed;
+ * - an error after a durable change: 500 graph_mutation_failed, never the
+ *   409 that says nothing changed;
+ * - a graph the registry does not hold: 404 graph_not_found, the only 404;
+ * - BUSY, which is also how the store's STALE reaches here: 503
+ *   graph_mutation_unavailable;
+ * - a pending restore (CONFLICT): 409 graph_restore_pending;
+ * - any other refusal of the graph, nothing durable: 409
+ *   graph_not_reconcilable.  A SEALED graph's committed WAL rows may still
+ *   have been folded into its main without a lifecycle change;
+ * - OK: 200 with state sealed.
+ * A failure to take the policy write or read the registry comes before any
+ * graph is examined and answers as the seal's does: 503 when retryable,
+ * else 500 graph_mutation_failed.
+ *
+ * Only a durable change is audited, as graph_reconcile.  Its outcome names
+ * the path: sealed for a DEGRADED graph validated and sealed, absorbed for a
+ * SEALED graph whose WAL was folded, each suffixed _failed when the call
+ * then failed (an error or an unknown outcome); a partial fold, which
+ * changed the main and was then refused, is absorbed_failed.  The batch slot
+ * says engine_not_evicted when the runtime engine was left in place.  A
+ * SEALED graph with nothing to fold, or an unchanged replay, emits nothing. */
+static void
+graph_reconcile_handler (SoupServer *server, SoupServerMessage *msg,
+    const char *path, GHashTable *query, gpointer user_data)
+{
+  (void) path;
+
+  if (g_strcmp0 (soup_server_message_get_method (msg), "POST") != 0) {
+    set_json_error (msg, 405, "method_not_allowed");
+    return;
+  }
+
+  const gchar *tenant = lookup_required_query_string (query, "tenant");
+  const gchar *graph = lookup_required_query_string (query, "graph");
+  if (!wyl_policy_store_tenant_id_is_valid (tenant) ||
+#ifdef WYL_HAS_FACT_STORE
+      !fact_http_customer_name_is_valid (graph)
+#else
+      graph == NULL
+#endif
+      ) {
+    set_json_error (msg, 400, "invalid_graph_request");
+    return;
+  }
+
+#ifndef WYL_HAS_FACT_STORE
+  (void) server;
+  (void) user_data;
+  set_json_error (msg, 409, "graph_not_reconcilable");
+#else
+  WylDaemonHttpContext *ctx = user_data;
+  g_autofree gchar *actor = NULL;
+  g_autoptr (GHashTable) auth_query = copy_query_with_tenant (query,
+          WYL_TENANT_DEFAULT);
+  if (!authorize_guarded_session_action (server, msg, auth_query, ctx,
+      "wr.sys.admin", WYL_TENANT_DEFAULT, "graph_auth_required",
+      "invalid_graph_auth", "graph_denied", "graph_auth_failed", &actor))
+    return;
+
+  g_auto (WylDaemonPolicyWrite) write = { 0 };
+  wyrelog_error_t rc = wyl_daemon_policy_write_acquire (ctx, msg,
+          WYL_DAEMON_POLICY_WRITE_OWNER_GRAPH_RECONCILE, &write);
+  WylFactGraphReconcileForRestoreOutcome outcome = { 0 };
+  gboolean handled = FALSE;
+  if (rc == WYRELOG_E_OK) {
+    GraphLookupCtx lookup = { 0 };
+    rc = lookup_fact_graph (write.store, tenant, graph, &lookup);
+    if (rc == WYRELOG_E_OK && !lookup.found)
+      rc = WYRELOG_E_NOT_FOUND;
+    if (rc == WYRELOG_E_OK) {
+      handled = TRUE;
+      rc = wyl_handle_reconcile_fact_graph_for_restore (ctx->handle,
+              write.lease, &lookup.info, 50 * 1000, &outcome);
+    }
+    graph_lookup_clear (&lookup);
+  }
+  if (!handled && rc == WYRELOG_E_NOT_FOUND) {
+    set_json_error (msg, 404, "graph_not_found");
+    return;
+  }
+  if (!handled) {
+    set_json_error (msg, rc == WYRELOG_E_BUSY ? 503 : 500,
+        rc == WYRELOG_E_BUSY ? "graph_mutation_unavailable"
+        : "graph_mutation_failed");
+    return;
+  }
+  gboolean failed = rc != WYRELOG_E_OK || outcome.outcome_unknown;
+  /* Discarded like the seal's: the change is durable by now, and an
+   * audit-store fault must not change the answer. */
+  if (outcome.durable_applied)
+    (void) emit_fact_lifecycle_audit (ctx, actor != NULL ? actor : "",
+        tenant, graph, "graph_reconcile",
+        outcome.engine_evicted ? "" : "engine_not_evicted",
+        outcome.validated ? (failed ? "sealed_failed" : "sealed")
+        : (failed ? "absorbed_failed" : "absorbed"),
+        ensure_request_id_header (msg));
+  if (outcome.outcome_unknown
+      || (rc != WYRELOG_E_OK && outcome.durable_applied)) {
+    set_json_error (msg, 500, "graph_mutation_failed");
+    return;
+  }
+  if (rc == WYRELOG_E_BUSY) {
+    set_json_error (msg, 503, "graph_mutation_unavailable");
+    return;
+  }
+  if (rc == WYRELOG_E_CONFLICT) {
+    set_json_error (msg, 409, "graph_restore_pending");
+    return;
+  }
+  if (rc != WYRELOG_E_OK) {
+    set_json_error (msg, 409, "graph_not_reconcilable");
+    return;
+  }
+  set_graph_mutation_json (msg, tenant, graph, "sealed", TRUE);
+#endif
+}
+
 #ifdef WYL_HAS_FACT_STORE
 static void
 graph_lookup_clear (GraphLookupCtx *ctx)
@@ -22884,7 +23013,8 @@ remote_human_route (const gchar *method, const gchar *path)
     "/auth/logout", "/auth/mfa/enroll/start", "/auth/mfa/enroll/confirm",
     "/users", "/tenants/create", "/tenants/seal", "/tenants/unseal",
     "/tenants/transfer-owner", "/tenants/delete",
-    "/graphs/create", "/graphs/seal", "/facts/schema/register",
+    "/graphs/create", "/graphs/seal", "/graphs/reconcile",
+    "/facts/schema/register",
     "/facts/rule-pack/register", "/decide", "/policy/permissions/grant",
     "/policy/permissions/transition", "/policy/permissions/revoke",
     "/policy/roles/grant", "/policy/roles/revoke",
@@ -23099,6 +23229,8 @@ wyl_daemon_start_http_server_with_runtime (const WylDaemonOptions *opts,
       graph_create_handler, ctx, NULL);
   wyl_daemon_http_add_exact_handler (server, "/graphs/seal",
       graph_seal_handler, ctx, NULL);
+  wyl_daemon_http_add_exact_handler (server, "/graphs/reconcile",
+      graph_reconcile_handler, ctx, NULL);
   wyl_daemon_http_add_exact_handler (server, "/graphs",
       graphs_list_handler, ctx, NULL);
   wyl_daemon_http_add_exact_handler (server, "/decide", decide_handler,

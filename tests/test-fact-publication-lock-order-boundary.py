@@ -39,6 +39,7 @@ handle_restore_reconcile = body(
 )
 admission_acquire = body(handle, "wyl_handle_fact_replay_admission_acquire")
 facts_route = body(http, "facts_route_handler")
+graph_reconcile = body(http, "graph_reconcile_handler")
 policy_write_acquire = body(http, "wyl_daemon_policy_write_acquire")
 
 # Fair scheduler admission is a separate API that callers must complete before
@@ -104,6 +105,21 @@ steps = [
 ]
 assert steps == sorted(steps), steps
 assert "admission" not in handle_restore_reconcile
+
+# Its route (#1619) authorizes, takes the policy write, reads the registry,
+# then calls the handle, which takes the coordinator: the daemon order of
+# ADR 0007.  Nothing is published, so the route takes no replay admission.
+steps = [
+    graph_reconcile.index("authorize_guarded_session_action"),
+    graph_reconcile.index("wyl_daemon_policy_write_acquire"),
+    graph_reconcile.index("lookup_fact_graph"),
+    graph_reconcile.index("wyl_handle_reconcile_fact_graph_for_restore"),
+]
+assert steps == sorted(steps), steps
+assert graph_reconcile.count("wyl_daemon_policy_write_acquire") == 1
+assert graph_reconcile.count("wyl_handle_reconcile_fact_graph_for_restore") \
+    == 1
+assert "admission" not in graph_reconcile
 
 # The sequencer must retain the artifact lease through runtime publication,
 # and must take the policy fence after the runtime writer has closed admission.

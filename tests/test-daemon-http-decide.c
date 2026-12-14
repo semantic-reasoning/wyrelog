@@ -1145,17 +1145,17 @@ check_exact_route_probe_framework (SoupServer *server, const gchar *base_url)
   wyl_daemon_http_route_registration_counts_for_test (server, &total,
       &prefixes, &raw_singletons, &exact_singletons);
 #if defined(WYL_HAS_AUDIT) && defined(WYL_HAS_FACT_STORE)
+  const guint expected_total = 51;
+  const guint expected_exact = 46;
+#elif defined(WYL_HAS_FACT_STORE)
   const guint expected_total = 50;
   const guint expected_exact = 45;
-#elif defined(WYL_HAS_FACT_STORE)
-  const guint expected_total = 49;
-  const guint expected_exact = 44;
 #elif defined(WYL_HAS_AUDIT)
+  const guint expected_total = 47;
+  const guint expected_exact = 42;
+#else
   const guint expected_total = 46;
   const guint expected_exact = 41;
-#else
-  const guint expected_total = 45;
-  const guint expected_exact = 40;
 #endif
   if (total != expected_total || prefixes != 5 || raw_singletons != 0
       || exact_singletons != expected_exact
@@ -1232,7 +1232,11 @@ check_exact_route_probe_framework (SoupServer *server, const gchar *base_url)
       return rc;
   }
   const gchar *ownership_paths[] = { "/tenants/show", "/tenants/transfer-owner",
-                                     "/facts/quota/physical/recompute", "/facts/schema/list" };
+                                     "/facts/quota/physical/recompute",
+                                     "/facts/schema/list",
+                                     "/graphs/reconcile" };
+  /* Each path owns codes 33000 + i * 13 through + 12; the probe below
+   * starts past the last. */
   for (gsize i = 0; i < G_N_ELEMENTS (ownership_paths); i++) {
     guint canonical_status = 405;
 #ifndef WYL_HAS_FACT_STORE
@@ -1254,7 +1258,7 @@ check_exact_route_probe_framework (SoupServer *server, const gchar *base_url)
       "/facts/schema/list?tenant=__wr_default&graph=orders", NULL, NULL,
       &status, &body) != 0 || status != 503
       || g_strcmp0 (body, "{\"error\":\"fact_store_disabled\"}") != 0)
-    return 33052;
+    return 33065;
   g_clear_pointer (&body, g_free);
 #endif
   if (!wyl_daemon_http_exact_route_probe_snapshot_for_test (server,
@@ -20148,6 +20152,7 @@ static const PolicyWriteOwnerFaultCase policy_write_owner_fault_cases[] = {
    500, "data_credential_failed"},
   {20, "fact_physical_quota_recompute", 0, 500,
    "fact_physical_quota_recompute_failed"},
+  {21, "graph_reconcile", 0, 500, "graph_mutation_failed"},
 };
 
 static wyrelog_error_t
@@ -20534,6 +20539,15 @@ policy_write_owner_fault_invoke_http (ServiceDenialEnv *env,
       path = "/facts/quota/physical/recompute";
       query = g_strdup_printf ("tenant=%s&graph=owner-fault&%s", WYL_TENANT_DEFAULT, guard);
       break;
+    case 21:
+      /* An ACTIVE graph is refused after the handle ran, 409
+       * graph_not_reconcilable, so the write is finished on a refusal. */
+      if (policy_write_owner_fault_prepare_facts (env, FALSE, FALSE) != 0)
+        return 19;
+      path = "/graphs/reconcile";
+      query = g_strdup_printf ("tenant=%s&graph=owner-fault&%s",
+              WYL_TENANT_DEFAULT, guard);
+      break;
     default:
       return 8;
   }
@@ -20575,7 +20589,7 @@ policy_write_owner_fault_invoke_http (ServiceDenialEnv *env,
 static gint
 check_policy_write_all_owner_faults (void)
 {
-  G_STATIC_ASSERT (G_N_ELEMENTS (policy_write_owner_fault_cases) == 21);
+  G_STATIC_ASSERT (G_N_ELEMENTS (policy_write_owner_fault_cases) == 22);
   G_STATIC_ASSERT (POLICY_WRITE_OWNER_FAULT_MODE_COUNT == 2);
   for (guint mode = 0; mode < POLICY_WRITE_OWNER_FAULT_MODE_COUNT; mode++) {
     for (gsize i = 0; i < G_N_ELEMENTS (policy_write_owner_fault_cases); i++) {
@@ -20585,7 +20599,10 @@ check_policy_write_all_owner_faults (void)
           || test_case->acquire_code == NULL)
         return 2999;
       ServiceDenialEnv env = { 0 };
-      gint error_base = 3000 + (gint) mode * 400 + (gint) i * 20;
+      /* Each case owns codes base..base + 5 at a stride of 20, so a mode's
+       * 22 cases end below base + 440 and the next mode starts 500 on:
+       * 3000..3425 and 3500..3925, clear of every other code here. */
+      gint error_base = 3000 + (gint) mode * 500 + (gint) i * 20;
       gint result = service_denial_env_init (&env, TRUE,
               test_case->owner != 15, test_case->owner != 15);
       if (result != 0) {
@@ -20649,11 +20666,13 @@ check_policy_write_all_owner_faults (void)
               acquire_mode ? test_case->acquire_status :
               test_case->owner <= 2 ? 0 :
               test_case->owner == 17 ? 500 :
-              test_case->owner == 20 ? recompute_status : 200,
+              test_case->owner == 20 ? recompute_status :
+              test_case->owner == 21 ? 409 : 200,
               acquire_mode ? test_case->acquire_code :
               test_case->owner <= 2 ? "non_http" :
               test_case->owner == 17 ? "restore_operation_failed" :
-              test_case->owner == 20 ? recompute_code : "success",
+              test_case->owner == 20 ? recompute_code :
+              test_case->owner == 21 ? "graph_not_reconcilable" : "success",
               test_case->owner,
               test_case->name, acquire_mode ? 0 : test_case->resources,
               acquire_mode ? 0 : test_case->owner == 17 ? 2 : 1,

@@ -131,6 +131,7 @@ UNSUPPORTED: dict[str, str] = {}
 
 PENDING: dict[str, tuple[str, ...]] = {
     "/facts/schema/list": ("fact", "schema", "list"),
+    "/graphs/reconcile": ("graph", "reconcile"),
 }
 
 # The function in wyctl.c that dispatches the next step after each prefix.

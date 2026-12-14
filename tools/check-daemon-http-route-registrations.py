@@ -87,6 +87,7 @@ ROUTES = (
               "tenant_data_credential_revoke_handler"),
     RouteSpec("/graphs/create", "graph_create_handler"),
     RouteSpec("/graphs/seal", "graph_seal_handler"),
+    RouteSpec("/graphs/reconcile", "graph_reconcile_handler"),
     RouteSpec("/graphs", "graphs_list_handler"),
     RouteSpec("/decide", "decide_handler"),
     RouteSpec("/policy/permissions/grant", "policy_permission_grant_handler"),
@@ -123,6 +124,9 @@ ISSUE_719_EXACT_PATHS = {
 }
 ISSUE_1512_EXACT_PATHS = {
     "/facts/quota/physical/recompute",
+}
+ISSUE_1619_EXACT_PATHS = {
+    "/graphs/reconcile",
 }
 PREEXISTING_EXACT_PATHS = {
     "/service-management-authority/arm",
@@ -179,6 +183,7 @@ PENDING_RAW_SINGLETONS = {
     if spec.path not in PREFIX_PATHS | ISSUE_719_EXACT_PATHS
     | PREEXISTING_EXACT_PATHS | ISSUE_720_EXACT_PATHS | SCHEMA_READ_EXACT_PATHS
     | ISSUE_1213_EXACT_PATHS | ISSUE_1474_EXACT_PATHS | ISSUE_1512_EXACT_PATHS
+    | ISSUE_1619_EXACT_PATHS
 }
 EXPECTED_BY_PATH = {spec.path: spec for spec in ROUTES}
 

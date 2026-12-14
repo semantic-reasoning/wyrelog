@@ -1,8 +1,8 @@
 {
-  "aggregate": "a52e7658afd033a52cb5244d9c6bdcbb6faf98a87a50c61fa8498c4c3a6fd474",
+  "aggregate": "8086a81bb5eee2f5442a5fecc5c80ebcc8195df8a4e9938b83da12445cfb726d",
   "directives": {
-    "count": 619,
-    "sha256": "e494faa3dbcd31de7906af3f29823bdca521c23db7f63d85fe9c3adca82a00cf"
+    "count": 625,
+    "sha256": "e188d609b00f6399bf1d4e7c3f10b6d91730f2752c15090f146ef80dd69b117f"
   },
   "functions": {
     "direct_permission_mutation_handler": "96a5a83b20c41cb6c2aef671c721d732730956cf2026d7308b0442c045c18e31",
@@ -14,6 +14,7 @@
     "facts_quota_handler": "9ff4f019e3007fcf028c21f19e292a2d877c2110fd66291b514c05c3807a181f",
     "facts_route_handler": "4ed1e70d449af1f3bec8e10ab75ff3b4136652f692bd36894ac61ef23312ecb2",
     "graph_create_handler": "afd4f3bbe34444a8ddc8676dc69cd998cafc548c2ba5897fd2998ba9e1e8f381",
+    "graph_reconcile_handler": "28de9ea8ef023a68857337ec2a9d86d1a03ccb31c7c77b8705aec332755f8dde",
     "graph_seal_handler": "994aafd22f8bc36b79837e7f75493bde00beb1d1f1a2eece6294214066f93330",
     "lookup_fact_graph": "ef88e73e3c610e8f93838f7d90f50950eaf10103745804bfa9806bb180267db7",
     "mfa_enroll_confirm_handler": "f633de54f079dd8374cc10d84e01563380f2a723b4f1f05b687276ed72bd0c4c",
@@ -87,8 +88,8 @@
     "wyl_daemon_policy_write_record_primary": "fd545eb0aa25baaf932a661079bf4cf18a04b49204f08d86f45db4ebbfae4e30"
   },
   "owners": {
-    "count": 21,
-    "sha256": "f74320d81036abe8e4241ffb9edb1ca98da66535c38eca964eec7cc0aadc23d9"
+    "count": 22,
+    "sha256": "3d38aa9c190dc34053ce9d76b590e92a7bba287e8d734c8ac7107b7f59c0b4ac"
   },
   "profile": "raw-conditional-declarations-v1",
   "rationale": "Reviewed full raw conditional declarations for WRITE intervals and their store-consuming helper closure.",

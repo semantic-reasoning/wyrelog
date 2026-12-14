@@ -37,6 +37,7 @@ FUNCTIONS = (
     "wyl_daemon_http_context_rotate_access_token_key",
     "tenant_mutation_handler", "tenant_transfer_owner_handler", "mutate_tenant_transfer",
     "graph_create_handler", "facts_quota_handler", "facts_physical_quota_recompute_handler", "graph_seal_handler",
+    "graph_reconcile_handler",
     "facts_graph_update_handler", "facts_graph_update_commit",
     "schema_register_handler", "rule_pack_register_handler",
     "facts_route_handler", "direct_permission_mutation_handler",
@@ -79,6 +80,8 @@ OWNER_INVENTORY = {
     "facts_quota_handler":
         ("WYL_DAEMON_POLICY_WRITE_OWNER_FACT_QUOTA_CONFIGURE",),
     "graph_seal_handler": ("WYL_DAEMON_POLICY_WRITE_OWNER_GRAPH_SEAL",),
+    "graph_reconcile_handler":
+        ("WYL_DAEMON_POLICY_WRITE_OWNER_GRAPH_RECONCILE",),
     "schema_register_handler":
         ("WYL_DAEMON_POLICY_WRITE_OWNER_SCHEMA_REGISTER",),
     "rule_pack_register_handler":
@@ -111,13 +114,18 @@ TEST_ONLY_OWNER_FUNCTIONS = {
 }
 FACT_STORE_OWNER_FUNCTIONS = {
     "graph_create_handler", "facts_quota_handler", "facts_physical_quota_recompute_handler", "schema_register_handler",
-    "rule_pack_register_handler", "facts_route_handler",
+    "rule_pack_register_handler", "facts_route_handler", "graph_reconcile_handler",
     "service_credential_operation_reconcile_execute",
     "service_credential_operation_recover_execute",
 }
 FACT_STORE_DISABLED_STUBS = {
     "graph_create_handler", "facts_quota_handler", "facts_physical_quota_recompute_handler", "schema_register_handler",
-    "rule_pack_register_handler", "facts_route_handler",
+    "rule_pack_register_handler", "facts_route_handler", "graph_reconcile_handler",
+}
+# The refusal each stub answers when it is not fact_store_disabled.  The
+# graph reconcile route (#1619) refuses as a graph it cannot reconcile.
+FACT_STORE_DISABLED_STUB_ERRORS = {
+    "graph_reconcile_handler": '"graph_not_reconcilable"',
 }
 FACT_STORE_FEATURE_MARKER = """#ifdef WYL_HAS_FACT_STORE
 enum
@@ -152,12 +160,14 @@ OWNER_TABLE = (
     ("RULE_PACK_REGISTER", "rule_pack_register"),
     ("DATA_CREDENTIAL", "data_credential"),
     ("FACT_PHYSICAL_QUOTA_RECOMPUTE", "fact_physical_quota_recompute"),
+    ("GRAPH_RECONCILE", "graph_reconcile"),
 )
 ALLOW_ACQUIRE = {
     "wyl_daemon_policy_write_acquire",
     "wyl_daemon_http_context_rotate_access_token_key",
     "tenant_mutation_handler", "tenant_transfer_owner_handler", "tenant_recovery_attempt_before_authorization",
     "graph_create_handler", "facts_quota_handler", "facts_physical_quota_recompute_handler", "graph_seal_handler",
+    "graph_reconcile_handler",
     "schema_register_handler", "rule_pack_register_handler",
     "facts_route_handler", "facts_graph_update_handler",
     "direct_permission_mutation_handler", "policy_permission_transition_handler",
@@ -185,7 +195,7 @@ ALLOW_MUTATORS = ALLOW_ACQUIRE | {
 }
 PROTECTED_HANDLERS = {
     "tenant_mutation_handler", "tenant_transfer_owner_handler", "graph_create_handler", "facts_quota_handler", "facts_physical_quota_recompute_handler",
-    "graph_seal_handler",
+    "graph_seal_handler", "graph_reconcile_handler",
     "schema_register_handler", "rule_pack_register_handler",
     "facts_route_handler",
     "direct_permission_mutation_handler", "policy_permission_transition_handler",
@@ -594,7 +604,7 @@ def validate_owner_fault_matrix_source(source):
     invoke_values=[value for _,value in invoke[0][2]]
     required_sequences=(
         ("G_STATIC_ASSERT","(","G_N_ELEMENTS","(",
-            "policy_write_owner_fault_cases",")","==","21",")",";"),
+            "policy_write_owner_fault_cases",")","==","22",")",";"),
         ("G_STATIC_ASSERT","(","POLICY_WRITE_OWNER_FAULT_MODE_COUNT","==",
             "2",")",";"),
         ("for","(","guint","mode","=","0",";","mode","<",
@@ -829,6 +839,7 @@ def raw_global_invariants(tokens, defs, check_directives=True):
         "graph_create_handler": (exact,'"/graphs/create"'),
         "facts_quota_handler": (exact,'"/facts/quota"'),
         "graph_seal_handler": (exact,'"/graphs/seal"'),
+        "graph_reconcile_handler": (exact,'"/graphs/reconcile"'),
         "schema_register_handler": (exact,'"/facts/schema/register"'),
         "rule_pack_register_handler": (exact,'"/facts/rule-pack/register"'),
         "facts_route_handler": (prefix,'"/facts"'),
@@ -918,8 +929,8 @@ def validate_recover_write_boundary(defs):
         raise GuardError("recover WRITE owner bypasses automatic pinned authority")
 
 def validate_owner_inventory(defs):
-    if sum(len(owners) for owners in OWNER_INVENTORY.values()) != 24:
-        raise GuardError("daemon WRITE owner inventory must contain 24 owners")
+    if sum(len(owners) for owners in OWNER_INVENTORY.values()) != 25:
+        raise GuardError("daemon WRITE owner inventory must contain 25 owners")
     all_owner_tokens={owner for owners in OWNER_INVENTORY.values()
         for owner in owners}
     for name,expected in OWNER_INVENTORY.items():
@@ -968,7 +979,8 @@ def validate_active_owner_inventory(defs, fact_store_enabled):
         if name not in defs:
             raise GuardError(f"missing fact-disabled WRITE owner stub: {name}")
         values=[value for _,value in defs[name][2]]
-        if "\"fact_store_disabled\"" not in values:
+        if FACT_STORE_DISABLED_STUB_ERRORS.get(name,
+                "\"fact_store_disabled\"") not in values:
             raise GuardError(f"fact-disabled WRITE owner stub mismatch: {name}")
         if "wyl_daemon_policy_write_acquire" in values \
                 or any(owner in values for owner in all_owner_tokens) \

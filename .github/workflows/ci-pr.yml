@@ -363,14 +363,17 @@ jobs:
             fact-seal-unseal-coordination \
             --print-errorlogs
 
-      # The recovery of a forced graph for restore (#1619) needs a
-      # provisioned graph, so only a secure-bridge build registers it.
+      # The recovery of a forced graph for restore (#1619) and its daemon
+      # route need a provisioned graph, so only a secure-bridge build
+      # registers them.
       - name: Test forced graph recovery for restore with secure DuckDB
         run: |
           meson compile -C build-secure-duckdb -j 3 \
-            test-fact-graph-restore-reconcile
+            test-fact-graph-restore-reconcile \
+            test-daemon-http-facts
           meson test -C build-secure-duckdb --no-rebuild \
             fact-graph-restore-reconcile \
+            daemon-http-facts-graph-reconcile \
             --print-errorlogs
 
       # Offline restore exists only in secure-bridge builds, so this is the
