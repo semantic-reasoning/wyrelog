@@ -1345,7 +1345,7 @@ def require_repository_meson_profile(
             raise AssertionError(f"Meson override is outside inventory: {sorted(unknown)}")
     nested = raw["meson/wirelog-dependency/meson.build"]
     if hashlib.sha256(nested.encode("utf-8")).hexdigest() != (
-        "7804bf39d420c3d8ef21e8a9eee690cf6b978e6bd2f3e4d2e9e1620e1016c1e2"
+        "9d15f4797add2abb695af686f23c40c5f1b9d2942ab6f4e67c8eeaf8084bcce6"
     ):
         raise AssertionError("wirelog dependency Meson profile drift")
     duckdb_selector = raw["meson/duckdb-dependency/meson.build"]
