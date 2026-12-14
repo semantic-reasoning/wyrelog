@@ -489,6 +489,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/daemon-tenant-force-busy-raced',
             '-x', '/fact-offline-backup-source/daemon-tenant-force-graph-restores',
             '-x', '/fact-offline-backup-source/daemon-tenant-force-tenant-restore',
+            '-x', '/fact-offline-backup-source/force-recovery',
             '-x', '/fact-offline-backup-source/macos/tenant'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
@@ -624,6 +625,20 @@ if get_option('enable_fact_store').allowed() and \
     depends : wyctl_exe,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/daemon-tenant-force-tenant-restore'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # Forced graphs left by real causes (#1619): three cases on the daemon
+  # fixture, each the same walk to a refused v8 terminal proof and a forced
+  # clear, then a leftover a real cause leaves, with the library begin and
+  # reconcile answers asserted.  On macOS only, a WAL the library
+  # reconcile folds before a graph restore commits and garbage it refuses;
+  # on Linux and macOS, a substituted main the begin refuses.  31.0 to 32.2
+  # seconds alone on one Apple M2 Max (meson's figure for five runs).
+  # Linux is unmeasured; CI runs it as a named step (ci-pr.yml and
+  # ci-main.yml) and the main run above excludes it.
+  test('fact-offline-restore-force-recovery', test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/force-recovery'],
     protocol : 'tap',
     timeout : 300,
   )
