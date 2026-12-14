@@ -2442,36 +2442,6 @@ refuses an existing or sealed graph -- so an erasure request that arrives for
 an already-sealed graph has no in-product remedy. Seal only after any pending
 erasure work is complete.
 
-List a tenant's graphs, and whether each is sealed, with `wyctl graph list`,
-which needs `wr.graph.manage`:
-
-```sh
-wyctl --daemon-url "$BASE_URL" graph list \
-  --tenant "$TENANT" --access-token-file "$TOKEN" \
-  --guard-timestamp $(date +%s) --guard-loc-class trusted --guard-risk 29
-```
-
-It prints one `graph=<graph> sealed=<bool> schema_version=<n>` line per graph.
-Seal a graph with `wyctl graph seal`, which needs the same permission. Because
-the seal cannot be undone, it
-requires `--confirm` and a `--tenant` and `--graph` typed on the command line;
-the configured defaults are never its target.
-
-```sh
-wyctl --daemon-url "$BASE_URL" graph seal \
-  --tenant "$TENANT" --graph "$GRAPH" --confirm \
-  --access-token-file "$TOKEN" \
-  --guard-timestamp $(date +%s) --guard-loc-class trusted --guard-risk 29
-```
-
-It prints `tenant=<tenant> graph=<graph> sealed=true`, also when the graph
-was already sealed, so a re-run is safe. Exit 5 with
-`graph_not_found` means no such graph. Exit 4 with `409 graph_not_sealable`
-means the graph is still provisioning or is degraded; nothing changed, and the
-graph can be sealed once it is active. On no response or another 5xx the
-outcome is unknown, and wyctl says so; `wyctl graph list` then shows whether
-the graph is sealed.
-
 One case is recoverable, and it is worth distinguishing from the above. A forget
 is durable in two steps: a PENDING intent, then the deletion and its completion.
 If the daemon dies between them, the intent survives and nothing in the request
@@ -2545,39 +2515,6 @@ refusal at that point is an error, not a warning. What remains behind the
 which in nearly every case also shows up as a degraded graph. Collecting `BOOT`
 output at `warn` at least once after a configuration change is still worthwhile
 for that reason.
-
-A forced restore clear can leave a graph degraded, or sealed with leftover
-write-ahead files, and a restore of that graph cannot begin until it is
-reconciled. `wyctl graph reconcile` drives
-`POST /graphs/reconcile`: it seals a degraded graph after validating its
-files, or folds a sealed graph's leftover write-ahead state into its main
-file. The graph ends sealed either way, so there is no `--confirm`, but the
-`--tenant` and `--graph` must still be typed on the command line. The caller
-needs `wr.sys.admin` at `__wr_default`, and the command works while the
-tenant is sealed.
-
-```sh
-wyctl --daemon-url "$BASE_URL" graph reconcile \
-  --tenant "$TENANT" --graph "$GRAPH" \
-  --access-token-file "$TOKEN" \
-  --guard-timestamp $(date +%s) --guard-loc-class trusted --guard-risk 29
-```
-
-It prints `tenant=<tenant> graph=<graph> sealed=true`, also when there was
-nothing to reconcile, so a re-run is safe. On failure wyctl prints the
-daemon's error code:
-
-- Exit 4 with `graph_not_reconcilable`: the daemon will not reconcile the
-  graph (for example, its main file is missing or truncated, or the daemon
-  has no fact store). The graph's lifecycle state did not change, but a
-  sealed graph's main file may already have absorbed its write-ahead rows.
-- Exit 4 with `graph_restore_pending`: a restore of the graph is pending;
-  finish or abort it first. The graph's lifecycle state did not change.
-- Exit 5 with `graph_not_found`: no such graph.
-- Exit 5 with `graph_mutation_unavailable`: the daemon could not take the
-  graph in time; nothing changed, and the command can be repeated.
-- No response, an unreadable answer, or `500 graph_mutation_failed`: the
-  outcome is unknown, and wyctl says so. Repeat the command.
 
 Fact append/retract and schema registration use TSV with LF or CRLF record
 terminators. Only the terminator is removed: spaces and other field whitespace
@@ -2773,7 +2710,10 @@ A single corrupted graph should report a degraded graph entry while unrelated
 graphs remain queryable. Stop the daemon before repairing or replacing a damaged
 `facts.duckdb`, restore only the affected `<tenant>/<graph>` fact directory,
 restart, then confirm `/facts/status` returns `"status":"ready"`
-(`wyctl fact status` exits 0). To check one graph's store against the policy
+(`wyctl fact status` exits 0). Do not use this file-level repair on a graph
+left by a forced restore clear; follow [Forced
+clear](fact-offline-restore-runbook.md#forced-clear) in the offline restore
+runbook instead. To check one graph's store against the policy
 store without changing anything, which needs `wr.fact.read`:
 
 ```sh
@@ -2786,6 +2726,92 @@ It prints `verified=true` and exits 0 when the graph's path, identity and
 schema match. It exits 1 with `verified=false` when the daemon finds a
 mismatch (`fact_graph_verification_failed`), and 5 when the graph does not
 exist or the check could not run.
+
+### Listing, sealing and reconciling graphs
+
+List a tenant's graphs, and whether each is sealed, with `wyctl graph list`,
+which needs `wr.graph.manage`:
+
+```sh
+wyctl --daemon-url "$BASE_URL" graph list \
+  --tenant "$TENANT" --access-token-file "$TOKEN" \
+  --guard-timestamp $(date +%s) --guard-loc-class trusted --guard-risk 29
+```
+
+It prints one `graph=<graph> sealed=<bool> schema_version=<n>` line per graph.
+Seal a graph with `wyctl graph seal`, which needs the same permission. Because
+the seal cannot be undone, it
+requires `--confirm` and a `--tenant` and `--graph` typed on the command line;
+the configured defaults are never its target.
+
+```sh
+wyctl --daemon-url "$BASE_URL" graph seal \
+  --tenant "$TENANT" --graph "$GRAPH" --confirm \
+  --access-token-file "$TOKEN" \
+  --guard-timestamp $(date +%s) --guard-loc-class trusted --guard-risk 29
+```
+
+It prints `tenant=<tenant> graph=<graph> sealed=true`, also when the graph
+was already sealed, so a re-run is safe. Exit 5 with
+`graph_not_found` means no such graph. Exit 4 with `409 graph_not_sealable`
+means the graph is still provisioning or is degraded; nothing changed, and the
+graph can be sealed once it is active. On no response or another 5xx the
+outcome is unknown, and wyctl says so; `wyctl graph list` then shows whether
+the graph is sealed.
+
+A forced restore clear can leave a graph degraded, or sealed with leftover
+write-ahead files, and a restore of that graph cannot begin until it is
+reconciled (see [Forced
+clear](fact-offline-restore-runbook.md#forced-clear) in the offline restore
+runbook). `wyctl graph reconcile` drives `POST /graphs/reconcile`: it seals
+a degraded graph after validating its files, or folds a sealed graph's
+leftover write-ahead state into its main file, as a tenant restore's
+terminal proof does. The graph ends sealed either way and is never
+reopened, so there is no `--confirm`, but the `--tenant` and `--graph` must
+still be typed on the command line. The caller needs `wr.sys.admin` at
+`__wr_default`, and the command works while the tenant is sealed.
+
+```sh
+wyctl --daemon-url "$BASE_URL" graph reconcile \
+  --tenant "$TENANT" --graph "$GRAPH" \
+  --access-token-file "$TOKEN" \
+  --guard-timestamp $(date +%s) --guard-loc-class trusted --guard-risk 29
+```
+
+It prints `tenant=<tenant> graph=<graph> sealed=true`, also when there was
+nothing to reconcile, so a re-run is safe. On failure wyctl prints the
+daemon's error code:
+
+- Exit 3: the daemon rejected the request as invalid.
+- Exit 4 with `graph_not_reconcilable`: the daemon will not reconcile the
+  graph (for example, its main file is missing or truncated, its files fail
+  validation, a write-ahead file is one it cannot fold, or the daemon has no
+  fact store). The graph's lifecycle state did not change, but a sealed
+  graph's main file may already have absorbed its write-ahead rows.
+- Exit 4 with `graph_restore_pending`: a restore in the graph's tenant is
+  pending; finish or abort it first. The graph's lifecycle state did not
+  change.
+- Exit 4 with `graph_denied`: the caller lacks `wr.sys.admin` at
+  `__wr_default`.
+- Exit 4 with `fact_store_disabled`, or a `503` with no error code: the
+  daemon, or a proxy in front of it, cannot reconcile graphs at all. A
+  repeat does not help, and wyctl prints no retry hint. This daemon built
+  without a fact store answers `409 graph_not_reconcilable` instead (above);
+  this row is the client's mapping for a daemon or proxy that answers
+  `503`.
+- Exit 5 with `graph_not_found`: no such graph.
+- Exit 5 with `graph_mutation_unavailable`: the daemon could not take the
+  graph in time; nothing changed, and the command can be repeated.
+- Exit 5 with no response, an unreadable answer, `500
+  graph_mutation_failed`, or a `200` that does not name the graph as
+  sealed: the outcome is unknown, and wyctl says so. Repeat the command.
+- Exit 6: authentication failed or is required.
+
+The daemon validates or folds the graph inside the request, so a large
+graph takes longer. If the client's `--timeout-ms` runs out first, wyctl
+reports the outcome as unknown while the daemon may still finish the call.
+Repeat the command with a larger `--timeout-ms`; the repeat waits for the
+first call and is then safe.
 
 ### A graph reporting `forget_incomplete`
 

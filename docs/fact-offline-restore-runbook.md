@@ -366,33 +366,75 @@ forced receipt carries the header `X-Wyrelog-Restore-Terminal-Proof: forced`.
 A `500` or a lost response is exit `9`: read `status` with the same UUID
 before anything else.
 
+The restores below do not need the `wr.sys.admin` grant, but `wyctl graph
+reconcile` does. Revoke the grant once every reconcile the leftovers need
+has run. Setting the permission's state to dormant does not withdraw it:
+`wr.sys.admin` is a guarded permission, armed by its grant and the
+request's guard alone, and any state recorded for it is ignored.
+
 Afterwards each sealed graph refuses queries. To bring its data back,
-restore it again. A restore begins only while the tenant is sealed
+restore it again from a trusted bundle of the same graphs: each graph's
+`store_uuid` in the bundle must be the graph's own, or the begin is
+refused with `403`. A restore begins only while the tenant is sealed
 (`wyctl tenant seal`), and a restore that commits makes the tenant active
-again, so seal the tenant before each begin:
+again:
 
-- A [graph restore](#graph-restore) of each sealed graph from a trusted
-  bundle, one at a time, sealing the tenant again before the next one. A
-  graph the forced clear left ACTIVE, because another operation had taken
-  it over, keeps its data and is not sealed; it serves again once the
-  tenant is active.
-- A new tenant restore with a new UUID. It needs every graph of the tenant
-  sealed and error-free, so first, while the tenant is still active, seal
-  any graph the forced clear left ACTIVE with `wyctl graph seal`. That seal
-  is permanent too, and the tenant restore replaces that graph's data with
-  the bundle's copy, discarding what the other operation wrote since. The
-  daemon refuses a graph seal once the tenant is sealed
-  (`400 tenant_sealed`). A graph left DEGRADED makes a tenant restore
-  impossible.
+- A [graph restore](#graph-restore) of each sealed graph, one at a time.
+  Seal the tenant again before each graph restore begins: the commit of the
+  previous one made it active. A graph the forced clear left ACTIVE,
+  because another operation had taken it over, keeps its data and is not
+  sealed; it serves again once the tenant is active.
+- A new tenant restore with a new UUID, for which the tenant is sealed
+  once. It needs every graph of the tenant sealed and error-free, so
+  first, while the tenant is still active, seal any graph the forced clear
+  left ACTIVE with `wyctl graph seal`. That seal is permanent too, and the
+  tenant restore replaces that graph's data with the bundle's copy,
+  discarding what the other operation wrote since. The daemon refuses a
+  graph seal once the tenant is sealed (`400 tenant_sealed`).
 
-If a restore of a forced graph is refused with `403`, record the tenant,
-the graph, the UUID and the revision, and escalate.
+A `403 restore_refused` at begin does not say whether the tenant or the
+graph was refused. Check that the tenant is sealed before reading it as the
+graph's refusal.
 
-A graph the forced clear left DEGRADED has no such way back. `wyctl graph
-seal` refuses a graph that is not ACTIVE, a graph or tenant restore selects
-only a sealed graph, and no daemon request returns a graph from DEGRADED to
-ACTIVE. Record the tenant, the graph, the UUID and the revision, and
-escalate.
+Two leftovers refuse a restore begin until `wyctl graph reconcile` has run
+for the graph (see [Listing, sealing and reconciling
+graphs](operator-runbook.md#listing-sealing-and-reconciling-graphs)). It
+needs `wr.sys.admin`, works under a sealed tenant, never makes the graph
+serve, and refuses with `graph_restore_pending` while a restore in the
+tenant is pending. It validates or folds the graph inside the request; if
+wyctl reports the outcome unknown because its timeout ran out, repeat it
+with a larger `--timeout-ms`:
+
+- A graph the forced clear left DEGRADED. The reconcile validates its
+  files and seals it. Before a tenant restore, run it with the tenant
+  already sealed, then begin the tenant restore.
+- A sealed graph that still holds a WAL-family file
+  (`facts.duckdb.wal`, `facts.duckdb.wal.checkpoint` or
+  `facts.duckdb.wal.recovery`). The restore begin refuses with `403
+  restore_refused` while such a file exists. The reconcile folds the WAL's
+  committed rows into the main file, as the terminal proof's fold does, and
+  the restore can then begin. The restore then replaces the main file with
+  the bundle's copy, so rows that were only in the WAL are not kept.
+
+Never move or delete `facts.duckdb` or a WAL-family file to get a restore
+past a refusal. Record the tenant, the graph, the UUID and the revision,
+and escalate, when:
+
+- The reconcile answers `graph_not_reconcilable` for a sealed graph whose
+  WAL-family file it cannot fold, such as one holding garbage. There is no
+  supported path yet (#1624).
+- The graph's main file was replaced by a copy, a substituted or cloned
+  main. Its restore begin is refused with `403` on Linux and macOS, and
+  nothing recovers it yet (#1623).
+- The reconcile answers `graph_not_reconcilable` for a DEGRADED graph: its
+  files fail validation, its main file is missing, or it holds a
+  WAL-family file.
+- A restore of a forced graph is refused with `403` for any other reason,
+  with the tenant sealed.
+
+A graph whose provisioning record has left the active phase cannot be
+restored or reconciled. Only SQL that bypasses the policy store's triggers
+gets it there; recover it by restoring a policy-store backup.
 
 ## Failure responses and safe next actions
 
