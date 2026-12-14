@@ -6815,6 +6815,141 @@ test_graph_seal_refusals (void)
   }
 }
 
+#define GRAPH_RECONCILE_UNKNOWN_HINT \
+  "wyctl: the reconcile outcome is unknown; repeating `wyctl graph " \
+  "reconcile` is safe\n"
+
+static const gchar *const graph_reconcile_args[] = {
+  "graph", "reconcile", "--tenant", "t", "--graph", "orders",
+  "--access-token-file", "@TOKEN@", GRAPH_GUARDS, NULL,
+};
+
+/* Run graph reconcile against an answer of status and body and expect an
+ * exit status and stderr, with nothing on stdout. */
+static void
+assert_graph_reconcile_failure (guint status, const gchar *body,
+    gint exit_status, const gchar *err)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_fake_daemon_case (status, body, NULL, graph_reconcile_args, FALSE,
+      &run);
+  assert_fact_forget_exit (&run, exit_status);
+  g_assert_nonnull (run.request);
+  g_assert_cmpstr (run.out, ==, "");
+  g_assert_cmpstr (run.err, ==, err);
+}
+
+static void
+test_graph_reconcile (void)
+{
+  g_auto (FactForgetRun) run = { 0 };
+  run_fake_daemon_case (200, "{\"ok\":true,\"tenant_id\":\"t\","
+      "\"graph_id\":\"orders\",\"sealed\":true}", NULL, graph_reconcile_args,
+      FALSE, &run);
+  assert_fact_forget_exit (&run, 0);
+  g_assert_cmpstr (run.out, ==, "tenant=t graph=orders sealed=true\n");
+  g_assert_cmpstr (run.err, ==, "");
+  g_assert_nonnull (run.request);
+  g_assert_true (g_str_has_prefix (run.request, "POST /graphs/reconcile?"));
+  g_assert_nonnull (g_strstr_len (run.request, -1, "tenant=t&"));
+  g_assert_nonnull (g_strstr_len (run.request, -1, "graph=orders"));
+
+  /* A success answer that names another graph leaves the outcome unknown,
+   * as does a failure inside the daemon. */
+  assert_graph_reconcile_failure (200, "{\"ok\":true,\"tenant_id\":\"t\","
+      "\"graph_id\":\"archive\",\"sealed\":true}", 5,
+      "wyctl: graph reconcile failed: graph_reconcile_failed\n"
+      GRAPH_RECONCILE_UNKNOWN_HINT);
+  assert_graph_reconcile_failure (500,
+      "{\"error\":\"graph_mutation_failed\"}", 5,
+      "wyctl: graph reconcile failed: graph_mutation_failed\n"
+      GRAPH_RECONCILE_UNKNOWN_HINT);
+  /* A busy daemon changed nothing; the caller retries. */
+  assert_graph_reconcile_failure (503,
+      "{\"error\":\"graph_mutation_unavailable\"}", 5,
+      "wyctl: graph reconcile failed: graph_mutation_unavailable\n");
+}
+
+/* Every refusal happens before a request; the configured default tenant
+ * and graph are never a reconcile target, and there is no --confirm. */
+static void
+test_graph_reconcile_usage (void)
+{
+  static const gchar *const no_tenant[] = {
+    "graph", "reconcile", "--graph", "orders", GRAPH_GUARDS, NULL,
+  };
+  static const gchar *const no_graph[] = {
+    "graph", "reconcile", "--tenant", "t", GRAPH_GUARDS, NULL,
+  };
+  static const gchar *const extra[] = {
+    "graph", "reconcile", "--tenant", "t", "--graph", "orders", "orders",
+    GRAPH_GUARDS, NULL,
+  };
+  static const gchar *const confirm[] = {
+    "graph", "reconcile", "--tenant", "t", "--graph", "orders", "--confirm",
+    GRAPH_GUARDS, NULL,
+  };
+  static const struct
+  {
+    const gchar *const *args;
+    const gchar *err;
+  } cases[] = {
+    {no_tenant, "wyctl: graph reconcile needs --tenant and --graph on the "
+     "command line\n"},
+    {no_graph, "wyctl: graph reconcile needs --tenant and --graph on the "
+     "command line\n"},
+    {extra, "wyctl: unexpected graph reconcile argument: orders\n"},
+    /* GOption words its own refusal in the user's locale. */
+    {confirm, NULL},
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++) {
+    g_auto (FactForgetRun) run = { 0 };
+    run_fake_daemon_case (200, "{}", NULL, cases[i].args, TRUE, &run);
+    assert_fact_forget_exit (&run, 2);
+    g_assert_null (run.request);
+    g_assert_cmpstr (run.out, ==, "");
+    if (cases[i].err != NULL) {
+      g_assert_cmpstr (run.err, ==, cases[i].err);
+    } else {
+      g_assert_true (g_str_has_prefix (run.err, "wyctl: "));
+      g_assert_true (g_str_has_suffix (run.err, " --confirm\n"));
+    }
+  }
+}
+
+/* A graph the daemon will not reconcile is a definite refusal: exit 4 with
+ * the daemon's own code, and nothing changed. */
+static void
+test_graph_reconcile_refused (void)
+{
+  assert_graph_reconcile_failure (409,
+      "{\"error\":\"graph_not_reconcilable\"}", 4,
+      "wyctl: graph reconcile failed: graph_not_reconcilable\n");
+  assert_graph_reconcile_failure (401,
+      "{\"error\":\"graph_auth_required\"}", 6,
+      "wyctl: graph reconcile failed: graph_auth_required\n");
+  assert_graph_reconcile_failure (403, "{\"error\":\"graph_denied\"}", 4,
+      "wyctl: graph reconcile failed: graph_denied\n");
+  assert_graph_reconcile_failure (503, "{\"error\":\"fact_store_disabled\"}",
+      4, "wyctl: graph reconcile failed: fact_store_disabled\n");
+}
+
+/* A pending restore of the graph is a refusal too; nothing changed. */
+static void
+test_graph_reconcile_pending (void)
+{
+  assert_graph_reconcile_failure (409,
+      "{\"error\":\"graph_restore_pending\"}", 4,
+      "wyctl: graph reconcile failed: graph_restore_pending\n");
+}
+
+static void
+test_graph_reconcile_not_found (void)
+{
+  assert_graph_reconcile_failure (404, "{\"error\":\"graph_not_found\"}", 5,
+      "wyctl: graph reconcile failed: graph_not_found\n");
+}
+
 static void
 test_tenant_list_and_create (void)
 {
@@ -8673,6 +8808,15 @@ main (int argc, char **argv)
       test_fact_rule_pack_register);
   g_test_add_func ("/wyctl/graph-seal", test_graph_seal);
   g_test_add_func ("/wyctl/graph-seal-refusals", test_graph_seal_refusals);
+  g_test_add_func ("/wyctl/graph-reconcile", test_graph_reconcile);
+  g_test_add_func ("/wyctl/graph-reconcile-usage",
+      test_graph_reconcile_usage);
+  g_test_add_func ("/wyctl/graph-reconcile-refused",
+      test_graph_reconcile_refused);
+  g_test_add_func ("/wyctl/graph-reconcile-pending",
+      test_graph_reconcile_pending);
+  g_test_add_func ("/wyctl/graph-reconcile-not-found",
+      test_graph_reconcile_not_found);
   g_test_add_func ("/wyctl/tenant-list-and-create",
       test_tenant_list_and_create);
   g_test_add_func ("/wyctl/tenant-seal", test_tenant_seal);

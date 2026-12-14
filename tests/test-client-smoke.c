@@ -2833,6 +2833,60 @@ main (void)
     return wyl_test_normalize_exit_status (4116);
   http.status = 0;
 
+  /* #1619: a reconcile authenticates as the __wr_default session and names
+   * the graph's own tenant in the request. */
+  http.body = "{\"ok\":true,\"tenant_id\":\"acme\","
+      "\"graph_id\":\"orders\",\"sealed\":true}";
+  if (wyl_client_graph_reconcile (management_client, "acme", "orders",
+      123, "public", 49) != WYRELOG_E_OK
+      || g_strcmp0 (http.last_method, "POST") != 0
+      || g_strcmp0 (http.last_path, "/graphs/reconcile") != 0
+      || g_strcmp0 (http.last_tenant, "acme") != 0
+      || g_strcmp0 (http.last_graph, "orders") != 0)
+    return wyl_test_normalize_exit_status (4117);
+  if (wyl_client_graph_reconcile (management_client, "acme", "", 123,
+      "public", 49) != WYRELOG_E_INVALID
+      || wyl_client_graph_reconcile (management_client, "", "orders", 123,
+      "public", 49) != WYRELOG_E_INVALID)
+    return wyl_test_normalize_exit_status (4118);
+  static const struct
+  {
+    guint status;
+    const gchar *body;
+    wyrelog_error_t rc;
+  } reconcile_answers[] = {
+    {200, "{\"ok\":true,\"tenant_id\":\"acme\",\"graph_id\":\"archive\","
+     "\"sealed\":true}", WYRELOG_E_IO},
+    {200, "{\"ok\":true,\"tenant_id\":\"other\",\"graph_id\":\"orders\","
+     "\"sealed\":true}", WYRELOG_E_IO},
+    {200, "{\"ok\":true,\"tenant_id\":\"acme\",\"graph_id\":\"orders\","
+     "\"sealed\":false}", WYRELOG_E_IO},
+    {200, "{\"ok\":false,\"tenant_id\":\"acme\",\"graph_id\":\"orders\","
+     "\"sealed\":true}", WYRELOG_E_IO},
+    {200, "{\"ok\":true,\"tenant_id\":\"acme\",\"graph_id\":\"orders\"}",
+     WYRELOG_E_IO},
+    {200, "{\"ok\":true,\"graph_id\":\"orders\",\"sealed\":true}",
+     WYRELOG_E_IO},
+    {401, "{\"error\":\"graph_auth_required\"}", WYRELOG_E_AUTH},
+    {404, "{\"error\":\"graph_not_found\"}", WYRELOG_E_NOT_FOUND},
+    {409, "{\"error\":\"graph_restore_pending\"}", WYRELOG_E_CONFLICT},
+    {409, "{\"error\":\"graph_not_reconcilable\"}", WYRELOG_E_POLICY},
+    {409, "{\"error\":\"graph_sealed\"}", WYRELOG_E_POLICY},
+    {503, "{\"error\":\"graph_mutation_unavailable\"}", WYRELOG_E_BUSY},
+    {503, "{\"error\":\"fact_store_disabled\"}", WYRELOG_E_POLICY},
+    {500, "{\"error\":\"graph_mutation_failed\"}", WYRELOG_E_IO},
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (reconcile_answers); i++) {
+    http.status = reconcile_answers[i].status;
+    http.body = reconcile_answers[i].body;
+    if (wyl_client_graph_reconcile (management_client, "acme", "orders",
+        123, "public", 49) != reconcile_answers[i].rc) {
+      g_printerr ("reconcile answer %" G_GSIZE_FORMAT " mapped wrongly\n", i);
+      return wyl_test_normalize_exit_status (4119);
+    }
+  }
+  http.status = 0;
+
   /* #1238: tenant management as the __wr_default session. */
   g_auto (WylClientTenantList) tenants = { 0 };
   http.body = "{\"tenants\":[{\"tenant\":\"__wr_default\",\"owner\":\"wr.system\",\"sealed_by_capacity\":null,\"sealed\":false},"

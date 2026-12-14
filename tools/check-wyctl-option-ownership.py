@@ -114,6 +114,7 @@ EXPECTED_PARSE_SITES = {
     "run_graph_create": "WyctlGraphOptions",
     "run_graph_list": "WyctlGraphOptions",
     "run_graph_seal": "WyctlGraphSealOptions",
+    "run_graph_reconcile": "WyctlGraphSealOptions",
     "run_user_command": "WyctlUserOptions",
     "run_tenant_command": "WyctlTenantOptions",
     "run_tenant_assign_owner": "WyctlTenantAssignOwnerOptions",
@@ -160,7 +161,7 @@ EXPECTED_ARRAY_FIELDS = {
     "WyctlTenantDataCredentialOptions": ("graphs",),
 }
 
-EXPECTED_STRING_DESTINATIONS = 300
+EXPECTED_STRING_DESTINATIONS = 306
 EXPECTED_REASSIGNMENTS = Counter({
     ("store_path", "g_steal_pointer (&store_path)"): 2,
     ("keyprovider_path", "g_steal_pointer (&keyprovider_path)"): 2,

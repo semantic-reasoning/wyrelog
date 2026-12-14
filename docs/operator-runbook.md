@@ -2546,6 +2546,39 @@ which in nearly every case also shows up as a degraded graph. Collecting `BOOT`
 output at `warn` at least once after a configuration change is still worthwhile
 for that reason.
 
+A forced restore clear can leave a graph degraded, or sealed with leftover
+write-ahead files, and a restore of that graph cannot begin until it is
+reconciled. `wyctl graph reconcile` drives
+`POST /graphs/reconcile`: it seals a degraded graph after validating its
+files, or folds a sealed graph's leftover write-ahead state into its main
+file. The graph ends sealed either way, so there is no `--confirm`, but the
+`--tenant` and `--graph` must still be typed on the command line. The caller
+needs `wr.sys.admin` at `__wr_default`, and the command works while the
+tenant is sealed.
+
+```sh
+wyctl --daemon-url "$BASE_URL" graph reconcile \
+  --tenant "$TENANT" --graph "$GRAPH" \
+  --access-token-file "$TOKEN" \
+  --guard-timestamp $(date +%s) --guard-loc-class trusted --guard-risk 29
+```
+
+It prints `tenant=<tenant> graph=<graph> sealed=true`, also when there was
+nothing to reconcile, so a re-run is safe. On failure wyctl prints the
+daemon's error code:
+
+- Exit 4 with `graph_not_reconcilable`: the daemon will not reconcile the
+  graph (for example, its main file is missing or truncated, or the daemon
+  has no fact store). The graph's lifecycle state did not change, but a
+  sealed graph's main file may already have absorbed its write-ahead rows.
+- Exit 4 with `graph_restore_pending`: a restore of the graph is pending;
+  finish or abort it first. The graph's lifecycle state did not change.
+- Exit 5 with `graph_not_found`: no such graph.
+- Exit 5 with `graph_mutation_unavailable`: the daemon could not take the
+  graph in time; nothing changed, and the command can be repeated.
+- No response, an unreadable answer, or `500 graph_mutation_failed`: the
+  outcome is unknown, and wyctl says so. Repeat the command.
+
 Fact append/retract and schema registration use TSV with LF or CRLF record
 terminators. Only the terminator is removed: spaces and other field whitespace
 are preserved, including a lone CR on an unterminated final record. One final

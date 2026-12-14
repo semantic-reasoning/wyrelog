@@ -56,6 +56,7 @@ REQUIRED = {
     "wyl_client_fact_schema_status",
     "wyl_client_fact_schema_status_clear",
     "wyl_client_graph_seal",
+    "wyl_client_graph_reconcile",
     "wyl_client_tenant_clear",
     "wyl_client_tenant_list_clear",
     "wyl_client_tenant_list",

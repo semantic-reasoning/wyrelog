@@ -1260,6 +1260,14 @@ check_exact_route_probe_framework (SoupServer *server, const gchar *base_url)
       || g_strcmp0 (body, "{\"error\":\"fact_store_disabled\"}") != 0)
     return 33065;
   g_clear_pointer (&body, g_free);
+  /* Without a fact store no graph can need reconciling: a definite 409,
+   * before any authentication, so a client never retries it (#1619). */
+  if (send_raw_path_probe (session, "POST", base_url,
+      "/graphs/reconcile?tenant=__wr_default&graph=orders", NULL, NULL,
+      &status, &body) != 0 || status != 409
+      || g_strcmp0 (body, "{\"error\":\"graph_not_reconcilable\"}") != 0)
+    return 33066;
+  g_clear_pointer (&body, g_free);
 #endif
   if (!wyl_daemon_http_exact_route_probe_snapshot_for_test (server,
       "/healthz", &probe_before)
