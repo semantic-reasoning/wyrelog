@@ -296,7 +296,7 @@ action:
 | `PROVISIONING` | The provisioning coordinator inspects the reserved UUID and versions, then idempotently completes creation or degrades the same record. It never allocates a replacement identity for the reservation. |
 | `ACTIVE` | Runtime code may consider opening only after the later path, identity, format, schema, and engine-ownership checks all succeed. Authority state alone is necessary but not sufficient. |
 | `SEALED` | Do not open for normal work. Later lifecycle code owns drain and eviction proof. |
-| `DEGRADED` | Do not open or write. Reconciliation inspects the physical evidence and either performs the one legal recovery CAS or leaves the sanitized error class intact. |
+| `DEGRADED` | Do not open or write. Reconciliation inspects the physical evidence and either performs the one legal recovery CAS or leaves the sanitized error class intact. `POST /graphs/reconcile` (#1619), the recovery for a graph a forced restore clear left behind, reconciles straight to `SEALED`: after validation, one store transaction takes `DEGRADED` to `ACTIVE` and on to `SEALED`, so no reader sees `ACTIVE` and the graph never serves. |
 
 When a physical store's format or path-encoding version is newer than the
 running binary supports, the process must not open it for writes, downgrade it,

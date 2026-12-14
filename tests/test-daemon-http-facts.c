@@ -1,4 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef _WIN32
+/* c_std=c17 is strict ISO C, so glibc hides truncate() unless a feature-test
+ * macro is set before the first system header. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #include "human-user-test-support.h"
 #include "test-exit-status.h"
 #include <duckdb.h>
@@ -7,12 +14,16 @@
 #include <sqlite3.h>
 
 #include <string.h>
+#ifndef G_OS_WIN32
+#include <unistd.h>
+#endif
 
 #include "daemon/delta.h"
 #include "daemon/http.h"
 #include "fact-test-support.h"
 #include "wyrelog/client.h"
 #include "wyrelog/fact/store-private.h"
+#include "wyrelog/fact/store-open-private.h"
 #include "wyrelog/fact/store-test-seams-private.h"
 #include "wyrelog/fact/replay-private.h"
 #include "wyrelog/fact/graph-locator-private.h"
@@ -20,6 +31,7 @@
 #include "wyrelog/fact/offline-backup-manifest-private.h"
 #include "wyrelog/fact/offline-restore-journal-private.h"
 #include "wyrelog/fact/offline-restore-journal-store-private.h"
+#include "wyrelog/fact/provisioning-run-private.h"
 #include "wyrelog/policy/store-private.h"
 #include "wyrelog/wyl-common-private.h"
 #include "wyrelog/wyl-handle-private.h"
@@ -6454,8 +6466,476 @@ check_live_empty_schema (WylHandle *handle, SoupServer *server,
   return 0;
 }
 
+#if defined(WYL_HAS_SECURE_DUCKDB_BRIDGE) && !defined(G_OS_WIN32)
+/* POST /graphs/reconcile (#1619).  Each graph is provisioned through the
+ * store, as a forced clear would leave it: a main with one committed batch
+ * and no runtime engine. */
+static wyl_policy_fact_relation_schema_options_t
+reconcile_schema (const gchar *tenant, const gchar *graph,
+    const wyl_policy_fact_relation_schema_column_t *columns, gsize n_columns)
+{
+  wyl_policy_fact_relation_schema_options_t schema = {
+    .tenant_id = tenant, .graph_id = graph, .namespace_id = "shop",
+    .relation_name = "orders", .schema_version = 1,
+    .relation_visible = TRUE, .columns = columns, .n_columns = n_columns,
+  };
+  return schema;
+}
+
+/* One batch through the graph's provisioned store.  With keep_wal the
+ * shutdown checkpoint is off, so the batch stays in a WAL no engine owns. */
+static void
+reconcile_append (wyl_policy_store_t *policy, const gchar *fact_root,
+    const gchar *tenant, const gchar *graph, const gchar *batch_id,
+    gboolean keep_wal)
+{
+  const wyl_policy_fact_relation_schema_column_t columns[] = {
+    {"order_id", "symbol", FALSE, TRUE}, {"amount", "int64", FALSE, TRUE},
+  };
+  wyl_policy_fact_relation_schema_options_t schema = reconcile_schema
+        (tenant, graph, columns, G_N_ELEMENTS (columns));
+  wyl_fact_store_t *store = NULL;
+  g_assert_cmpint (wyl_fact_store_open_provisioned_graph (policy, fact_root,
+      tenant, graph, TRUE, &store), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_store_create_schema (store), ==, WYRELOG_E_OK);
+  if (keep_wal)
+    g_assert_cmpint (wyl_fact_store_test_exec_sql (store,
+        "PRAGMA disable_checkpoint_on_shutdown;"), ==, WYRELOG_E_OK);
+  wyl_fact_value_t values[] = {
+    {.type = WYL_FACT_VALUE_SYMBOL,.as.text = batch_id},
+    {.type = WYL_FACT_VALUE_INT64,.as.int64_value = 7},
+  };
+  wyl_fact_row_t rows[] = { {values, G_N_ELEMENTS (values)} };
+  const wyl_fact_store_batch_t batch = {
+    .batch_id = batch_id, .tenant_id = tenant, .graph_id = graph,
+    .namespace_id = "shop", .relation_name = "orders", .schema_version = 1,
+    .source = "test", .idempotency_key = batch_id,
+    .op = WYL_FACT_STORE_OP_ASSERT, .rows = rows,
+    .n_rows = G_N_ELEMENTS (rows),
+  };
+  gboolean inserted = FALSE;
+  g_assert_cmpint (wyl_fact_store_append_batch (store, &schema, &batch,
+      &inserted), ==, WYRELOG_E_OK);
+  g_assert_true (inserted);
+  g_assert_cmpint (wyl_fact_store_close_checked (store), ==, WYRELOG_E_OK);
+}
+
+static void
+reconcile_provision (wyl_policy_store_t *policy, const gchar *fact_root,
+    const gchar *tenant, const gchar *graph)
+{
+  const wyl_policy_fact_graph_column_t graph_columns[] = {
+    {"order_id", "symbol"}, {"amount", "int64"},
+  };
+  const wyl_policy_fact_graph_relation_t graph_relations[] = {
+    {"orders", graph_columns, G_N_ELEMENTS (graph_columns)},
+  };
+  const wyl_policy_fact_graph_create_options_t opts = {
+    .tenant_id = tenant, .graph_id = graph, .fact_root = fact_root,
+    .schema_version = 1, .owner_scope = tenant,
+    .relations = graph_relations, .n_relations = G_N_ELEMENTS (graph_relations),
+  };
+  gchar op_uuid[WYL_ID_STRING_BUF] = { 0 };
+  g_assert_cmpint (wyl_policy_store_create_fact_graph_provisioning (policy,
+      &opts, NULL, op_uuid), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_provisioning_recover (policy, op_uuid,
+      fact_root, NULL), ==, WYRELOG_E_OK);
+  const wyl_policy_fact_relation_schema_column_t columns[] = {
+    {"order_id", "symbol", FALSE, TRUE}, {"amount", "int64", FALSE, TRUE},
+  };
+  wyl_policy_fact_relation_schema_options_t schema = reconcile_schema
+        (tenant, graph, columns, G_N_ELEMENTS (columns));
+  g_assert_cmpint (wyl_policy_store_register_fact_relation_schema (policy,
+      &schema), ==, WYRELOG_E_OK);
+  reconcile_append (policy, fact_root, tenant, graph, "committed", FALSE);
+}
+
+static WylPolicyGraphLifecycleState
+reconcile_state (wyl_policy_store_t *policy, const gchar *tenant,
+    const gchar *graph)
+{
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  g_assert_cmpint (wyl_policy_store_read_graph_authority (policy, tenant,
+      graph, &authority), ==, WYRELOG_E_OK);
+  WylPolicyGraphLifecycleState state = authority->lifecycle_state;
+  wyl_policy_graph_authority_record_free (authority);
+  return state;
+}
+
+/* ACTIVE to DEGRADED (a failed replay) or to SEALED, through the store. */
+static void
+reconcile_move (wyl_policy_store_t *policy, const gchar *tenant,
+    const gchar *graph, WylPolicyGraphLifecycleState next)
+{
+  WylPolicyGraphAuthorityRecord *authority = NULL;
+  g_assert_cmpint (wyl_policy_store_read_graph_authority (policy, tenant,
+      graph, &authority), ==, WYRELOG_E_OK);
+  WylPolicyAuthorityMutationResult mutation =
+      WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION;
+  g_assert_cmpint (wyl_policy_store_transition_graph_authority (policy,
+      tenant, graph, WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE, next,
+      next == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED
+      ? WYL_POLICY_GRAPH_ERROR_REPLAY : WYL_POLICY_GRAPH_ERROR_NONE,
+      authority->lifecycle_generation, authority->reconciliation_generation,
+      &mutation), ==, WYRELOG_E_OK);
+  g_assert_cmpint (mutation, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
+  wyl_policy_graph_authority_record_free (authority);
+}
+
+static gchar *
+reconcile_graph_file (const gchar *fact_root, const gchar *tenant,
+    const gchar *graph, const gchar *name)
+{
+  WylFactGraphLocator locator = { 0 };
+  g_assert_cmpint (wyl_fact_graph_locator_init (&locator, tenant, graph), ==,
+      WYRELOG_E_OK);
+  g_autofree gchar *dir = wyl_fact_graph_locator_descriptive_path (fact_root,
+          &locator);
+  wyl_fact_graph_locator_clear (&locator);
+  g_assert_nonnull (dir);
+  return g_build_filename (dir, name, NULL);
+}
+
+static void
+reconcile_plant (const gchar *path)
+{
+  g_autoptr (GError) error = NULL;
+  g_assert_true (g_file_set_contents (path, "stray", -1, &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
+}
+
+/* POST /graphs/reconcile for tenant/graph; the body must be exactly
+ * expected_body, or the mutation shape for state sealed when it is NULL. */
+static void
+reconcile_post (SoupSession *session, const gchar *base_url,
+    const gchar *token, const gchar *tenant, const gchar *graph,
+    guint expected_status, const gchar *expected_body)
+{
+  g_autofree gchar *query = g_strdup_printf ("tenant=%s&graph=%s&%s", tenant,
+          graph, FACT_GUARD);
+  g_autofree gchar *sealed = g_strdup_printf ("{\"ok\":true,\"tenant_id\":"
+          "\"%s\",\"graph_id\":\"%s\",\"sealed\":true}", tenant, graph);
+  guint status = 0;
+  g_autofree gchar *body = NULL;
+  g_assert_cmpint (send_raw (session, "POST", base_url, "/graphs/reconcile",
+      query, token, NULL, &status, &body), ==, 0);
+  if (status != expected_status)
+    g_printerr ("reconcile %s/%s: status=%u body=%s\n", tenant, graph,
+        status, body != NULL ? body : "(null)");
+  g_assert_cmpuint (status, ==, expected_status);
+  g_assert_cmpstr (body, ==, expected_body != NULL ? expected_body : sealed);
+}
+
+/* The record the route emitted since the last call (none when outcome is
+ * NULL), through the recorder seam; and, through the real audit body when
+ * it is built, the number of graph_reconcile events stored for the graph,
+ * exactly one of them carrying this record's fields. */
+static void
+reconcile_expect_audit (WylHandle *handle, GPtrArray *records,
+    const gchar *tenant, const gchar *graph, const gchar *batch,
+    const gchar *outcome, guint stored)
+{
+  if (outcome == NULL) {
+    g_assert_cmpuint (records->len, ==, 0);
+  } else {
+    g_autofree gchar *expected = g_strdup_printf
+          ("facts-admin graph_reconcile %s/%s %s %s", tenant, graph, batch,
+            outcome);
+    g_assert_cmpuint (records->len, ==, 1);
+    g_assert_cmpstr (g_ptr_array_index (records, 0), ==, expected);
+  }
+  g_ptr_array_set_size (records, 0);
+#ifdef WYL_HAS_AUDIT
+  g_autofree gchar *resource = g_strdup_printf ("%s/%s", tenant, graph);
+  LifecycleAuditProbe all = {
+    .subject_id = "facts-admin", .action = "graph_reconcile",
+    .resource_id = resource, .require_allow = TRUE,
+  };
+  g_assert_cmpint (wyl_policy_store_foreach_audit_event
+        (wyl_handle_get_policy_store (handle), lifecycle_audit_probe_cb, &all),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpuint (all.matches, ==, stored);
+  if (outcome != NULL) {
+    LifecycleAuditProbe exact = all;
+    exact.deny_reason = batch;
+    exact.deny_origin = outcome;
+    exact.matches = 0;
+    g_assert_cmpint (wyl_policy_store_foreach_audit_event
+          (wyl_handle_get_policy_store (handle), lifecycle_audit_probe_cb,
+        &exact), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (exact.matches, ==, 1);
+  }
+#else
+  (void) handle;
+  (void) stored;
+#endif
+}
+
+/* A sibling graph restore journal in the tenant, created through the
+ * journal store as a restore begin would. */
+static void
+reconcile_plant_journal (wyl_policy_store_t *policy, const gchar *fact_root,
+    const gchar *tenant)
+{
+  const wyl_policy_fact_graph_column_t graph_columns[] = {
+    {"order_id", "symbol"},
+  };
+  const wyl_policy_fact_graph_relation_t graph_relations[] = {
+    {"orders", graph_columns, G_N_ELEMENTS (graph_columns)},
+  };
+  const wyl_policy_fact_graph_create_options_t opts = {
+    .tenant_id = tenant, .graph_id = "beta", .fact_root = fact_root,
+    .schema_version = 1, .owner_scope = tenant,
+    .relations = graph_relations, .n_relations = G_N_ELEMENTS (graph_relations),
+  };
+  g_assert_cmpint (wyl_policy_store_create_fact_graph (policy, &opts, NULL),
+      ==, WYRELOG_E_OK);
+  WylFactOfflineBackupManifest manifest = { 0 };
+  g_assert_cmpint (wyl_fact_offline_backup_manifest_init (&manifest, tenant,
+      7), ==, WYRELOG_E_OK);
+  WylFactOfflineBackupArtifact artifact = {
+    .graph_id = "beta", .store_uuid = "store-restore",
+    .format_version = 1, .path_encoding_version = 1,
+    .schema_digest = "schema-beta", .logical_bytes = 10,
+    .physical_bytes = 4096, .checksum = "sha256:beta",
+  };
+  g_assert_cmpint (wyl_fact_offline_backup_manifest_add (&manifest,
+      &artifact), ==, WYRELOG_E_OK);
+  g_autoptr (GBytes) manifest_bytes = NULL;
+  g_assert_cmpint (wyl_fact_offline_backup_manifest_encode (&manifest,
+      &manifest_bytes), ==, WYRELOG_E_OK);
+  wyl_fact_offline_backup_manifest_clear (&manifest);
+  g_autoptr (GPtrArray) targets = g_ptr_array_new_with_free_func
+        ((GDestroyNotify) wyl_fact_offline_restore_target_graph_free);
+  WylFactOfflineRestoreTargetGraph *target = g_new0
+        (WylFactOfflineRestoreTargetGraph, 1);
+  target->graph_id = g_strdup ("beta");
+  target->lifecycle_generation = 11;
+  target->reconciliation_generation = 12;
+  target->expected_main_absent = TRUE;
+  g_ptr_array_add (targets, target);
+  g_auto (WylFactOfflineRestoreJournal) initial = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_init (&initial,
+      manifest_bytes, "018f22d0-7b6d-7a5b-8c31-123456789abd",
+      WYL_FACT_OFFLINE_RESTORE_SCOPE_GRAPH, "beta", 31, 32, targets,
+      WYL_FACT_OFFLINE_RESTORE_CONFIRMATION_EXPLICIT,
+      WYL_FACT_OFFLINE_RESTORE_MANIFEST_AUTHENTICATED), ==, WYRELOG_E_OK);
+  WylFactOfflineRestoreStoreResult created = 0;
+  g_auto (WylFactOfflineRestoreJournal) current = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_create (policy,
+      &initial, &created, &current), ==, WYRELOG_E_OK);
+  g_assert_cmpint (created, ==, WYL_FACT_OFFLINE_RESTORE_STORE_APPLIED);
+}
+
+static void
+reconcile_new_tenant (wyl_policy_store_t *policy, const gchar *tenant)
+{
+  gboolean created = FALSE;
+  register_test_human (policy, "reconcile-owner");
+  g_assert_cmpint (wyl_policy_store_create_tenant (policy, tenant,
+      "reconcile-owner", &created), ==, WYRELOG_E_OK);
+  g_assert_true (created);
+}
+
 static gint
-run_fact_http_fixture (gboolean empty_schema_only, gboolean recompute_cleanup)
+check_graph_reconcile (WylHandle *handle, SoupServer *server,
+    const gchar *fact_root, const gchar *base_url)
+{
+  const gchar *dflt = WYL_TENANT_DEFAULT;
+  const gchar *not_reconcilable = "{\"error\":\"graph_not_reconcilable\"}";
+  const gchar *failed = "{\"error\":\"graph_mutation_failed\"}";
+  wyl_policy_store_t *policy = wyl_handle_get_policy_store (handle);
+  /* The operation needs the critical system permission at the default
+   * tenant; graph management alone is refused. */
+  g_assert_cmpint (wyl_policy_store_grant_direct_permission (policy,
+      "facts-admin", "wr.sys.admin", dflt), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_set_permission_state (policy,
+      "facts-admin", "wr.sys.admin", dflt, "armed"), ==, WYRELOG_E_OK);
+  register_test_human (policy, "graph-manager");
+  g_assert_cmpint (wyl_policy_store_grant_direct_permission (policy,
+      "graph-manager", "wr.graph.manage", dflt), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_set_permission_state (policy,
+      "graph-manager", "wr.graph.manage", dflt, "armed"), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_handle_reload_engine_pair (handle), ==, WYRELOG_E_OK);
+  g_autoptr (WylClient) admin = NULL;
+  g_autoptr (WylClient) manager = NULL;
+  g_assert_cmpint (wyl_client_new (base_url, &admin), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_client_new (base_url, &manager), ==, WYRELOG_E_OK);
+  wyl_handle_set_login_skip_mfa_allowed (handle, TRUE);
+  g_assert_cmpint (wyl_client_login_skip_mfa (admin, "facts-admin"), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_client_login_skip_mfa (manager, "graph-manager"), ==,
+      WYRELOG_E_OK);
+  wyl_handle_set_login_skip_mfa_allowed (handle, FALSE);
+  g_autofree gchar *token = wyl_client_dup_access_token (admin);
+  g_autofree gchar *manager_token = wyl_client_dup_access_token (manager);
+  g_autoptr (SoupSession) session = soup_session_new ();
+  g_autoptr (GPtrArray) records = g_ptr_array_new_with_free_func (g_free);
+  wyl_daemon_http_record_fact_lifecycle_audit_for_test (server, records);
+
+  /* Request shape: POST only, and a graph is required. */
+  guint status = 0;
+  g_autofree gchar *body = NULL;
+  g_assert_cmpint (send_raw (session, "GET", base_url, "/graphs/reconcile",
+      "tenant=__wr_default&graph=rc-degraded&" FACT_GUARD, token, NULL,
+      &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 405);
+  g_clear_pointer (&body, g_free);
+  g_assert_cmpint (send_raw (session, "POST", base_url, "/graphs/reconcile",
+      "tenant=__wr_default&" FACT_GUARD, token, NULL, &status, &body), ==, 0);
+  g_assert_cmpuint (status, ==, 400);
+  g_assert_cmpstr (body, ==, "{\"error\":\"invalid_graph_request\"}");
+  g_clear_pointer (&body, g_free);
+
+  /* DEGRADED with clean files: validated and sealed in one store
+   * transaction, the runtime closed and not queryable, and the change
+   * audited through the real body as sealed with the engine evicted. */
+  reconcile_provision (policy, fact_root, dflt, "rc-degraded");
+  reconcile_move (policy, dflt, "rc-degraded",
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  reconcile_post (session, base_url, manager_token, dflt, "rc-degraded", 403,
+      "{\"error\":\"graph_denied\"}");
+  g_assert_cmpint (reconcile_state (policy, dflt, "rc-degraded"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  reconcile_expect_audit (handle, records, dflt, "rc-degraded", "", NULL, 0);
+  reconcile_post (session, base_url, token, dflt, "rc-degraded", 200, NULL);
+  g_assert_cmpint (reconcile_state (policy, dflt, "rc-degraded"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+  WylFactGraphRuntimeStatus runtime = { 0 };
+  g_assert_cmpint (wyl_handle_get_fact_graph_runtime_status (handle, dflt,
+      "rc-degraded", &runtime), ==, WYRELOG_E_OK);
+  g_assert_cmpint (runtime.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+  g_assert_false (runtime.queryable);
+  wyl_fact_graph_runtime_status_clear (&runtime);
+  reconcile_expect_audit (handle, records, dflt, "rc-degraded", "",
+      "sealed", 1);
+
+  /* The same graph again: SEALED with no WAL name, so nothing changes and
+   * the answer is the same 200, with no second record. */
+  reconcile_post (session, base_url, token, dflt, "rc-degraded", 200, NULL);
+  reconcile_expect_audit (handle, records, dflt, "rc-degraded", "", NULL, 1);
+
+  /* SEALED with a real WAL: folded into the main, audited as absorbed. */
+  reconcile_provision (policy, fact_root, dflt, "rc-absorb");
+  reconcile_append (policy, fact_root, dflt, "rc-absorb", "in-wal", TRUE);
+  reconcile_move (policy, dflt, "rc-absorb",
+      WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+  g_autofree gchar *absorb_wal = reconcile_graph_file (fact_root, dflt,
+          "rc-absorb", "facts.duckdb.wal");
+  g_assert_true (g_file_test (absorb_wal, G_FILE_TEST_IS_REGULAR));
+  reconcile_post (session, base_url, token, dflt, "rc-absorb", 200, NULL);
+  g_assert_false (g_file_test (absorb_wal, G_FILE_TEST_EXISTS));
+  reconcile_expect_audit (handle, records, dflt, "rc-absorb", "",
+      "absorbed", 1);
+
+  /* Refusals that change nothing: 409 graph_not_reconcilable, no record. */
+  reconcile_provision (policy, fact_root, dflt, "rc-active");
+  reconcile_post (session, base_url, token, dflt, "rc-active", 409,
+      not_reconcilable);
+  g_assert_cmpint (reconcile_state (policy, dflt, "rc-active"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+  reconcile_expect_audit (handle, records, dflt, "rc-active", "", NULL, 0);
+
+  reconcile_provision (policy, fact_root, dflt, "rc-truncated");
+  reconcile_move (policy, dflt, "rc-truncated",
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  g_autofree gchar *truncated = reconcile_graph_file (fact_root, dflt,
+          "rc-truncated", "facts.duckdb");
+  g_assert_cmpint (truncate (truncated, 4096), ==, 0);
+  reconcile_post (session, base_url, token, dflt, "rc-truncated", 409,
+      not_reconcilable);
+  g_assert_cmpint (reconcile_state (policy, dflt, "rc-truncated"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  reconcile_expect_audit (handle, records, dflt, "rc-truncated", "", NULL, 0);
+
+  reconcile_provision (policy, fact_root, dflt, "rc-missing");
+  reconcile_move (policy, dflt, "rc-missing",
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  g_autofree gchar *missing = reconcile_graph_file (fact_root, dflt,
+          "rc-missing", "facts.duckdb");
+  g_assert_cmpint (g_remove (missing), ==, 0);
+  reconcile_post (session, base_url, token, dflt, "rc-missing", 409,
+      not_reconcilable);
+  g_assert_false (g_file_test (missing, G_FILE_TEST_EXISTS));
+  g_assert_cmpint (reconcile_state (policy, dflt, "rc-missing"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  reconcile_expect_audit (handle, records, dflt, "rc-missing", "", NULL, 0);
+
+  /* Only a graph the registry does not hold is 404. */
+  reconcile_post (session, base_url, token, dflt, "rc-unknown-graph", 404,
+      "{\"error\":\"graph_not_found\"}");
+  reconcile_expect_audit (handle, records, dflt, "rc-unknown-graph", "",
+      NULL, 0);
+
+  /* A store transaction whose commit is unknown is 500, never the 409 that
+   * says nothing changed, and is not audited: nothing is known durable. */
+  reconcile_provision (policy, fact_root, dflt, "rc-unknown");
+  reconcile_move (policy, dflt, "rc-unknown",
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  wyl_policy_store_graph_authority_mutation_fail_once (policy,
+      WYL_POLICY_GRAPH_AUTHORITY_MUTATION_FAIL_AFTER_UPDATE);
+  reconcile_post (session, base_url, token, dflt, "rc-unknown", 500, failed);
+  g_assert_cmpint (reconcile_state (policy, dflt, "rc-unknown"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  reconcile_expect_audit (handle, records, dflt, "rc-unknown", "", NULL, 0);
+
+  /* A real WAL beside a .wal.recovery DuckDB cannot use: the open folds the
+   * WAL before the stray name refuses the call.  A durable change with an
+   * error is 500, never 409, and is audited as the fold with its failure,
+   * absorbed_failed, with the engine left in place. */
+  reconcile_provision (policy, fact_root, dflt, "rc-partial");
+  reconcile_append (policy, fact_root, dflt, "rc-partial", "in-wal", TRUE);
+  reconcile_move (policy, dflt, "rc-partial",
+      WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+  g_autofree gchar *partial_wal = reconcile_graph_file (fact_root, dflt,
+          "rc-partial", "facts.duckdb.wal");
+  g_autofree gchar *stray = reconcile_graph_file (fact_root, dflt,
+          "rc-partial", "facts.duckdb.wal.recovery");
+  reconcile_plant (stray);
+  reconcile_post (session, base_url, token, dflt, "rc-partial", 500, failed);
+  g_assert_false (g_file_test (partial_wal, G_FILE_TEST_EXISTS));
+  g_assert_true (g_file_test (stray, G_FILE_TEST_IS_REGULAR));
+  reconcile_expect_audit (handle, records, dflt, "rc-partial",
+      "engine_not_evicted", "absorbed_failed", 1);
+  g_assert_cmpint (g_remove (stray), ==, 0);
+
+  /* The tenant gate does not apply: a graph under a sealed tenant is
+   * reconciled, authorized at the default tenant. */
+  reconcile_new_tenant (policy, "rc-sealed-tenant");
+  reconcile_provision (policy, fact_root, "rc-sealed-tenant", "orders");
+  reconcile_move (policy, "rc-sealed-tenant", "orders",
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  g_assert_cmpint (wyl_policy_store_set_tenant_sealed (policy,
+      "rc-sealed-tenant", TRUE), ==, WYRELOG_E_OK);
+  reconcile_post (session, base_url, token, "rc-sealed-tenant", "orders",
+      200, NULL);
+  g_assert_cmpint (reconcile_state (policy, "rc-sealed-tenant", "orders"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+  reconcile_expect_audit (handle, records, "rc-sealed-tenant", "orders", "",
+      "sealed", 1);
+
+  /* A pending restore in the tenant is its own 409, ahead of the catch-all,
+   * and changes nothing. */
+  reconcile_new_tenant (policy, "rc-pending");
+  reconcile_provision (policy, fact_root, "rc-pending", "orders");
+  reconcile_move (policy, "rc-pending", "orders",
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  reconcile_plant_journal (policy, fact_root, "rc-pending");
+  reconcile_post (session, base_url, token, "rc-pending", "orders", 409,
+      "{\"error\":\"graph_restore_pending\"}");
+  g_assert_cmpint (reconcile_state (policy, "rc-pending", "orders"), ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED);
+  reconcile_expect_audit (handle, records, "rc-pending", "orders", "", NULL, 0);
+
+  wyl_daemon_http_record_fact_lifecycle_audit_for_test (server, NULL);
+  return 0;
+}
+#endif
+
+static gint
+run_fact_http_fixture (gboolean empty_schema_only, gboolean recompute_cleanup,
+    gboolean graph_reconcile)
 {
   g_autoptr (GError) error = NULL;
   g_autofree gchar *fact_root = wyl_test_make_secure_fact_root
@@ -6501,7 +6981,15 @@ run_fact_http_fixture (gboolean empty_schema_only, gboolean recompute_cleanup)
   g_autofree gchar *base_url = g_uri_to_string (uris->data);
   g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
 
-  gint rc = empty_schema_only
+  gint rc;
+#if defined(WYL_HAS_SECURE_DUCKDB_BRIDGE) && !defined(G_OS_WIN32)
+  if (graph_reconcile)
+    rc = check_graph_reconcile (handle, http.server, fact_root, base_url);
+  else
+#else
+  (void) graph_reconcile;
+#endif
+    rc = empty_schema_only
       ? check_live_empty_schema (handle, http.server, base_url, recompute_cleanup)
       : check_fact_http_contract (handle, http.server, fact_root, base_url);
   if (rc != 0)
@@ -6519,7 +7007,9 @@ run_fact_http_fixture (gboolean empty_schema_only, gboolean recompute_cleanup)
 
 /* Each run builds one fixture.  The empty-schema checks and the main contract
  * both need a fresh default tenant, so meson registers them as two tests,
- * daemon-http-facts and daemon-http-facts-empty-schema (#1467). */
+ * daemon-http-facts and daemon-http-facts-empty-schema (#1467).  The graph
+ * reconcile route (#1619) runs as a third, daemon-http-facts-graph-reconcile,
+ * so the main contract keeps its measured time. */
 int
 main (int argc, char **argv)
 {
@@ -6527,14 +7017,19 @@ main (int argc, char **argv)
       && g_strcmp0 (argv[1], "--empty-schema-only") == 0;
   gint rc;
   if (argc == 1 || empty_schema_only) {
-    rc = run_fact_http_fixture (empty_schema_only, FALSE);
+    rc = run_fact_http_fixture (empty_schema_only, FALSE, FALSE);
 #ifdef WYL_HAS_SECURE_DUCKDB_BRIDGE
     /* Each injected cleanup fault makes its authority terminal. */
     if (rc == 0 && empty_schema_only)
-      rc = run_fact_http_fixture (TRUE, TRUE);
+      rc = run_fact_http_fixture (TRUE, TRUE, FALSE);
+#endif
+#if defined(WYL_HAS_SECURE_DUCKDB_BRIDGE) && !defined(G_OS_WIN32)
+  } else if (argc == 2 && g_strcmp0 (argv[1], "--graph-reconcile") == 0) {
+    rc = run_fact_http_fixture (FALSE, FALSE, TRUE);
 #endif
   } else {
-    g_printerr ("usage: %s [--empty-schema-only]\n", argv[0]);
+    g_printerr ("usage: %s [--empty-schema-only | --graph-reconcile]\n",
+        argv[0]);
     rc = 2;
   }
   return wyl_test_normalize_exit_status (rc);

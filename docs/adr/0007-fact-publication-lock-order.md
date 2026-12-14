@@ -71,7 +71,9 @@ lease's.  It publishes nothing, so it takes no replay admission; under the
 coordinator it holds the graph's quiescence and the artifact mutation lease,
 takes the policy store's graph authority transaction last, and takes the
 runtime writer only for the eviction, after both are released.  The same
-check pins its handle order.  The runtime test-only
+check pins its handle order, and its route, `POST /graphs/reconcile`,
+authorizes, takes the policy write and reads the registry before the handle
+call.  The runtime test-only
 lock event seam now records actual `writer_lock` and `state_lock` acquisition
 and release, and `fact-runtime/lock-events-writer-before-state` proves the
 runtime sub-order and cleanup.  Runtime build callbacks also refuse

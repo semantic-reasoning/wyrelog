@@ -1621,6 +1621,19 @@ if build_client
       env : test_daemon_http_facts_env,
       timeout : test_daemon_http_facts_empty_schema_timeout,
     )
+    # The graph reconcile route (#1619) needs a provisioned graph, so only a
+    # secure-bridge build off Windows registers it, as fact-graph-restore-
+    # reconcile.  Its own fixture keeps the main contract's measured time.
+    # On macOS (build-1303, Apple M2 Max) it ran 5.42 s and 6.72 s alone and
+    # 13.88 s beside daemon-http-facts, -empty-schema and daemon-http-decide.
+    # The deadline matches daemon-http-facts until CI has measured it.
+    if get_option('enable_secure_duckdb_bridge').enabled() and host_machine.system() != 'windows'
+      test('daemon-http-facts-graph-reconcile', test_daemon_http_facts,
+        args : ['--graph-reconcile'],
+        env : test_daemon_http_facts_env,
+        timeout : 120,
+      )
+    endif
   endif
 endif
 
