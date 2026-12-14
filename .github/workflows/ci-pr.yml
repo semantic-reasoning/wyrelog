@@ -401,6 +401,7 @@ jobs:
             fact-offline-restore-daemon-tenant-force-busy-raced \
             fact-offline-restore-daemon-tenant-force-graph-restores \
             fact-offline-restore-daemon-tenant-force-tenant-restore \
+            fact-offline-restore-force-recovery \
             fact-offline-restore-macos-tenant \
             fact-offline-restore-macos-tenant-retain \
             fact-offline-restore-macos-tenant-publish \

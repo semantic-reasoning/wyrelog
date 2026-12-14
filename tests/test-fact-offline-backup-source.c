@@ -36026,10 +36026,10 @@ daemon_graph_assert_receipt (DaemonCommit *d, const gchar *graph,
   wyl_policy_offline_restore_receipt_free (receipt);
 }
 
-/* graph restored by operation from a main diverged by
- * daemon_graph_diverge: ACTIVE, recorded active, READY and OPEN, and its
- * main the bundle's, with its one batch and its one valid event row and
- * not the divergent batch. */
+/* graph restored by operation from a main that diverged from the bundle:
+ * ACTIVE, recorded active, READY and OPEN, and its main the bundle's, with
+ * its one batch and its one valid event row and not the divergent batch
+ * daemon_graph_diverge writes. */
 static void
 daemon_graph_assert_restored (DaemonCommit *d, const gchar *graph,
     const gchar *operation)
@@ -36306,6 +36306,235 @@ test_restore_daemon_http_tenant_force_tenant_restore (gconstpointer data)
   wyl_policy_offline_restore_receipt_free (forced);
   daemon_commit_clear (&d);
 }
+
+/* A library graph-restore begin of graph under operation_uuid, from the
+ * fixture's bundle, with the handle's root writer lease borrowed.  The
+ * daemon's begin also holds the policy write and runs
+ * wyl_fact_offline_restore_dry_run first; both are skipped here, which is
+ * safe because the daemon is idle between the test's synchronous calls.
+ * A refusal leaves no journal, no claim and no receipt.  Returns what the
+ * begin answered. */
+static wyrelog_error_t
+force_recovery_begin (DaemonCommit *d, const gchar *graph,
+    const gchar *operation_uuid)
+{
+  gsize manifest_length = 0;
+  const guint8 *manifest = g_bytes_get_data (d->f.capture.manifest,
+          &manifest_length);
+  guint8 digest[32] = { 0 };
+  gsize digest_length = sizeof digest;
+  GChecksum *checksum = g_checksum_new (G_CHECKSUM_SHA256);
+  g_checksum_update (checksum, manifest, manifest_length);
+  g_checksum_get_digest (checksum, digest, &digest_length);
+  g_checksum_free (checksum);
+  g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
+  g_assert_cmpint (wyl_fact_offline_backup_bundle_open (d->bundle_root,
+      digest, &bundle), ==, WYRELOG_E_OK);
+  WylFactRootWriterLeaseBorrowScope scope = { 0 };
+  g_assert_cmpint (wyl_handle_fact_root_writer_lease_borrow_scope_begin
+        (d->handle, &scope), ==, WYRELOG_E_OK);
+  WylFactOfflineRestoreJournal journal = { 0 };
+  wyrelog_error_t rc = wyl_fact_offline_restore_begin_run (d->policy,
+          d->f.fixture.root, d->runtime, bundle,
+          WYL_FACT_OFFLINE_RESTORE_SCOPE_GRAPH, graph, operation_uuid, TRUE,
+          0, &journal);
+  g_assert_cmpint (wyl_handle_fact_root_writer_lease_borrow_scope_end
+        (&scope), ==, WYRELOG_E_OK);
+  if (rc != WYRELOG_E_OK) {
+    g_assert_null (journal.operation_uuid);
+    assert_restore_operation_absent (d->policy, operation_uuid);
+  }
+  wyl_fact_offline_restore_journal_clear (&journal);
+  return rc;
+}
+
+#ifdef __APPLE__
+/* The library wyl_fact_graph_reconcile_for_restore of graph, with the
+ * handle's root writer lease borrowed.  The handle's wrapper and the
+ * daemon also take the replay coordinator lock and the policy write and
+ * pin the policy store; this call takes neither, which is safe because the
+ * daemon is idle between the test's synchronous calls. */
+static wyrelog_error_t
+force_recovery_reconcile (DaemonCommit *d, const gchar *graph,
+    WylFactGraphReconcileForRestoreOutcome *outcome)
+{
+  WylFactRootWriterLeaseBorrowScope scope = { 0 };
+  g_assert_cmpint (wyl_handle_fact_root_writer_lease_borrow_scope_begin
+        (d->handle, &scope), ==, WYRELOG_E_OK);
+  const wyl_policy_fact_graph_info_t info = {
+    .tenant_id = "tenant-a", .graph_id = graph,
+  };
+  wyrelog_error_t rc = wyl_fact_graph_reconcile_for_restore (d->policy,
+          d->f.fixture.root, scope.lease, &info, d->runtime,
+          G_TIME_SPAN_SECOND, outcome);
+  g_assert_cmpint (wyl_handle_fact_root_writer_lease_borrow_scope_end
+        (&scope), ==, WYRELOG_E_OK);
+  return rc;
+}
+#endif
+
+/* Forced graphs left by real causes (#1619 items 1 and 3).  Each case
+ * walks the tenant restore of the fixture to its refused v8 terminal
+ * proof and force-clears it (daemon_graph_force_clear): both graphs
+ * SEALED and recorded sealed, the tenant ACTIVE.  The force changes no
+ * name in either graph directory (macos/tenant/v8/recovery/force-*), so
+ * the leftover a real cause leaves is put there after it.  The tenant is
+ * sealed in the policy store (daemon_graph_move_tenant) in place of the
+ * owner-MFA /tenants/seal; each begin is the library's, under the
+ * handle's root writer lease, so its exact answer is seen, and each
+ * refusal leaves no journal, no claim and no receipt.
+ *
+ *   macos-wal-absorbed (macOS)
+ *     a real WAL beside alpha's main, written after the force (simulated:
+ *     the proof's absorb leaves one when it cannot open, for example under
+ *     a full concurrent-open quota); with the tenant sealed, begin of
+ *     alpha | POLICY (F3); reconcile | OK, absorbed and durable, the WAL
+ *     folded and its row in the main; with the tenant unsealed, begin |
+ *     POLICY, and sealed again; the graph restore of alpha | committed,
+ *     alpha restored to the bundle's main
+ *   macos-wal-garbage (macOS)
+ *     garbage at alpha's facts.duckdb.wal.checkpoint, as
+ *     force-wal-left leaves it; with the tenant sealed, begin | POLICY;
+ *     reconcile | POLICY, nothing durable; begin again | POLICY: an
+ *     escalation.  Every name, inode, size, modification time and byte of
+ *     alpha's directory is unchanged after the reconcile and after the
+ *     second begin from before the first
+ *   substituted-restore (Linux and macOS)
+ *     zeta's main replaced by a same-bytes copy on a new inode, as
+ *     force-substituted leaves it; with the tenant sealed, begin of zeta |
+ *     POLICY, and zeta stays SEALED; then, as the positive control, begin
+ *     of alpha, whose main is untouched, under a second operation | OK.
+ *     The begin re-proves the exact pair of the main and its provisioning
+ *     operation: by device and inode on
+ *     Linux (wyl_fact_graph_directory_open_provisioned_pair_exact), from
+ *     the ADR 0006 evidence on macOS, as restore-begin-reject/
+ *     substituted-main pins for a graph never restored.  The plan's Linux
+ *     prediction (a name-only observation, so admitted) was corrected from
+ *     that code before this case was committed.  A substituted main after
+ *     a force is therefore an escalation: restoring over it needs another
+ *     admission proof.  The Linux run is unverified locally and is a merge
+ *     gate on the ubuntu CI runner. */
+static void
+test_force_recovery (gconstpointer data)
+{
+  const gchar *mode = data;
+#ifndef __APPLE__
+  if (g_str_has_prefix (mode, "macos-")) {
+    g_test_skip ("a forced graph's WAL recovery on macOS");
+    return;
+  }
+#endif
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  daemon_graph_force_clear (&d, FALSE);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+    daemon_graph_assert_state (&d, graphs[i], daemon_commit_operation,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "sealed");
+  daemon_graph_assert_tenant_active (&d);
+  const gchar operation[] = "01890c10-2e3f-7000-8000-000000000045";
+
+  if (g_str_equal (mode, "macos-wal-absorbed")) {
+#ifdef __APPLE__
+    /* tenant_v8_write_wal and tenant_v8_assert_wal_row read the store
+     * through the fixture, which the daemon's handle owns here. */
+    d.f.fixture.policy = d.policy;
+    tenant_v8_write_wal (&d.f.fixture, "alpha");
+    d.f.fixture.policy = NULL;
+    daemon_graph_move_tenant (&d, TRUE);
+    WylFactGraphReconcileForRestoreOutcome outcome = { 0 };
+    g_assert_cmpint (force_recovery_begin (&d, "alpha", operation), ==,
+        WYRELOG_E_POLICY);
+    g_assert_cmpint (force_recovery_reconcile (&d, "alpha", &outcome), ==,
+        WYRELOG_E_OK);
+    g_assert_true (outcome.absorbed);
+    g_assert_true (outcome.durable_applied);
+    g_assert_false (outcome.validated);
+    g_assert_false (outcome.outcome_unknown);
+    g_assert_cmpint (outcome.store_rc, ==, WYRELOG_E_OK);
+    g_assert_cmpint (outcome.store_result, ==,
+        WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION);
+    g_assert_true (outcome.engine_evicted);
+    g_assert_false (tenant_v8_wal_exists (&d.f.fixture, "alpha"));
+    d.f.fixture.policy = d.policy;
+    tenant_v8_assert_wal_row (&d.f.fixture, "alpha");
+    d.f.fixture.policy = NULL;
+    daemon_graph_assert_state (&d, "alpha", daemon_commit_operation,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "sealed");
+    tenant_v8_assert_runtime (d.runtime, "alpha", FALSE);
+    /* alpha clean and SEALED: the tenant gate alone refuses. */
+    daemon_graph_move_tenant (&d, FALSE);
+    g_assert_cmpint (force_recovery_begin (&d, "alpha", operation), ==,
+        WYRELOG_E_POLICY);
+    daemon_graph_move_tenant (&d, TRUE);
+    daemon_graph_restore_walk (&d, "alpha", operation);
+    daemon_graph_assert_tenant_active (&d);
+    /* The restore replaced the main: the folded WAL row is gone with it. */
+    daemon_graph_assert_restored (&d, "alpha", operation);
+    daemon_graph_assert_batches (&d, "alpha", "tenant-v8-wal", 1, 0);
+    daemon_graph_assert_receipt (&d, "alpha", operation);
+#endif
+  } else if (g_str_equal (mode, "macos-wal-garbage")) {
+#ifdef __APPLE__
+    darwin_tenant_stray (&d.f.fixture, "alpha",
+        "facts.duckdb.wal.checkpoint", TRUE);
+    daemon_graph_move_tenant (&d, TRUE);
+    WylFactGraphReconcileForRestoreOutcome outcome = { 0 };
+    g_autofree gchar *before = graph_directory_snapshot (&d.f.fixture,
+            "alpha");
+    g_assert_cmpint (force_recovery_begin (&d, "alpha", operation), ==,
+        WYRELOG_E_POLICY);
+    g_assert_cmpint (force_recovery_reconcile (&d, "alpha", &outcome), ==,
+        WYRELOG_E_POLICY);
+    g_assert_false (outcome.absorbed);
+    g_assert_false (outcome.durable_applied);
+    g_assert_false (outcome.engine_evicted);
+    g_assert_false (outcome.outcome_unknown);
+    g_autofree gchar *after = graph_directory_snapshot (&d.f.fixture,
+            "alpha");
+    g_assert_cmpstr (after, ==, before);
+    g_autofree gchar *left = graph_file_path (&d.f.fixture, "alpha",
+            "facts.duckdb.wal.checkpoint");
+    g_autofree gchar *contents = NULL;
+    g_assert_true (g_file_get_contents (left, &contents, NULL, NULL));
+    g_assert_cmpstr (contents, ==, "stray");
+    g_assert_cmpint (force_recovery_begin (&d, "alpha", operation), ==,
+        WYRELOG_E_POLICY);
+    g_autofree gchar *again = graph_directory_snapshot (&d.f.fixture,
+            "alpha");
+    g_assert_cmpstr (again, ==, before);
+    daemon_graph_assert_state (&d, "alpha", daemon_commit_operation,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "sealed");
+#endif
+  } else {
+    g_assert_cmpstr (mode, ==, "substituted-restore");
+    g_autofree gchar *main_path = graph_file_path (&d.f.fixture, "zeta",
+            "facts.duckdb");
+    g_autofree gchar *swap = graph_file_path (&d.f.fixture, "zeta",
+            "facts.duckdb.swap");
+    GStatBuf original = { 0 };
+    g_assert_cmpint (g_stat (main_path, &original), ==, 0);
+    copy_artifact_secure (main_path, swap);
+    g_assert_cmpint (g_rename (swap, main_path), ==, 0);
+    GStatBuf substituted = { 0 };
+    g_assert_cmpint (g_stat (main_path, &substituted), ==, 0);
+    g_assert_cmpuint ((guint64) substituted.st_ino, !=,
+        (guint64) original.st_ino);
+    daemon_graph_move_tenant (&d, TRUE);
+    g_assert_cmpint (force_recovery_begin (&d, "zeta", operation), ==,
+        WYRELOG_E_POLICY);
+    daemon_graph_assert_state (&d, "zeta", daemon_commit_operation,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "sealed");
+    /* The positive control, after zeta's refusal so that its pending
+     * journal cannot touch zeta's begin: in the same forced, tenant-sealed
+     * state, alpha's unsubstituted main is admitted, so zeta's POLICY comes
+     * from the substitution.  Teardown only stops the daemon and removes
+     * the trees, so the pending journal is left as it is. */
+    g_assert_cmpint (force_recovery_begin (&d, "alpha",
+        "01890c10-2e3f-7000-8000-000000000046"), ==, WYRELOG_E_OK);
+  }
+  daemon_commit_clear (&d);
+}
 #else
 static void
 test_restore_daemon_http_tenant_v8 (gconstpointer data)
@@ -36345,6 +36574,14 @@ test_restore_daemon_http_tenant_force_tenant_restore (gconstpointer data)
   (void) data;
   g_test_skip ("a tenant restore after a forced clear over HTTP needs Linux "
       "or macOS handle seams");
+}
+
+static void
+test_force_recovery (gconstpointer data)
+{
+  (void) data;
+  g_test_skip ("a forced graph's recovery needs Linux or macOS handle "
+      "seams");
 }
 #endif
 #endif
@@ -39053,6 +39290,16 @@ main (int argc, char **argv)
     ("/fact-offline-backup-source/daemon-tenant-force-tenant-restore/"
       "tenant-restore", "tenant-restore",
       test_restore_daemon_http_tenant_force_tenant_restore);
+  const gchar *force_recovery_modes[] = {
+    "macos-wal-absorbed", "macos-wal-garbage", "substituted-restore",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (force_recovery_modes); i++) {
+    g_autofree gchar *path = g_strconcat
+          ("/fact-offline-backup-source/force-recovery/",
+            force_recovery_modes[i], NULL);
+    g_test_add_data_func (path, force_recovery_modes[i],
+        test_force_recovery);
+  }
   g_test_add_func
     ("/fact-offline-backup-source/restore-daemon-http-graph-lifecycle",
       test_restore_daemon_http_graph_lifecycle);
