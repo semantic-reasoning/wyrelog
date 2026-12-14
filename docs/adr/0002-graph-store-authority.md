@@ -227,9 +227,13 @@ Graph normal transitions are:
 | `DEGRADED` | none |
 
 Graph reconciliation is the only `DEGRADED` to `ACTIVE` path and increments
-both generations. Reservation changes an unsealed `LEGACY_UNCLASSIFIED` graph
-to `PROVISIONING`, assigns the complete identity tuple, and increments only the
-lifecycle generation.
+both generations. Since #1619 it has two writers:
+`wyl_policy_store_reconcile_graph_authority`, which leaves the graph
+`ACTIVE`, and `wyl_policy_store_reconcile_fact_graph_sealed`, which takes
+the same edge and then `ACTIVE` to `SEALED` in one transaction, so the
+graph is never seen `ACTIVE`. Reservation changes an unsealed
+`LEGACY_UNCLASSIFIED` graph to `PROVISIONING`, assigns the complete identity
+tuple, and increments only the lifecycle generation.
 
 `DEGRADED` requires one of `PATH`, `IDENTITY`, `FORMAT`, `SCHEMA`, `OPEN`,
 `REPLAY`, `RECOVERY`, or `INTERNAL`. Every other canonical graph state requires
