@@ -35708,8 +35708,10 @@ test_restore_daemon_http_tenant_v8_force_raced (gconstpointer data)
   daemon_commit_clear (&d);
 }
 
-/* One graph restore request for graph under operation_uuid, carrying the
- * fixture's bundle and confirmation as daemon_commit_post_proof does. */
+/* One graph restore request for graph under operation_uuid, or with graph
+ * NULL one tenant restore request, carrying the fixture's bundle and
+ * confirmation as daemon_commit_post_proof does.  The helpers below take
+ * graph the same way. */
 static gchar *
 daemon_graph_post (DaemonCommit *d, const gchar *graph,
     const gchar *operation_uuid, const gchar *operation, guint64 revision,
@@ -35720,14 +35722,18 @@ daemon_graph_post (DaemonCommit *d, const gchar *graph,
       || g_str_equal (operation, "commit");
   gboolean confirmed = g_str_equal (operation, "begin")
       || g_str_equal (operation, "commit");
-  g_autofree gchar *body = restore_http_request_body_for_scope ("graph",
-          "tenant-a", graph, with_bundle ? d->bundle_root : "",
+  g_autofree gchar *body = restore_http_request_body_for_scope
+        (graph != NULL ? "graph" : "tenant", "tenant-a",
+          graph != NULL ? graph : "", with_bundle ? d->bundle_root : "",
           with_bundle ? d->digest : "", operation_uuid, revision, confirmed);
   gchar *response = NULL;
   g_assert_true (restore_http_post (d->session, d->base_url, d->token,
       operation, body, out_status, &response));
   return response;
 }
+
+/* graph as the helpers' messages name it. */
+#define DAEMON_GRAPH_LABEL(graph) ((graph) != NULL ? (graph) : "tenant")
 
 /* The request, answered 200 in state; returns the answered revision. */
 static guint64
@@ -35741,7 +35747,7 @@ daemon_graph_expect_state (DaemonCommit *d, const gchar *graph,
   g_autofree gchar *needle = g_strdup_printf ("\"state\":\"%s\"", state);
   if (status != 200 || strstr (response, needle) == NULL)
     g_test_message ("%s %s at %" G_GUINT64_FORMAT " returned HTTP %u: %s",
-        graph, operation, revision, status, response);
+        DAEMON_GRAPH_LABEL (graph), operation, revision, status, response);
   g_assert_cmpuint (status, ==, 200);
   g_assert_nonnull (strstr (response, needle));
   return restore_http_revision (response);
@@ -35757,8 +35763,8 @@ daemon_graph_expect_begin_refused (DaemonCommit *d, const gchar *graph,
   g_autofree gchar *response = daemon_graph_post (d, graph, operation_uuid,
           "begin", 0, &status);
   if (status != 403 || strstr (response, "restore_refused") == NULL)
-    g_test_message ("%s begin returned HTTP %u: %s", graph, status,
-        response);
+    g_test_message ("%s begin returned HTTP %u: %s",
+        DAEMON_GRAPH_LABEL (graph), status, response);
   g_assert_cmpuint (status, ==, 403);
   g_assert_nonnull (strstr (response, "restore_refused"));
   g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
@@ -35792,52 +35798,60 @@ daemon_graph_restore_walk (DaemonCommit *d, const gchar *graph,
     g_string_append_printf (trail, " %" G_GUINT64_FORMAT "=%u", revision,
         status);
     if (status != 200) {
-      g_test_message ("%s resume refused:%s: %s", graph, trail->str,
-          response);
+      g_test_message ("%s resume refused:%s: %s",
+          DAEMON_GRAPH_LABEL (graph), trail->str, response);
       g_assert_not_reached ();
     }
     revision = restore_http_revision (response);
     if (strstr (response, "\"state\":\"committed\"") != NULL) {
-      g_test_message ("%s committed at %" G_GUINT64_FORMAT ":%s", graph,
-          revision, trail->str);
+      g_test_message ("%s committed at %" G_GUINT64_FORMAT ":%s",
+          DAEMON_GRAPH_LABEL (graph), revision, trail->str);
       return;
     }
     if (strstr (response, "\"state\":\"committing\"") == NULL) {
-      g_test_message ("%s resume left committing:%s: %s", graph, trail->str,
-          response);
+      g_test_message ("%s resume left committing:%s: %s",
+          DAEMON_GRAPH_LABEL (graph), trail->str, response);
       g_assert_not_reached ();
     }
   }
-  g_test_message ("%s resume reached its cap:%s", graph, trail->str);
+  g_test_message ("%s resume reached its cap:%s",
+      DAEMON_GRAPH_LABEL (graph), trail->str);
   g_assert_not_reached ();
 }
 
+#undef DAEMON_GRAPH_LABEL
+
 /* The tenant sealed in the daemon's policy store, ACTIVE to SEALING to
- * SEALED at its current generations, as seal_tenant does for a fixture.
- * The daemon's /tenants/seal needs the tenant's owner with MFA, which the
- * restore session is not. */
+ * SEALED at its current generations, as seal_tenant does for a fixture, or
+ * with seal FALSE unsealed, SEALED to UNSEALING to ACTIVE.  The daemon's
+ * /tenants/seal needs the tenant's owner with MFA, which the restore
+ * session is not. */
 static void
-daemon_graph_seal_tenant (DaemonCommit *d)
+daemon_graph_move_tenant (DaemonCommit *d, gboolean seal)
 {
+  const WylPolicyTenantLifecycleState from = seal
+      ? WYL_POLICY_TENANT_LIFECYCLE_ACTIVE : WYL_POLICY_TENANT_LIFECYCLE_SEALED;
+  const WylPolicyTenantLifecycleState via = seal
+      ? WYL_POLICY_TENANT_LIFECYCLE_SEALING
+      : WYL_POLICY_TENANT_LIFECYCLE_UNSEALING;
+  const WylPolicyTenantLifecycleState to = seal
+      ? WYL_POLICY_TENANT_LIFECYCLE_SEALED : WYL_POLICY_TENANT_LIFECYCLE_ACTIVE;
   WylPolicyTenantAuthorityRecord *tenant = NULL;
   g_assert_cmpint (wyl_policy_store_read_tenant_authority (d->policy,
       "tenant-a", &tenant), ==, WYRELOG_E_OK);
-  g_assert_cmpint (tenant->lifecycle_state, ==,
-      WYL_POLICY_TENANT_LIFECYCLE_ACTIVE);
+  g_assert_cmpint (tenant->lifecycle_state, ==, from);
   const guint64 generation = tenant->lifecycle_generation;
   const guint64 reconciliation = tenant->reconciliation_generation;
   wyl_policy_tenant_authority_record_free (tenant);
   WylPolicyAuthorityMutationResult result =
       WYL_POLICY_AUTHORITY_MUTATION_ILLEGAL_TRANSITION;
   g_assert_cmpint (wyl_policy_store_transition_tenant_authority (d->policy,
-      "tenant-a", WYL_POLICY_TENANT_LIFECYCLE_ACTIVE,
-      WYL_POLICY_TENANT_LIFECYCLE_SEALING, generation, reconciliation,
-      &result), ==, WYRELOG_E_OK);
+      "tenant-a", from, via, generation, reconciliation, &result), ==,
+      WYRELOG_E_OK);
   g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
   g_assert_cmpint (wyl_policy_store_transition_tenant_authority (d->policy,
-      "tenant-a", WYL_POLICY_TENANT_LIFECYCLE_SEALING,
-      WYL_POLICY_TENANT_LIFECYCLE_SEALED, generation + 1, reconciliation,
-      &result), ==, WYRELOG_E_OK);
+      "tenant-a", via, to, generation + 1, reconciliation, &result), ==,
+      WYRELOG_E_OK);
   g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
 }
 
@@ -35914,6 +35928,135 @@ daemon_graph_assert_tenant_active (DaemonCommit *d)
   wyl_policy_tenant_authority_record_free (tenant);
 }
 
+/* The tenant restore of the fixture committed at 5 and walked to P, where
+ * the v8 terminal proof refuses it, then force-clear at P with wr.sys.admin
+ * granted, answered 200 forced; the grant is kept.  With degrade_alpha,
+ * alpha, which the refused walk leaves ACTIVE, is first moved from ACTIVE
+ * to DEGRADED in the policy store, as only a direct caller does (#1619
+ * F2).  Returns P. */
+static guint64
+daemon_graph_force_clear (DaemonCommit *d, gboolean degrade_alpha)
+{
+  guint status = 0;
+  g_autofree gchar *committed = daemon_commit_post (d, "commit", 5, &status);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_nonnull (strstr (committed, "\"state\":\"committing\""));
+  guint64 revision = restore_http_revision (committed);
+
+  /* One refusal for the walk and one for the clear. */
+  const wyrelog_error_t script[] = { WYRELOG_E_POLICY, WYRELOG_E_POLICY };
+  DaemonTenantV8Refuse refuse = {
+    .script = script, .len = G_N_ELEMENTS (script),
+  };
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (daemon_tenant_v8_refuse, &refuse);
+  g_assert_cmpuint (daemon_tenant_walk_to_refusal (d, &revision), ==, 403);
+  g_assert_cmpuint (refuse.fired, ==, 1);
+  const guint64 promoted = revision + 1;
+  if (degrade_alpha) {
+    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (d->policy,
+            "alpha");
+    g_assert_cmpint (authority->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
+    WylPolicyAuthorityMutationResult result =
+        WYL_POLICY_AUTHORITY_MUTATION_STALE;
+    g_assert_cmpint (wyl_policy_store_transition_graph_authority (d->policy,
+        "tenant-a", "alpha", WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE,
+        WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED, WYL_POLICY_GRAPH_ERROR_INTERNAL,
+        authority->lifecycle_generation,
+        authority->reconciliation_generation, &result), ==, WYRELOG_E_OK);
+    g_assert_cmpint (result, ==, WYL_POLICY_AUTHORITY_MUTATION_APPLIED);
+    wyl_policy_graph_authority_record_free (authority);
+  }
+  g_assert_cmpint (wyl_policy_store_grant_direct_permission (d->policy,
+      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_policy_store_set_permission_state (d->policy,
+      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT, "armed"),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_handle_reload_engine_pair (d->handle), ==,
+      WYRELOG_E_OK);
+  g_free (daemon_tenant_expect_cleared (d, "force-clear", promoted,
+      promoted, "forced"));
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (NULL, NULL);
+  g_assert_cmpuint (refuse.fired, ==, 2);
+  return promoted;
+}
+
+/* graph's state and the terminal history operation recorded for it. */
+static void
+daemon_graph_assert_state (DaemonCommit *d, const gchar *graph,
+    const gchar *operation, WylPolicyGraphLifecycleState state,
+    const gchar *history)
+{
+  WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (d->policy,
+          graph);
+  g_assert_cmpint (authority->lifecycle_state, ==, state);
+  wyl_policy_graph_authority_record_free (authority);
+  g_autofree gchar *recorded = tenant_v8_history (d->policy, operation,
+          graph);
+  g_assert_cmpstr (recorded, ==, history);
+}
+
+/* operation's receipt: committed and proved, not forced, of the bundle's
+ * manifest, for graph alone or with graph NULL for the tenant's two. */
+static void
+daemon_graph_assert_receipt (DaemonCommit *d, const gchar *graph,
+    const gchar *operation)
+{
+  guint8 digest[32] = { 0 };
+  g_assert_cmpuint (strlen (d->digest), ==, 2 * sizeof digest);
+  for (guint i = 0; i < sizeof digest; i++)
+    digest[i] = (guint8) (g_ascii_xdigit_value (d->digest[2 * i]) * 16
+        + g_ascii_xdigit_value (d->digest[2 * i + 1]));
+  WylPolicyOfflineRestoreReceipt *receipt = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
+        (d->policy, operation, &receipt), ==, WYRELOG_E_OK);
+  g_assert_nonnull (receipt);
+  g_assert_cmpstr (receipt->terminal_state, ==, "committed");
+  g_assert_false (receipt->terminal_proof_forced);
+  g_assert_cmpstr (receipt->selected_graph_id, ==, graph);
+  g_assert_cmpuint (receipt->graph_count, ==, graph != NULL ? 1 : 2);
+  g_assert_cmpint (receipt->scope, ==, graph != NULL
+      ? WYL_POLICY_OFFLINE_RESTORE_SCOPE_GRAPH
+      : WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT);
+  g_assert_cmpmem (receipt->manifest_sha256,
+      sizeof receipt->manifest_sha256, digest, sizeof digest);
+  wyl_policy_offline_restore_receipt_free (receipt);
+}
+
+/* graph restored by operation from a main diverged by
+ * daemon_graph_diverge: ACTIVE, recorded active, READY and OPEN, and its
+ * main the bundle's, with its one batch and its one valid event row and
+ * not the divergent batch. */
+static void
+daemon_graph_assert_restored (DaemonCommit *d, const gchar *graph,
+    const gchar *operation)
+{
+  daemon_graph_assert_state (d, graph, operation,
+      WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE, "active");
+  tenant_v8_assert_runtime (d->runtime, graph, TRUE);
+  daemon_graph_assert_batches (d, graph, "session-batch", 1, 1);
+  daemon_graph_assert_batches (d, graph, "divergent-batch", 1, 0);
+  wyl_fact_store_t *store = NULL;
+  g_assert_cmpint (wyl_fact_store_open_provisioned_graph (d->policy,
+      d->f.fixture.root, "tenant-a", graph, FALSE, &store), ==,
+      WYRELOG_E_OK);
+  const gchar *events[] = {
+    "SELECT count(*) FROM fact_event_log;",
+    "SELECT count(*) FROM fact_event_log WHERE batch_id='session-batch' "
+    "AND relation_name='items' AND op='assert' AND valid;",
+  };
+  for (guint j = 0; j < G_N_ELEMENTS (events); j++) {
+    gint64 count = -1;
+    g_assert_cmpint (wyl_fact_store_test_query_int64 (store, events[j],
+        &count), ==, WYRELOG_E_OK);
+    g_assert_cmpint (count, ==, 1);
+  }
+  wyl_fact_store_close (store);
+}
+
 /* Graph restores after the forced clear (#1619 item 3), on Linux and
  * macOS.  The walk of test_restore_daemon_http_tenant_v8_force_raced
  * leaves the tenant journal published at P with the proof refusing, and
@@ -35926,7 +36069,7 @@ daemon_graph_assert_tenant_active (DaemonCommit *d)
  *     wr.sys.admin disarmed again, force-clear | 403 restore_denied; for
  *     each graph, a batch the bundle lacks written into its main; begin of
  *     alpha with the tenant ACTIVE | 403 restore_refused, no
- *     journal and no receipt; the tenant sealed (daemon_graph_seal_tenant);
+ *     journal and no receipt; the tenant sealed (daemon_graph_move_tenant);
  *     begin, prepare, commit and resume of alpha | 200 to committed, the
  *     tenant ACTIVE again; begin of zeta | 403 restore_refused, no journal
  *     and no receipt; the tenant sealed again; zeta's walk | committed;
@@ -35940,47 +36083,11 @@ test_restore_daemon_http_tenant_force_graph_restores (gconstpointer data)
   g_assert_cmpstr (data, ==, "graph-restores");
   DaemonCommit d = { .tenant = TRUE };
   daemon_commit_init (&d);
-  guint status = 0;
-  g_autofree gchar *committed = daemon_commit_post (&d, "commit", 5,
-          &status);
-  g_assert_cmpuint (status, ==, 200);
-  g_assert_nonnull (strstr (committed, "\"state\":\"committing\""));
-  guint64 revision = restore_http_revision (committed);
-
-  /* One refusal for the walk and one for the clear. */
-  const wyrelog_error_t script[] = { WYRELOG_E_POLICY, WYRELOG_E_POLICY };
-  DaemonTenantV8Refuse refuse = {
-    .script = script, .len = G_N_ELEMENTS (script),
-  };
-  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
-    (daemon_tenant_v8_refuse, &refuse);
-  g_assert_cmpuint (daemon_tenant_walk_to_refusal (&d, &revision), ==, 403);
-  g_assert_cmpuint (refuse.fired, ==, 1);
-  const guint64 promoted = revision + 1;
-  g_assert_cmpint (wyl_policy_store_grant_direct_permission (d.policy,
-      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT), ==,
-      WYRELOG_E_OK);
-  g_assert_cmpint (wyl_policy_store_set_permission_state (d.policy,
-      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT, "armed"),
-      ==, WYRELOG_E_OK);
-  g_assert_cmpint (wyl_handle_reload_engine_pair (d.handle), ==,
-      WYRELOG_E_OK);
-  g_free (daemon_tenant_expect_cleared (&d, "force-clear", promoted,
-      promoted, "forced"));
-  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
-    (NULL, NULL);
-  g_assert_cmpuint (refuse.fired, ==, 2);
+  const guint64 promoted = daemon_graph_force_clear (&d, FALSE);
   const gchar *graphs[] = { "alpha", "zeta" };
-  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
-    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (d.policy,
-            graphs[i]);
-    g_assert_cmpint (authority->lifecycle_state, ==,
-        WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
-    wyl_policy_graph_authority_record_free (authority);
-    g_autofree gchar *history = tenant_v8_history (d.policy,
-            daemon_commit_operation, graphs[i]);
-    g_assert_cmpstr (history, ==, "sealed");
-  }
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+    daemon_graph_assert_state (&d, graphs[i], daemon_commit_operation,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "sealed");
   daemon_graph_assert_tenant_active (&d);
 
   const gchar *operations[] = {
@@ -36000,59 +36107,203 @@ test_restore_daemon_http_tenant_force_graph_restores (gconstpointer data)
     daemon_graph_diverge (&d, graphs[i]);
     /* The force, and then alpha's restore, left the tenant ACTIVE. */
     daemon_graph_expect_begin_refused (&d, graphs[i], operations[i]);
-    daemon_graph_seal_tenant (&d);
+    daemon_graph_move_tenant (&d, TRUE);
     daemon_graph_restore_walk (&d, graphs[i], operations[i]);
     daemon_graph_assert_tenant_active (&d);
   }
 
-  guint8 digest[32] = { 0 };
-  g_assert_cmpuint (strlen (d.digest), ==, 2 * sizeof digest);
-  for (guint i = 0; i < sizeof digest; i++)
-    digest[i] = (guint8) (g_ascii_xdigit_value (d.digest[2 * i]) * 16
-        + g_ascii_xdigit_value (d.digest[2 * i + 1]));
   for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
-    WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority (d.policy,
-            graphs[i]);
-    g_assert_cmpint (authority->lifecycle_state, ==,
-        WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE);
-    wyl_policy_graph_authority_record_free (authority);
-    g_autofree gchar *history = tenant_v8_history (d.policy, operations[i],
-            graphs[i]);
-    g_assert_cmpstr (history, ==, "active");
-    tenant_v8_assert_runtime (d.runtime, graphs[i], TRUE);
-    WylPolicyOfflineRestoreReceipt *receipt = NULL;
-    g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
-          (d.policy, operations[i], &receipt), ==, WYRELOG_E_OK);
-    g_assert_cmpstr (receipt->terminal_state, ==, "committed");
-    g_assert_false (receipt->terminal_proof_forced);
-    g_assert_cmpstr (receipt->selected_graph_id, ==, graphs[i]);
-    g_assert_cmpuint (receipt->graph_count, ==, 1);
-    g_assert_cmpint (receipt->scope, ==,
-        WYL_POLICY_OFFLINE_RESTORE_SCOPE_GRAPH);
-    g_assert_cmpmem (receipt->manifest_sha256,
-        sizeof receipt->manifest_sha256, digest, sizeof digest);
-    wyl_policy_offline_restore_receipt_free (receipt);
-    /* The restore replaced the diverged main with the bundle's: its one
-     * batch, without the divergent one. */
-    daemon_graph_assert_batches (&d, graphs[i], "session-batch", 1, 1);
-    daemon_graph_assert_batches (&d, graphs[i], "divergent-batch", 1, 0);
-    wyl_fact_store_t *store = NULL;
-    g_assert_cmpint (wyl_fact_store_open_provisioned_graph (d.policy,
-        d.f.fixture.root, "tenant-a", graphs[i], FALSE, &store), ==,
-        WYRELOG_E_OK);
-    const gchar *events[] = {
-      "SELECT count(*) FROM fact_event_log;",
-      "SELECT count(*) FROM fact_event_log WHERE batch_id='session-batch' "
-      "AND relation_name='items' AND op='assert' AND valid;",
-    };
-    for (guint j = 0; j < G_N_ELEMENTS (events); j++) {
-      gint64 count = -1;
-      g_assert_cmpint (wyl_fact_store_test_query_int64 (store, events[j],
-          &count), ==, WYRELOG_E_OK);
-      g_assert_cmpint (count, ==, 1);
-    }
-    wyl_fact_store_close (store);
+    daemon_graph_assert_restored (&d, graphs[i], operations[i]);
+    daemon_graph_assert_receipt (&d, graphs[i], operations[i]);
   }
+  daemon_commit_clear (&d);
+}
+
+/* POST /graphs/reconcile for graph in tenant-a with the session's token;
+ * returns the body. */
+static gchar *
+daemon_graph_reconcile (DaemonCommit *d, const gchar *graph,
+    guint *out_status)
+{
+  g_autofree gchar *url = g_strdup_printf ("%s%sgraphs/reconcile?"
+          "tenant=tenant-a&graph=%s&guard_timestamp=123&"
+          "guard_loc_class=trusted&guard_risk=29", d->base_url,
+          g_str_has_suffix (d->base_url, "/") ? "" : "/", graph);
+  g_autoptr (SoupMessage) message = soup_message_new ("POST", url);
+  g_assert_nonnull (message);
+  g_autofree gchar *authorization = g_strdup_printf ("Bearer %s", d->token);
+  soup_message_headers_replace (soup_message_get_request_headers (message),
+      "Authorization", authorization);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GBytes) response = soup_session_send_and_read (d->session,
+          message, NULL, &error);
+  g_assert_no_error (error);
+  *out_status = soup_message_get_status (message);
+  gsize length = 0;
+  const gchar *data = g_bytes_get_data (response, &length);
+  return g_strndup (data, length);
+}
+
+/* A tenant restore after the forced clear (#1619 items 1 and 3), on Linux
+ * and macOS.  Before the force, alpha is moved to DEGRADED in the policy
+ * store, the state only a direct caller leaves at force time (F2); the
+ * force then records alpha degraded and zeta sealed, and leaves the tenant
+ * ACTIVE.  A tenant restore admits its graphs only under a sealed tenant
+ * and only SEALED, so alpha needs POST /graphs/reconcile first.
+ *
+ *   tenant-restore
+ *     tenant begin with the tenant ACTIVE | 403 restore_refused, no journal
+ *     and no receipt; the tenant sealed (daemon_graph_move_tenant); tenant
+ *     begin with alpha DEGRADED | the same; reconcile of alpha with the
+ *     force's wr.sys.admin grant still held | 200 sealed, alpha SEALED with
+ *     no error class, one graph_reconcile audit call, sealed; its replay
+ *     through wyctl | exit 0, sealed=true, no audit call; every name,
+ *     inode, size, modification time and byte in both graph directories
+ *     unchanged across both; the grant revoked: reconcile | 403
+ *     graph_denied and force-clear | 403 restore_denied; the tenant
+ *     unsealed, tenant begin with both graphs SEALED | 403 restore_refused,
+ *     no journal and no receipt, and the tenant sealed again; for each
+ *     graph, a batch the bundle lacks written into its main; begin,
+ *     prepare, commit and resume of the tenant restore | 200 to committed,
+ *     no audit call, the tenant ACTIVE; each graph ACTIVE, recorded active
+ *     by the new operation, READY and OPEN, with the bundle's one batch and
+ *     not the divergent one; the receipt a tenant-scope receipt of the
+ *     bundle's manifest for both graphs, committed and proved, not forced;
+ *     the forced clear's receipt still committed and forced at P */
+static void
+test_restore_daemon_http_tenant_force_tenant_restore (gconstpointer data)
+{
+  g_assert_cmpstr (data, ==, "tenant-restore");
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  g_autoptr (GPtrArray) audits = g_ptr_array_new_with_free_func (g_free);
+  wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
+      audits);
+  const guint64 promoted = daemon_graph_force_clear (&d, TRUE);
+  daemon_graph_assert_state (&d, "alpha", daemon_commit_operation,
+      WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED, "degraded");
+  daemon_graph_assert_state (&d, "zeta", daemon_commit_operation,
+      WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "sealed");
+  daemon_graph_assert_tenant_active (&d);
+  /* The force's own restore_force_clear calls, one per graph. */
+  g_assert_cmpuint (audits->len, ==, 2);
+  g_ptr_array_set_size (audits, 0);
+
+  const gchar operation[] = "01890c10-2e3f-7000-8000-000000000044";
+  daemon_graph_expect_begin_refused (&d, NULL, operation);
+  daemon_graph_move_tenant (&d, TRUE);
+  daemon_graph_expect_begin_refused (&d, NULL, operation);
+
+  g_autofree gchar *alpha_files = graph_directory_snapshot (&d.f.fixture,
+          "alpha");
+  g_autofree gchar *zeta_files = graph_directory_snapshot (&d.f.fixture,
+          "zeta");
+  guint status = 0;
+  g_autofree gchar *reconciled = daemon_graph_reconcile (&d, "alpha",
+          &status);
+  if (status != 200)
+    g_test_message ("reconcile of alpha returned HTTP %u: %s", status,
+        reconciled);
+  g_assert_cmpuint (status, ==, 200);
+  g_assert_cmpstr (reconciled, ==, "{\"ok\":true,\"tenant_id\":"
+      "\"tenant-a\",\"graph_id\":\"alpha\",\"sealed\":true}");
+  g_assert_cmpuint (audits->len, ==, 1);
+  g_assert_cmpstr (g_ptr_array_index (audits, 0), ==,
+      "restore-http-admin graph_reconcile tenant-a/alpha  sealed");
+  WylPolicyGraphAuthorityRecord *alpha = tenant_v8_authority (d.policy,
+          "alpha");
+  g_assert_cmpint (alpha->lifecycle_state, ==,
+      WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+  g_assert_cmpint (alpha->last_error_class, ==, WYL_POLICY_GRAPH_ERROR_NONE);
+  wyl_policy_graph_authority_record_free (alpha);
+  tenant_v8_assert_runtime (d.runtime, "alpha", FALSE);
+
+  /* The replay, through the real wyctl, finds alpha SEALED with nothing to
+   * fold: OK, nothing changed, nothing audited. */
+  g_autofree gchar *token_path = g_build_filename (d.f.fixture.root,
+          "reconcile-access-token", NULL);
+  g_autoptr (GError) error = NULL;
+  g_assert_true (g_file_set_contents (token_path, d.token, -1, &error));
+  g_assert_no_error (error);
+  g_assert_cmpint (g_chmod (token_path, 0600), ==, 0);
+  const gchar *wyctl_argv[] = {
+    WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url",
+    d.base_url, "graph", "reconcile", "--tenant", "tenant-a", "--graph",
+    "alpha", "--access-token-file", token_path, "--guard-timestamp", "123",
+    "--guard-loc-class", "trusted", "--guard-risk", "29", NULL
+  };
+  g_autofree gchar *wyctl_out = NULL;
+  g_autofree gchar *wyctl_err = NULL;
+  gint wait_status = 0;
+  g_assert_true (g_spawn_sync (NULL, (gchar **) wyctl_argv,
+      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL }, G_SPAWN_DEFAULT,
+      NULL, NULL, &wyctl_out, &wyctl_err, &wait_status, &error));
+  g_assert_no_error (error);
+  if (!g_spawn_check_wait_status (wait_status, &error))
+    g_test_message ("wyctl graph reconcile failed (status %d): %s %s",
+        wait_status, wyctl_out, wyctl_err);
+  g_assert_no_error (error);
+  g_assert_cmpstr (wyctl_out, ==,
+      "tenant=tenant-a graph=alpha sealed=true\n");
+  g_assert_cmpstr (wyctl_err, ==, "");
+  g_assert_cmpint (g_remove (token_path), ==, 0);
+  g_assert_cmpuint (audits->len, ==, 1);
+  daemon_graph_assert_state (&d, "alpha", daemon_commit_operation,
+      WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "degraded");
+  g_autofree gchar *alpha_files_after = graph_directory_snapshot
+        (&d.f.fixture, "alpha");
+  g_assert_cmpstr (alpha_files_after, ==, alpha_files);
+  g_autofree gchar *zeta_files_after = graph_directory_snapshot
+        (&d.f.fixture, "zeta");
+  g_assert_cmpstr (zeta_files_after, ==, zeta_files);
+
+  /* The grant is revoked so that the tenant restore runs without
+   * wr.sys.admin, which reconcile needs and the restore does not. */
+  g_assert_cmpint (wyl_policy_store_revoke_direct_permission (d.policy,
+      "restore-http-admin", "wr.sys.admin", WYL_TENANT_DEFAULT), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_handle_reload_engine_pair (d.handle), ==,
+      WYRELOG_E_OK);
+  g_autofree gchar *denied = daemon_graph_reconcile (&d, "alpha", &status);
+  if (status != 403 || strstr (denied, "graph_denied") == NULL)
+    g_test_message ("reconcile without the grant returned HTTP %u: %s",
+        status, denied);
+  g_assert_cmpuint (status, ==, 403);
+  g_assert_nonnull (strstr (denied, "graph_denied"));
+  daemon_commit_expect (&d, "force-clear", promoted, 403, "restore_denied");
+  g_assert_cmpuint (audits->len, ==, 1);
+
+  /* Both graphs SEALED now, so with the tenant unsealed for a moment the
+   * begin's tenant gate alone refuses. */
+  daemon_graph_move_tenant (&d, FALSE);
+  daemon_graph_expect_begin_refused (&d, NULL, operation);
+  daemon_graph_move_tenant (&d, TRUE);
+
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+    daemon_graph_diverge (&d, graphs[i]);
+  daemon_graph_restore_walk (&d, NULL, operation);
+  /* The tenant restore makes no lifecycle audit call: the one recorded is
+   * still the reconcile's. */
+  g_assert_cmpuint (audits->len, ==, 1);
+  daemon_graph_assert_tenant_active (&d);
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++)
+    daemon_graph_assert_restored (&d, graphs[i], operation);
+  daemon_graph_assert_receipt (&d, NULL, operation);
+
+  /* The forced clear's receipt, which the later restore leaves as it
+   * was. */
+  WylPolicyOfflineRestoreReceipt *forced = NULL;
+  g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (d.policy,
+      daemon_commit_operation, &forced), ==, WYRELOG_E_OK);
+  g_assert_nonnull (forced);
+  g_assert_cmpstr (forced->terminal_state, ==, "committed");
+  g_assert_true (forced->terminal_proof_forced);
+  g_assert_cmpuint (forced->final_revision, ==, promoted);
+  g_assert_cmpuint (forced->graph_count, ==, 2);
+  g_assert_cmpint (forced->scope, ==,
+      WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT);
+  wyl_policy_offline_restore_receipt_free (forced);
   daemon_commit_clear (&d);
 }
 #else
@@ -36085,6 +36336,14 @@ test_restore_daemon_http_tenant_force_graph_restores (gconstpointer data)
 {
   (void) data;
   g_test_skip ("graph restores after a forced clear over HTTP need Linux "
+      "or macOS handle seams");
+}
+
+static void
+test_restore_daemon_http_tenant_force_tenant_restore (gconstpointer data)
+{
+  (void) data;
+  g_test_skip ("a tenant restore after a forced clear over HTTP needs Linux "
       "or macOS handle seams");
 }
 #endif
@@ -38790,6 +39049,10 @@ main (int argc, char **argv)
     ("/fact-offline-backup-source/daemon-tenant-force-graph-restores/"
       "graph-restores", "graph-restores",
       test_restore_daemon_http_tenant_force_graph_restores);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/daemon-tenant-force-tenant-restore/"
+      "tenant-restore", "tenant-restore",
+      test_restore_daemon_http_tenant_force_tenant_restore);
   g_test_add_func
     ("/fact-offline-backup-source/restore-daemon-http-graph-lifecycle",
       test_restore_daemon_http_graph_lifecycle);

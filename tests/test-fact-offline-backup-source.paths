@@ -33,6 +33,7 @@
 /fact-offline-backup-source/daemon-macos-tenant-commit/promotion-v8-refused
 /fact-offline-backup-source/daemon-tenant-force-busy-raced/busy-then-raced
 /fact-offline-backup-source/daemon-tenant-force-graph-restores/graph-restores
+/fact-offline-backup-source/daemon-tenant-force-tenant-restore/tenant-restore
 /fact-offline-backup-source/daemon-tenant-force/force-clear
 /fact-offline-backup-source/daemon-tenant-force/force-clear-lost-answer
 /fact-offline-backup-source/daemon-tenant-force/force-clear-proved

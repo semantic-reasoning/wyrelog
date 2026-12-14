@@ -488,6 +488,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/daemon-tenant-force',
             '-x', '/fact-offline-backup-source/daemon-tenant-force-busy-raced',
             '-x', '/fact-offline-backup-source/daemon-tenant-force-graph-restores',
+            '-x', '/fact-offline-backup-source/daemon-tenant-force-tenant-restore',
             '-x', '/fact-offline-backup-source/macos/tenant'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
@@ -608,6 +609,21 @@ if get_option('enable_fact_store').allowed() and \
     test_offline_backup_source,
     args : ['--tap', '-r',
             '/fact-offline-backup-source/daemon-tenant-force-graph-restores'],
+    protocol : 'tap',
+    timeout : 300,
+  )
+  # A tenant restore after the forced clear (#1619), on Linux and macOS:
+  # one HTTP case, the same walk and forced clear with alpha first moved to
+  # DEGRADED, a reconcile of alpha over HTTP and through wyctl, then a
+  # tenant restore of both diverged graphs to committed.  19.0 to 20.1
+  # seconds alone on one Apple M2 Max (meson's figure for three runs).
+  # Linux is unmeasured; CI runs it as a named step (ci-pr.yml and
+  # ci-main.yml) and the main run above excludes it.
+  test('fact-offline-restore-daemon-tenant-force-tenant-restore',
+    test_offline_backup_source,
+    depends : wyctl_exe,
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/daemon-tenant-force-tenant-restore'],
     protocol : 'tap',
     timeout : 300,
   )
