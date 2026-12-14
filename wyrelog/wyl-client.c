@@ -3728,6 +3728,66 @@ wyl_client_graph_seal (WylClient *client, const gchar *tenant,
   return WYRELOG_E_OK;
 }
 
+wyrelog_error_t
+wyl_client_graph_reconcile (WylClient *client, const gchar *tenant,
+    const gchar *graph, gint64 guard_timestamp, const gchar *guard_loc_class,
+    gint64 guard_risk)
+{
+  if (tenant == NULL || tenant[0] == '\0' || graph == NULL
+      || graph[0] == '\0')
+    return WYRELOG_E_INVALID;
+  g_autofree gchar *base_url = NULL;
+  g_autofree gchar *access_token = NULL;
+  g_autofree gchar *session_token = NULL;
+  wyrelog_error_t rc = client_fact_prepare (client, WYL_TENANT_DEFAULT,
+          guard_timestamp, guard_loc_class, guard_risk, &base_url,
+          &access_token, &session_token);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  /* The daemon authenticates at __wr_default; tenant selects the graph. */
+  g_autofree gchar *guard_query = client_fact_guard_query (tenant,
+          guard_timestamp, guard_loc_class, guard_risk,
+          access_token != NULL && access_token[0] != '\0' ? NULL :
+          session_token);
+  g_autofree gchar *escaped_graph = g_uri_escape_string (graph, NULL, TRUE);
+  g_autofree gchar *uri = g_strdup_printf ("%s/graphs/reconcile?%s&graph=%s",
+          base_url, guard_query, escaped_graph);
+  g_autoptr (SoupMessage) message = soup_message_new ("POST", uri);
+  if (message == NULL)
+    return WYRELOG_E_INVALID;
+  client_fact_attach_auth (message, access_token);
+  g_autoptr (GBytes) body = NULL;
+  rc = client_send_fact_message (client, message, &body);
+  if (rc != WYRELOG_E_OK) {
+    const gchar *code = client->last_error_code;
+    if (client->last_http_status == 404)
+      return WYRELOG_E_NOT_FOUND;
+    if (client->last_http_status == 409)
+      return g_strcmp0 (code, "graph_restore_pending") == 0
+             ? WYRELOG_E_CONFLICT : WYRELOG_E_POLICY;
+    /* Only the graph's own unavailability is worth a retry; any other 503,
+     * such as a daemon without a fact store, never changes. */
+    if (client->last_http_status == 503)
+      return g_strcmp0 (code, "graph_mutation_unavailable") == 0
+             ? WYRELOG_E_BUSY : WYRELOG_E_POLICY;
+    return rc;
+  }
+  gsize size = 0;
+  const gchar *data = g_bytes_get_data (body, &size);
+  gboolean ok = FALSE;
+  gboolean sealed = FALSE;
+  g_autofree gchar *response_tenant = parse_simple_json_string_member
+        (data, size, "tenant_id");
+  g_autofree gchar *response_graph = parse_simple_json_string_member
+        (data, size, "graph_id");
+  if (!parse_simple_json_bool_member (data, size, "ok", &ok)
+      || !parse_simple_json_bool_member (data, size, "sealed", &sealed)
+      || !ok || !sealed || g_strcmp0 (response_tenant, tenant) != 0
+      || g_strcmp0 (response_graph, graph) != 0)
+    return WYRELOG_E_IO;
+  return WYRELOG_E_OK;
+}
+
 G_STATIC_ASSERT (WYL_CLIENT_REQUEST_ID_BUF == WYL_REQUEST_ID_STRING_BUF);
 
 wyrelog_error_t

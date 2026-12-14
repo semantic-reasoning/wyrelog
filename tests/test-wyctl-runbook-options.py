@@ -40,6 +40,7 @@ COMMAND_PATHS = {
     ("graph", "create"): 2,
     ("graph", "list"): 2,
     ("graph", "seal"): 2,
+    ("graph", "reconcile"): 2,
     ("fact", "schema", "register"): 3,
     ("fact", "schema", "status"): 3,
     ("fact", "rule-pack", "register"): 3,
@@ -107,6 +108,7 @@ REQUIRED_GUARDS = {
     ("fact", "verify"),
     ("graph", "list"),
     ("graph", "seal"),
+    ("graph", "reconcile"),
     ("tenant", "list"),
     ("tenant", "show"),
     ("tenant", "transfer-owner"),
@@ -279,9 +281,9 @@ def check(wyctl: Path, runbook: Path, source_root: Path) -> list[str]:
     invocations = runbook_invocations(runbook)
     if not invocations:
         return [f"{runbook}: found no wyctl commands in command blocks"]
-    if len(invocations) != 98:
+    if len(invocations) != 99:
         errors.append(
-            f"{runbook}: expected 98 reviewed wyctl invocations, found "
+            f"{runbook}: expected 99 reviewed wyctl invocations, found "
             f"{len(invocations)}")
     if sum(arguments == ["status"] for _, arguments in invocations) != 2:
         errors.append(

@@ -103,6 +103,7 @@ COVERAGE = {
     "/graphs/create": ("graph", "create"),
     "/graphs": ("graph", "list"),
     "/graphs/seal": ("graph", "seal"),
+    "/graphs/reconcile": ("graph", "reconcile"),
     "/decide": ("policy", "check"),
     "/policy/permissions/grant": ("policy", "permission-grant"),
     "/policy/permissions/revoke": ("policy", "permission-revoke"),
@@ -131,7 +132,6 @@ UNSUPPORTED: dict[str, str] = {}
 
 PENDING: dict[str, tuple[str, ...]] = {
     "/facts/schema/list": ("fact", "schema", "list"),
-    "/graphs/reconcile": ("graph", "reconcile"),
 }
 
 # The function in wyctl.c that dispatches the next step after each prefix.

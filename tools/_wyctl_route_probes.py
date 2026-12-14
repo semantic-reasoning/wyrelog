@@ -111,6 +111,7 @@ PROBES: dict[str, tuple[Probe, ...]] = {
     "graph create": guarded(GRAPH),
     "graph list": guarded(TENANT),
     "graph seal": guarded(f"{GRAPH} --confirm"),
+    "graph reconcile": guarded(GRAPH),
     "policy check": guarded("--user probe-user --permission wr.audit.read --resource probe"),
     "policy permission-grant": guarded(PERMISSION),
     "policy permission-revoke": guarded(PERMISSION),

@@ -899,6 +899,18 @@ wyrelog_error_t wyl_client_graph_list (WylClient * client,
 wyrelog_error_t wyl_client_graph_seal (WylClient * client,
     const gchar * tenant, const gchar * graph, gint64 guard_timestamp,
     const gchar * guard_loc_class, gint64 guard_risk);
+/* Reconciles one graph that a forced restore clear left degraded, or sealed
+ * with leftover write-ahead state, so a restore can begin again; the graph
+ * ends sealed.  The client must carry credentials bound to __wr_default, and
+ * the caller needs wr.sys.admin there; tenant names the graph's own tenant.
+ * Returns WYRELOG_E_NOT_FOUND for an unknown graph, WYRELOG_E_CONFLICT while
+ * a restore of the graph is pending, WYRELOG_E_POLICY when the daemon will not
+ * reconcile the graph, WYRELOG_E_BUSY when it could not take the graph in
+ * time, and WYRELOG_E_IO on a daemon failure or when a success answer does
+ * not name the requested tenant and graph as sealed. */
+wyrelog_error_t wyl_client_graph_reconcile (WylClient * client,
+    const gchar * tenant, const gchar * graph, gint64 guard_timestamp,
+    const gchar * guard_loc_class, gint64 guard_risk);
 void wyl_client_tenant_clear (WylClientTenant * value);
 void wyl_client_tenant_list_clear (WylClientTenantList * value);
 /* Tenant management.  Every call needs a client whose credentials are bound

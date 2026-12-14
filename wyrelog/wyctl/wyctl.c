@@ -2727,6 +2727,107 @@ run_graph_seal (const WyctlOptions *global_opts, gint argc, gchar **argv)
   return exit_rc;
 }
 
+/* Reconcile one graph a forced restore clear left behind, so a restore can
+ * begin again.  The graph ends sealed, the state it already has or which the
+ * force meant, so there is no --confirm; the target is still typed on the
+ * command line and never falls back to the configured defaults.  The bearer
+ * is a __wr_default session. */
+static int
+run_graph_reconcile (const WyctlOptions *global_opts, gint argc, gchar **argv)
+{
+  g_auto (WyctlGraphSealOptions) opts = { 0 };
+  GOptionEntry entries[] = {
+    {"tenant", 0, 0, G_OPTION_ARG_STRING, &opts.tenant,
+     "Tenant (required; no configured default)", "TENANT"},
+    {"graph", 0, 0, G_OPTION_ARG_STRING, &opts.graph,
+     "Graph (required; no configured default)", "GRAPH"},
+    {"access-token-file", 0, 0, G_OPTION_ARG_STRING, &opts.access_token_file,
+     "Bearer access token file", "PATH"},
+    {"guard-timestamp", 0, 0, G_OPTION_ARG_STRING,
+     &opts.guard_timestamp_arg, "Guard timestamp", "US"},
+    {"guard-loc-class", 0, 0, G_OPTION_ARG_STRING, &opts.guard_loc_class,
+     "Guard location class", "CLASS"},
+    {"guard-risk", 0, 0, G_OPTION_ARG_STRING, &opts.guard_risk_arg,
+     "Guard risk score", "N"},
+    {NULL}
+  };
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GOptionContext) context =
+      g_option_context_new ("- reconcile a graph left by a forced restore "
+          "clear");
+  g_option_context_add_main_entries (context, entries, NULL);
+  g_option_context_set_description (context,
+      "Seals a graph left degraded, or folds a sealed graph's leftover\n"
+      "write-ahead state, so a restore can begin again.  Needs wr.sys.admin\n"
+      "at __wr_default.\n"
+      "\n"
+      "Exit codes:\n"
+      "  0: the graph is sealed and reconciled.\n"
+      "  2: local arguments, credentials or proxy settings are invalid;\n"
+      "     nothing was sent.\n"
+      "  3: the daemon rejected the request as invalid.\n"
+      "  4: the daemon denied the request, will not reconcile the graph, or\n"
+      "     a restore of the graph is pending.  The graph's lifecycle state\n"
+      "     did not change, but a sealed graph's main may have absorbed its\n"
+      "     write-ahead rows.\n"
+      "  5: missing graph; busy, transport, internal or unreadable-response\n"
+      "     failure.  Without a readable answer the outcome is unknown;\n"
+      "     repeating the command is safe.\n"
+      "  6: authentication failed or is required.");
+  if (!g_option_context_parse (context, &argc, &argv, &error)) {
+    g_printerr ("wyctl: %s\n", error->message);
+    return 2;
+  }
+  if (argc > 1) {
+    g_printerr ("wyctl: unexpected graph reconcile argument: %s\n", argv[1]);
+    return 2;
+  }
+  if (opts.tenant == NULL || opts.tenant[0] == '\0' || opts.graph == NULL
+      || opts.graph[0] == '\0') {
+    g_printerr ("wyctl: graph reconcile needs --tenant and --graph on the "
+        "command line\n");
+    return 2;
+  }
+  gint64 guard_timestamp = 0;
+  gint64 guard_risk = 0;
+  if (!parse_guard_options (opts.guard_timestamp_arg, opts.guard_loc_class,
+      opts.guard_risk_arg, &guard_timestamp, &guard_risk))
+    return 2;
+  g_autofree gchar *daemon_url =
+      wyctl_resolve_string_option (global_opts->daemon_url,
+          global_opts->settings, "daemon-url");
+  g_autofree gchar *timeout_ms_arg =
+      wyctl_resolve_uint_option_as_string (global_opts->timeout_ms_arg,
+          global_opts->settings, "default-timeout-ms");
+  g_autofree gchar *access_token_file =
+      wyctl_resolve_string_option (opts.access_token_file,
+          global_opts->settings, "access-token-file");
+  g_autoptr (WylClient) client = NULL;
+  int client_rc = create_management_client (global_opts, daemon_url,
+          timeout_ms_arg, opts.tenant, access_token_file, &client);
+  if (client_rc != 0)
+    return client_rc == 1 ? 2 : client_rc;
+  wyrelog_error_t rc = wyl_client_graph_reconcile (client, opts.tenant,
+          opts.graph, guard_timestamp, opts.guard_loc_class, guard_risk);
+  /* A pending restore is a definite refusal like any other 409. */
+  int exit_rc = fact_remote_exit (client, "graph reconcile",
+          rc == WYRELOG_E_CONFLICT ? WYRELOG_E_POLICY : rc,
+          "graph_reconcile_failed");
+  g_autofree gchar *tenant = g_uri_escape_string (opts.tenant, NULL, TRUE);
+  g_autofree gchar *graph = g_uri_escape_string (opts.graph, NULL, TRUE);
+  if (exit_rc == 0) {
+    g_print ("tenant=%s graph=%s sealed=true\n", tenant, graph);
+    return 0;
+  }
+  /* Unlike the seal, only an IO failure leaves the outcome unknown: this
+   * handler answers 503 graph_mutation_unavailable only when nothing durable
+   * happened, and turns a busy failure after a durable change into a 500. */
+  if (rc == WYRELOG_E_IO && wyctl_remote_outcome_unknown (client, rc))
+    g_printerr ("wyctl: the reconcile outcome is unknown; repeating "
+        "`wyctl graph reconcile` is safe\n");
+  return exit_rc;
+}
+
 static int
 run_graph (const WyctlOptions *global_opts, gint argc, gchar **argv)
 {
@@ -2740,6 +2841,8 @@ run_graph (const WyctlOptions *global_opts, gint argc, gchar **argv)
     return run_graph_list (global_opts, argc - 1, argv + 1);
   if (g_strcmp0 (argv[1], "seal") == 0)
     return run_graph_seal (global_opts, argc - 1, argv + 1);
+  if (g_strcmp0 (argv[1], "reconcile") == 0)
+    return run_graph_reconcile (global_opts, argc - 1, argv + 1);
   g_printerr ("wyctl: unknown graph command: %s\n", argv[1]);
   return 2;
 }
