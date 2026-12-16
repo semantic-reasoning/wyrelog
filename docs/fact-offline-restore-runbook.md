@@ -423,6 +423,9 @@ and escalate, when:
 - The reconcile answers `graph_not_reconcilable` for a sealed graph whose
   WAL-family file it cannot fold, such as one holding garbage. There is no
   supported path yet (#1624).
+- The reconcile answers `graph_not_reconcilable` for a sealed graph whose
+  main file is missing or, on Linux, is no longer hard-linked to the
+  `provision-<uuid>.sqlite` name beside it, as after a copy replaced it.
 - The graph's main file was replaced by a copy, a substituted or cloned
   main. Its restore begin is refused with `403` on Linux and macOS, and
   nothing recovers it yet (#1623).
