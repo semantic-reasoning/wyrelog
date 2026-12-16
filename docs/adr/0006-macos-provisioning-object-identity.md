@@ -2934,7 +2934,7 @@ tenant gate, so it runs under an active or a sealed tenant. It takes the
 policy write under a new owner, `GRAPH_RECONCILE`, looks the graph up in
 the registry and calls the handle entry, whose lock order ADR 0007
 records. `wyl_fact_graph_reconcile_for_restore`
-(`wyrelog/fact/graph-seal-private.c:1073`) then runs:
+(`wyrelog/fact/graph-seal-private.c:1103`) then runs:
 
 1. It verifies the root writer lease and reads the graph's authority.
 2. It runs the store's admission predicate read-only
@@ -2944,13 +2944,16 @@ records. `wyl_fact_graph_reconcile_for_restore`
    phase `active` naming the graph's store is `WYRELOG_E_POLICY`, the shape
    a restore begin would refuse (R2-10). A state other than `DEGRADED` or
    `SEALED`, or a graph with no store identity, is `WYRELOG_E_POLICY`
-   (`wyrelog/fact/graph-seal-private.c:1112`). A refusal here leaves even
+   (`wyrelog/fact/graph-seal-private.c:1142`). A refusal here leaves even
    the runtime as it is.
 3. It closes (or mints closed) and drains the graph's admission, takes the
    graph's quiescence token and reads the authority again; a moved graph is
    `WYRELOG_E_BUSY`.
 4. A missing `facts.duckdb` is `WYRELOG_E_POLICY` before any open; no
-   opener creates one.
+   opener creates one. On Linux the main must also be hard-linked to the
+   stage name of the graph's active provisioning row, as provisioning and a
+   restore leave it; the lease and the opener below require the same pair.
+   macOS keeps no pair, and its main must have a single link.
 5. `DEGRADED` with any WAL-family name is `WYRELOG_E_POLICY` before any
    open. Otherwise the graph is validated through
    `wyl_fact_replay_validate_graph_with_artifact_lease`, which is a

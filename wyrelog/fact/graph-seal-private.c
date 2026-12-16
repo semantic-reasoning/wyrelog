@@ -936,15 +936,45 @@ restore_reconcile_absorb_rescan (WylFactGraphDirectory *directory,
   return WYRELOG_E_OK;
 }
 
-/* The main, opened read-only so nothing is created; absent is POLICY. */
+/* The main, opened read-only so nothing is created; absent is POLICY.  On
+ * Linux provisioning and a restore each leave the main hard-linked to the
+ * stage name of their operation, which the single-link open refuses, so it
+ * is opened there as the pair the graph's active provisioning row names.
+ * The admission predicate already proved there is exactly one such row. */
 static wyrelog_error_t
-restore_reconcile_main_present (WylFactGraphDirectory *directory)
+restore_reconcile_main_present (wyl_policy_store_t *policy,
+    const wyl_policy_fact_graph_info_t *graph_info,
+    WylFactGraphDirectory *directory)
 {
+#ifdef __APPLE__
+  (void) policy;
+  (void) graph_info;
   gint fd = -1;
   wyrelog_error_t rc = wyl_fact_graph_directory_open_file (directory,
           "facts.duckdb", FALSE, &fd);
   if (fd >= 0)
     g_close (fd, NULL);
+#else
+  GPtrArray *records = NULL;
+  wyrelog_error_t rc = wyl_policy_store_graph_provisioning_list (policy,
+          graph_info->tenant_id, &records);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  const gchar *operation_uuid = NULL;
+  for (guint i = 0; i < records->len && operation_uuid == NULL; i++) {
+    const WylPolicyGraphProvisioningRecord *record =
+        g_ptr_array_index (records, i);
+    if (g_strcmp0 (record->graph_id, graph_info->graph_id) == 0
+        && record->phase == WYL_POLICY_GRAPH_PROVISIONING_ACTIVE)
+      operation_uuid = record->op_uuid;
+  }
+  WylFactGraphRegularFile main_file = WYL_FACT_GRAPH_REGULAR_FILE_INIT;
+  rc = operation_uuid == NULL ? WYRELOG_E_POLICY
+      : wyl_fact_graph_directory_open_provisioned_final_exact (directory,
+          operation_uuid, &main_file);
+  wyl_fact_graph_regular_file_clear (&main_file);
+  g_ptr_array_unref (records);
+#endif
   return rc == WYRELOG_E_NOT_FOUND ? WYRELOG_E_POLICY : rc;
 }
 
@@ -1160,7 +1190,7 @@ wyl_fact_graph_reconcile_for_restore
       rc = WYRELOG_E_POLICY;
   }
   if (rc == WYRELOG_E_OK)
-    rc = restore_reconcile_main_present (&directory);
+    rc = restore_reconcile_main_present (policy, graph_info, &directory);
   if (rc == WYRELOG_E_OK)
     rc = restore_reconcile_wal_present (&directory, &present);
   if (rc == WYRELOG_E_OK && state == WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED)

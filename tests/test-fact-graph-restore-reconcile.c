@@ -949,6 +949,35 @@ test_restore_reconcile_sealed_missing_main (void)
   restore_reconcile_finish (&fixture);
 }
 
+#ifdef __linux__
+/* SEALED and clean, but the main lost the stage name provisioning left it
+ * paired with: refused, though a main is there. */
+static void
+test_restore_reconcile_sealed_unpaired_main (void)
+{
+  SealFixture fixture = { 0 };
+  authority_seal_fixture_init (&fixture,
+      "wyl-restore-reconcile-sealed-unpaired-XXXXXX");
+  restore_reconcile_seal (&fixture);
+  g_autofree gchar *dir_path = restore_reconcile_graph_file (&fixture, NULL);
+  g_autoptr (GDir) dir = g_dir_open (dir_path, 0, NULL);
+  g_assert_nonnull (dir);
+  guint removed = 0;
+  const gchar *name = NULL;
+  while ((name = g_dir_read_name (dir)) != NULL) {
+    if (!g_str_has_prefix (name, "provision-"))
+      continue;
+    g_autofree gchar *stage = g_build_filename (dir_path, name, NULL);
+    g_assert_cmpint (g_remove (stage), ==, 0);
+    removed++;
+  }
+  g_assert_cmpuint (removed, ==, 1);
+  WylFactGraphReconcileForRestoreOutcome outcome = { 0 };
+  restore_reconcile_refused (&fixture, WYRELOG_E_POLICY, &outcome);
+  restore_reconcile_finish (&fixture);
+}
+#endif
+
 /* Declines like build_graph_engine does for a sealed graph. */
 static wyrelog_error_t
 restore_reconcile_sealed_build (const WylFactGraphKey *key,
@@ -1452,6 +1481,10 @@ main (int argc, char **argv)
       GINT_TO_POINTER (TRUE), test_restore_reconcile_sealed_close_unknown);
   g_test_add_func ("/fact-graph-restore-reconcile/sealed-missing-main",
       test_restore_reconcile_sealed_missing_main);
+#ifdef __linux__
+  g_test_add_func ("/fact-graph-restore-reconcile/sealed-unpaired-main",
+      test_restore_reconcile_sealed_unpaired_main);
+#endif
   g_test_add_func ("/fact-graph-restore-reconcile/sealed-minted-open",
       test_restore_reconcile_sealed_minted_open);
   g_test_add_data_func

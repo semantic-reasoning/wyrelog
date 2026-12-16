@@ -196,8 +196,9 @@ typedef struct
  *    graph's quiescence token: BUSY when another owner holds it or the
  *    drain times out; the authority is re-read under the token and a change
  *    is BUSY;
- * 5. the main facts.duckdb must exist in the held directory, else POLICY
- *    before any open, and nothing is created;
+ * 5. the main facts.duckdb must exist in the held directory, and on Linux
+ *    be hard-linked to the stage name of its active provisioning row, else
+ *    POLICY before any open, and nothing is created;
  * 6. DEGRADED: any WAL-family name (.wal, .wal.checkpoint, .wal.recovery)
  *    is POLICY before any open.  Otherwise validate with the artifact
  *    lease, re-check the WAL-family names after the validation closed
