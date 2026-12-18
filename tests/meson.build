@@ -2133,6 +2133,19 @@ if build_client and host_machine.system() == 'windows'
   )
 
   test('wyctl-publication-windows', test_wyctl_publication_windows)
+
+  # #1626: the token-file parent anchor must pin its directory. The
+  # translation unit is compiled in, as above, so that
+  # WYL_TEST_WYCTL_TOKEN_FILE_WINDOWS can declare the test-only anchor hooks.
+  test_wyctl_token_file_windows = executable('test-wyctl-token-file-windows',
+    'test-wyctl-token-file-windows.c',
+    '../wyrelog/wyctl/wyctl-token-file.c',
+    c_args : ['-DWYL_TEST_WYCTL_TOKEN_FILE_WINDOWS'],
+    include_directories : include_directories('../wyrelog/wyctl'),
+    dependencies : [glib_dep, advapi32_dep],
+  )
+
+  test('wyctl-token-file-windows', test_wyctl_token_file_windows)
 endif
 
 if host_machine.system() != 'windows' and build_client

@@ -98,9 +98,8 @@ WyctlTokenFileStatus wyctl_token_file_write_pair_protected (
  * path of the temporary file, which the caller frees with g_free(). On
  * POSIX that is the temporary's name inside the symlink-resolved parent
  * directory; on Windows it is path, as the caller spelled it, followed by
- * ".tmp." and a random id. If the parent directory was renamed during the
- * replace, the Windows leftover is in the renamed directory, not at that
- * path (see wyctl_token_file_classify_windows_lookup_error). */
+ * ".tmp." and a random id; the parent anchor keeps that directory from
+ * being renamed while the replace runs. */
 WyctlTokenFileStatus wyctl_token_file_replace_protected (const gchar * path,
     const gchar * token, gsize token_len, gchar ** out_leftover);
 WyctlTokenFileStatus wyctl_token_file_remove_protected (const gchar * path);
@@ -243,19 +242,18 @@ typedef enum
  * name, so for it this is just another failure: IO.
  *
  * ERROR_PATH_NOT_FOUND means the path no longer reaches the parent the
- * anchor opened: something at or above it moved after the anchor opened,
- * and the code alone does not say what. Measured on NTFS for #1558, the
- * anchor does not stop the parent itself from being renamed, or removed
- * once empty, while the directory above it and the one above that could
- * not be renamed. After a rename, whatever the parent held is still there
- * under its new name. So CHECK and CREATE return UNSAFE_PARENT; READ
- * returns IO, not NOT_FOUND, because the file may well exist; and CLEANUP
- * returns INCOMPLETE_REMAINS, because the temporary file may survive in
- * the renamed parent. Detection is best effort: if something new now
- * stands at the parent's old name, the lookup reaches it instead and
- * reports on that. On POSIX the equivalent cannot happen, because the
- * lookup goes through the open directory; a parent that is missing
- * before the lookup makes check_available return IO there.
+ * anchor opened. The anchor pins its directory (#1626), and measured on
+ * NTFS neither it nor a directory above it can be renamed while it is
+ * open, so this is not expected; it is classified for a filesystem where
+ * that does not hold. Whatever the parent held may then survive under a
+ * new name. So CHECK and CREATE return UNSAFE_PARENT; READ returns IO,
+ * not NOT_FOUND, because the file may well exist; and CLEANUP returns
+ * INCOMPLETE_REMAINS, because the temporary file may survive. Detection is
+ * best effort: if something new stands at the parent's old name, the
+ * lookup reaches it instead and reports on that. On POSIX the equivalent
+ * cannot happen, because the lookup goes through the open directory; a
+ * parent that is missing before the lookup makes check_available return
+ * IO there.
  *
  * Any other error says nothing about the name. CHECK and CREATE return
  * PERMISSION_DENIED for ERROR_ACCESS_DENIED and IO otherwise, and CREATE
@@ -264,6 +262,19 @@ typedef enum
 WyctlTokenFileStatus
 wyctl_token_file_classify_windows_lookup_error (WyctlTokenFileWindowsLookup
     lookup, guint32 error);
+
+#if defined (WYL_TEST_WYCTL_TOKEN_FILE_WINDOWS) && defined (G_OS_WIN32)
+/* Test-only (#1626), compiled in only when a test builds this translation
+ * unit with WYL_TEST_WYCTL_TOKEN_FILE_WINDOWS: open the parent anchor that
+ * every protected operation opens for PATH, and keep it open until the
+ * matching close, so a test can act on the directory while it is held.
+ * Returns NULL when the anchor refuses PATH. */
+typedef struct _WyctlTokenFileWindowsTestAnchor WyctlTokenFileWindowsTestAnchor;
+WyctlTokenFileWindowsTestAnchor *wyctl_token_file_windows_test_anchor_open (
+  const gchar * path);
+void wyctl_token_file_windows_test_anchor_close (
+  WyctlTokenFileWindowsTestAnchor * anchor);
+#endif
 
 /* Human-readable diagnostic string for a status code. The returned
  * string contains a single '%s' placeholder for the path (except
