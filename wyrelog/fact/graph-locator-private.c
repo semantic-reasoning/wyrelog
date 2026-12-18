@@ -1292,6 +1292,25 @@ restore_inventory_capture
       || expected_stage->object == 0))
       || !restore_inventory_identity_valid (expected_main))
     return WYRELOG_E_INVALID;
+#ifdef __APPLE__
+  /* #1303: every compare below reads live copies; the result reports the
+   * recorded inputs. */
+  const WylFactArtifactInventoryIdentity *darwin_recorded_stage =
+      expected_stage;
+  const WylFactArtifactInventoryIdentity *darwin_recorded_main =
+      expected_main;
+  WylFactArtifactInventoryIdentity darwin_live_stage = { 0 };
+  WylFactArtifactInventoryIdentity darwin_live_main = *expected_main;
+  darwin_live_main.domain = wyl_fact_graph_darwin_lens_to_live
+        (&directory->darwin_lens, darwin_live_main.domain);
+  expected_main = &darwin_live_main;
+  if (!pre_stage) {
+    darwin_live_stage = *expected_stage;
+    darwin_live_stage.domain = wyl_fact_graph_darwin_lens_to_live
+          (&directory->darwin_lens, darwin_live_stage.domain);
+    expected_stage = &darwin_live_stage;
+  }
+#endif
   gboolean present = expected_main->domain != 0 || expected_main->object != 0;
   if (present != (pair != NULL))
     return WYRELOG_E_INVALID;
@@ -1451,6 +1470,11 @@ restore_inventory_capture
     }
     result.main_identity = *expected_main;
     result.main_present = present;
+#ifdef __APPLE__
+    if (!pre_stage)
+      result.stage_identity = *darwin_recorded_stage;
+    result.main_identity = *darwin_recorded_main;
+#endif
   }
   for (guint i = 0; i < 4; i++)
     if (pins[i] >= 0 && close (pins[i]) != 0 && rc == WYRELOG_E_OK)
@@ -1524,6 +1548,13 @@ wyl_fact_graph_directory_restore_stage_reader_open_exact
   if (directory == NULL || operation_uuid == NULL || expected_identity == NULL
       || out_reader == NULL)
     return WYRELOG_E_INVALID;
+#ifdef __APPLE__
+  /* #1303: the journal's identity is read once, in live space. */
+  WylFactArtifactInventoryIdentity darwin_live = *expected_identity;
+  darwin_live.domain = wyl_fact_graph_darwin_lens_to_live
+        (&directory->darwin_lens, darwin_live.domain);
+  expected_identity = &darwin_live;
+#endif
 
   WylFactArtifactTransitionNames names = { 0 };
   wyrelog_error_t rc = wyl_fact_artifact_transition_names_derive
@@ -2012,6 +2043,10 @@ directory_clone (WylFactGraphDirectory *source,
   destination->tenant_inode = source->tenant_inode;
   destination->graph_device = source->graph_device;
   destination->graph_inode = source->graph_inode;
+#ifdef __APPLE__
+  destination->darwin_lens = source->darwin_lens;
+  destination->darwin_anchored_device = source->darwin_anchored_device;
+#endif
   /* Test callbacks belong to the mint operation, not to the independently
    * owned authority. */
   destination->checkpoint = NULL;
@@ -2021,6 +2056,52 @@ directory_clone (WylFactGraphDirectory *source,
     wyl_fact_graph_directory_clear (destination);
   return rc;
 }
+#ifdef __APPLE__
+
+/* #1303 anchor: the evidence is decoded before anything is observed, and
+ * the lens is only ever the classifier's output (plan §2.1). */
+wyrelog_error_t
+wyl_fact_graph_directory_darwin_anchor (WylFactGraphDirectory *directory,
+    const gchar *operation_uuid,
+    const WylFactGraphDarwinOperationEvidence *evidence,
+    guint64 recorded_device)
+{
+  if (directory == NULL)
+    return WYRELOG_E_INVALID;
+  if (recorded_device == 0)
+    return WYRELOG_E_OK;
+  if (operation_uuid == NULL || evidence == NULL)
+    return WYRELOG_E_INVALID;
+  WylFactGraphDarwinOperationEvidence decoded = { 0 };
+  wyrelog_error_t rc = wyl_fact_graph_darwin_evidence_decode (evidence->bytes,
+          sizeof evidence->bytes, operation_uuid, &decoded);
+  if (rc == WYRELOG_E_OK)
+    rc = directory_revalidate (directory);
+  WylFactGraphDarwinAnchorObservation observation = { 0 };
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_anchor_observe (directory->graph_fd,
+            &observation);
+  if (rc == WYRELOG_E_OK
+      && (observation.graph_device != directory->graph_device
+      || observation.graph_inode != directory->graph_inode))
+    rc = WYRELOG_E_POLICY;
+  WylFactGraphDarwinDeviceLens lens = { 0 };
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_lens_classify (&observation, &decoded,
+            recorded_device, &lens);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  if (directory->darwin_anchored_device != 0)
+    return directory->darwin_anchored_device == recorded_device
+           && directory->darwin_lens.active == lens.active
+           && directory->darwin_lens.recorded == lens.recorded
+           && directory->darwin_lens.live == lens.live
+           ? WYRELOG_E_OK : WYRELOG_E_POLICY;
+  directory->darwin_lens = lens;
+  directory->darwin_anchored_device = recorded_device;
+  return WYRELOG_E_OK;
+}
+#endif
 
 static wyrelog_error_t
 provisioned_pair_fd_revalidate (WylFactGraphProvisionedPair *pair, gint fd,
@@ -2164,6 +2245,14 @@ wyl_fact_graph_provisioned_pair_main_identity
     out_identity->domain = pair->expected_device;
     out_identity->object = pair->expected_inode;
   }
+#ifdef __APPLE__
+  /* #1303: the journal stores the recorded device; the pair keeps live. */
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_lens_to_recorded (&pair->directory.darwin_lens,
+            pair->expected_device, &out_identity->domain);
+  if (rc != WYRELOG_E_OK)
+    memset (out_identity, 0, sizeof *out_identity);
+#endif
   return rc;
 }
 
@@ -2437,8 +2526,10 @@ darwin_restore_provisioning_names_absent (const WylFactGraphDirectory *directory
  * file this user owns.  The dev/ino inequality there is load-bearing, not a
  * belt: a rename of the rollback name onto `facts.duckdb` between the two
  * name lookups keeps one link, and within a pass only that comparison
- * refuses it.  The caller-supplied directory's checkpoint, NULL outside
- * tests, sits between those lookups so a test can drive that rename. */
+ * refuses it.  It compares live-space values: the witness took
+ * expected_device from the directory's lens at construction (#1303).  The
+ * caller-supplied directory's checkpoint, NULL outside tests, sits between
+ * those lookups so a test can drive that rename. */
 static wyrelog_error_t
 darwin_restore_witness_pass (WylFactGraphProvisionedRestoreWitness *witness,
     const WylFactGraphDirectory *directory)
@@ -2800,7 +2891,8 @@ wyl_fact_graph_provisioned_restore_witness_open_with_evidence
   wyl_fact_artifact_transition_names_clear (&names);
   witness->operation_uuid = try_strdup (provisioning_uuid);
   witness->evidence = decoded;
-  witness->expected_device = expected_old_main->domain;
+  witness->expected_device = wyl_fact_graph_darwin_lens_to_live
+        (&directory->darwin_lens, expected_old_main->domain);
   witness->expected_inode = expected_old_main->object;
   witness->slot = slot;
   if (witness->old_name == NULL || witness->operation_uuid == NULL)
@@ -2945,6 +3037,11 @@ darwin_replacement_main_prove (WylFactGraphDirectory *directory,
       || !darwin_replacement_checksum_parse (checksum, expected_digest)
       || !wyl_fact_graph_darwin_operation_uuid_is_valid (replacement_uuid))
     return WYRELOG_E_INVALID;
+  /* #1303: both passes compare the live copy of the journal's stage. */
+  WylFactArtifactInventoryIdentity live_main = *staged_main;
+  live_main.domain = wyl_fact_graph_darwin_lens_to_live
+        (&directory->darwin_lens, live_main.domain);
+  staged_main = &live_main;
 
   WylFactGraphDarwinOperationEvidence decoded = { 0 };
   wyrelog_error_t rc = WYRELOG_E_OK;
@@ -3056,6 +3153,15 @@ darwin_post_publish_inventory (WylFactGraphDirectory *directory,
     const WylFactArtifactInventoryIdentity *new_identity,
     guint64 logical_bytes, gboolean rollback_present)
 {
+  /* #1303: the journal's identities are read once, in live space. */
+  WylFactArtifactInventoryIdentity live_old = *old_identity;
+  WylFactArtifactInventoryIdentity live_new = *new_identity;
+  live_old.domain = wyl_fact_graph_darwin_lens_to_live
+        (&directory->darwin_lens, live_old.domain);
+  live_new.domain = wyl_fact_graph_darwin_lens_to_live
+        (&directory->darwin_lens, live_new.domain);
+  old_identity = &live_old;
+  new_identity = &live_new;
   const gchar *allowed[] = { WYL_FACT_ARTIFACT_TRANSITION_FINAL_NAME,
                              rollback,
                              WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME };

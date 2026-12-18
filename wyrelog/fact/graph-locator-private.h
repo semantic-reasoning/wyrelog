@@ -89,6 +89,13 @@ typedef struct
   guint64 tenant_inode;
   guint64 graph_device;
   guint64 graph_inode;
+#ifdef __APPLE__
+  /* #1303: set only by wyl_fact_graph_directory_darwin_anchor.  The lens
+   * maps the journal's recorded device to graph_device; the anchored device
+   * is the recorded device it was proved for, 0 while unanchored. */
+  WylFactGraphDarwinDeviceLens darwin_lens;
+  guint64 darwin_anchored_device;
+#endif
 #endif
   gchar *root_path;
   gchar *tenant_component;
@@ -271,6 +278,19 @@ wyrelog_error_t wyl_fact_graph_directory_open_file
 wyrelog_error_t wyl_fact_graph_directory_secure_file_mode
   (WylFactGraphDirectory * directory, const gchar * basename);
 #ifdef __APPLE__
+/* #1303: proves the held graph directory is the one EVIDENCE names (decoded
+ * against OPERATION_UUID) and binds RECORDED_DEVICE, the journal's device
+ * for this graph, to its live device.  A rebase activates the directory's
+ * lens; read-only and snapshot mounts refuse.  RECORDED_DEVICE 0 means the
+ * journal recorded no identity for this graph: nothing is anchored and
+ * OPERATION_UUID and EVIDENCE may be NULL.  Anchoring again with the same
+ * device is OK; another device is POLICY.  Call after the directory open
+ * and before any pair, witness, provider or reader open, whose clones copy
+ * the lens. */
+wyrelog_error_t wyl_fact_graph_directory_darwin_anchor
+  (WylFactGraphDirectory * directory, const gchar * operation_uuid,
+    const WylFactGraphDarwinOperationEvidence * evidence,
+    guint64 recorded_device);
 /* Create the absent canonical final directly through the held graph directory,
  * then sync and capture ADR 0006 evidence from the still-held descriptors.
  * After O_EXCL succeeds, failure cleanup is close-only and intentionally
