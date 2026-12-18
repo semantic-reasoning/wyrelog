@@ -389,6 +389,38 @@ test_windows_lookup_other_errors (void)
       WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
 }
 
+/* The parent anchor's own open (#1626): a denied open is a permission
+ * problem and a sharing violation a transient I/O one, whatever the
+ * operation; any other refusal keeps the status the operation gives a
+ * parent it cannot hold. */
+static void
+test_windows_anchor_error (void)
+{
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error
+        (WYCTL_WIN_ERROR_ACCESS_DENIED, WYCTL_TOKEN_FILE_SYMLINK), ==,
+      WYCTL_TOKEN_FILE_PERMISSION_DENIED);
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error
+        (WYCTL_WIN_ERROR_ACCESS_DENIED, WYCTL_TOKEN_FILE_UNSAFE_PARENT), ==,
+      WYCTL_TOKEN_FILE_PERMISSION_DENIED);
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error
+        (WYCTL_WIN_ERROR_SHARING_VIOLATION, WYCTL_TOKEN_FILE_SYMLINK), ==,
+      WYCTL_TOKEN_FILE_IO);
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error
+        (WYCTL_WIN_ERROR_SHARING_VIOLATION, WYCTL_TOKEN_FILE_UNSAFE_PARENT),
+      ==, WYCTL_TOKEN_FILE_IO);
+  /* 0: the open succeeded and the anchor refused what it found. */
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error (0,
+      WYCTL_TOKEN_FILE_SYMLINK), ==, WYCTL_TOKEN_FILE_SYMLINK);
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error (0,
+      WYCTL_TOKEN_FILE_UNSAFE_PARENT), ==, WYCTL_TOKEN_FILE_UNSAFE_PARENT);
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error
+        (WYCTL_WIN_ERROR_PATH_NOT_FOUND, WYCTL_TOKEN_FILE_SYMLINK), ==,
+      WYCTL_TOKEN_FILE_SYMLINK);
+  g_assert_cmpint (wyctl_token_file_classify_windows_anchor_error
+        (WYCTL_WIN_ERROR_FILE_NOT_FOUND, WYCTL_TOKEN_FILE_IO), ==,
+      WYCTL_TOKEN_FILE_IO);
+}
+
 static void
 test_status_message_table_has_no_token_placeholder (void)
 {
@@ -1592,6 +1624,8 @@ main (int argc, char **argv)
       test_windows_lookup_create_exists);
   g_test_add_func ("/wyctl/token-file/windows-lookup-other-errors",
       test_windows_lookup_other_errors);
+  g_test_add_func ("/wyctl/token-file/windows-anchor-error",
+      test_windows_anchor_error);
   g_test_add_func ("/wyctl/token-file/protected-writer-no-replace",
       test_protected_writer_is_no_replace);
   g_test_add_func ("/wyctl/token-file/output-preflight",

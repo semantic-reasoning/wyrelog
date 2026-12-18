@@ -540,14 +540,14 @@
   },
   {
     "path": "tests/test-wyctl-token-file.c",
-    "line": 569,
+    "line": 601,
     "api": "_exit",
     "expression": "2",
     "platform": "posix-normalized-wrapper"
   },
   {
     "path": "tests/test-wyctl-token-file.c",
-    "line": 572,
+    "line": 604,
     "api": "_exit",
     "expression": "0",
     "platform": "posix-normalized-wrapper"

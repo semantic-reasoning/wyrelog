@@ -330,6 +330,9 @@ typedef struct
 {
   HANDLE handle;
   wchar_t *child_path;
+  /* When the open fails, its GetLastError; 0 when the anchor refused a
+   * directory it did open, or refused the path before opening anything. */
+  DWORD error;
 } WyctlTokenFileWindowsParentAnchor;
 
 static wchar_t *
@@ -432,15 +435,20 @@ wyctl_token_file_windows_parent_anchor_clear (WyctlTokenFileWindowsParentAnchor
  * open may rename or remove the directory (ERROR_SHARING_VIOLATION). An
  * open for FILE_READ_ATTRIBUTES alone would not do: it takes no part in
  * share-mode checks, and the directory could be renamed, or removed once
- * empty, under it (#1558, #1626). Measured on NTFS, the directories above
- * an open one cannot be renamed either, so the canonical path keeps
- * leading to the pinned directory. Opens of files inside it are
- * unaffected, as are other anchors on it, which share read and write.
+ * empty, under it (#1558, #1626). Measured on NTFS, across processes, for
+ * the pinned directory itself; the directories above an open directory
+ * were measured (#1558, one process, an attribute-only handle) not to be
+ * renamable either, so the canonical path keeps leading to the pinned
+ * directory. Opens of files inside it were measured to be unaffected, as
+ * were other anchors on it, which share read and write.
  *
  * The cost is that the caller must be allowed to list the directory: where
  * FILE_LIST_DIRECTORY is denied the open fails with ERROR_ACCESS_DENIED and
- * the operation is refused, as it would be for any parent the anchor
- * cannot hold. */
+ * the operation is refused with PERMISSION_DENIED; it does not fall back to
+ * an unpinned open. Another process holding the directory open for delete,
+ * or without sharing read, now makes the open fail with
+ * ERROR_SHARING_VIOLATION, reported as IO. The error of a failed open is
+ * kept in the anchor for wyctl_token_file_classify_windows_anchor_error. */
 static gboolean
 wyctl_token_file_windows_parent_anchor_open (const gchar *path,
     WyctlTokenFileWindowsParentAnchor *anchor)
@@ -468,8 +476,10 @@ wyctl_token_file_windows_parent_anchor_open (const gchar *path,
           FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  if (handle == INVALID_HANDLE_VALUE)
+  if (handle == INVALID_HANDLE_VALUE) {
+    anchor->error = GetLastError ();
     return FALSE;
+  }
 
   BY_HANDLE_FILE_INFORMATION info;
   if (!GetFileInformationByHandle (handle, &info)
@@ -620,10 +630,24 @@ wyctl_token_file_classify_windows_lookup_error (WyctlTokenFileWindowsLookup
   return WYCTL_TOKEN_FILE_IO;
 }
 
+WyctlTokenFileStatus
+wyctl_token_file_classify_windows_anchor_error (guint32 error,
+    WyctlTokenFileStatus refused)
+{
+  const guint32 access_denied = 5u;
+  const guint32 sharing_violation = 32u;
+  if (error == access_denied)
+    return WYCTL_TOKEN_FILE_PERMISSION_DENIED;
+  if (error == sharing_violation)
+    return WYCTL_TOKEN_FILE_IO;
+  return refused;
+}
+
 #ifdef G_OS_WIN32
 G_STATIC_ASSERT (ERROR_FILE_NOT_FOUND == 2);
 G_STATIC_ASSERT (ERROR_PATH_NOT_FOUND == 3);
 G_STATIC_ASSERT (ERROR_ACCESS_DENIED == 5);
+G_STATIC_ASSERT (ERROR_SHARING_VIOLATION == 32);
 G_STATIC_ASSERT (ERROR_FILE_EXISTS == 80);
 G_STATIC_ASSERT (ERROR_ALREADY_EXISTS == 183);
 #endif
@@ -636,7 +660,8 @@ wyctl_token_file_check_available (const gchar *path)
 #ifdef G_OS_WIN32
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
-    return WYCTL_TOKEN_FILE_UNSAFE_PARENT;
+    return wyctl_token_file_classify_windows_anchor_error (anchor.error,
+               WYCTL_TOKEN_FILE_UNSAFE_PARENT);
   DWORD attrs = GetFileAttributesW (anchor.child_path);
   DWORD error = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError () : 0;
   wyctl_token_file_windows_parent_anchor_clear (&anchor);
@@ -784,7 +809,8 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
 #ifdef G_OS_WIN32
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
-    return WYCTL_TOKEN_FILE_UNSAFE_PARENT;
+    return wyctl_token_file_classify_windows_anchor_error (anchor.error,
+               WYCTL_TOKEN_FILE_UNSAFE_PARENT);
   PSECURITY_DESCRIPTOR descriptor = NULL;
   SECURITY_ATTRIBUTES security = { 0 };
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW
@@ -917,8 +943,12 @@ wyctl_token_file_lock_refresh (const gchar *path, WyctlTokenFileLock **out_lock)
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   PSECURITY_DESCRIPTOR descriptor = NULL;
   SECURITY_ATTRIBUTES security = { 0 };
-  if (!wyctl_token_file_windows_parent_anchor_open (lock_path, &anchor) ||
-      !ConvertStringSecurityDescriptorToSecurityDescriptorW
+  if (!wyctl_token_file_windows_parent_anchor_open (lock_path, &anchor)) {
+    g_free (lock);
+    return wyctl_token_file_classify_windows_anchor_error (anchor.error,
+               WYCTL_TOKEN_FILE_IO);
+  }
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW
         (L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
     g_free (lock);
@@ -1006,7 +1036,8 @@ wyctl_token_file_replace_protected (const gchar *path, const gchar *token,
 #ifdef G_OS_WIN32
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
-    return WYCTL_TOKEN_FILE_SYMLINK;
+    return wyctl_token_file_classify_windows_anchor_error (anchor.error,
+               WYCTL_TOKEN_FILE_SYMLINK);
   HANDLE current = CreateFileW (anchor.child_path, GENERIC_READ,
           FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -1189,7 +1220,8 @@ wyctl_token_file_remove_protected (const gchar *path)
 #ifdef G_OS_WIN32
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
-    return WYCTL_TOKEN_FILE_SYMLINK;
+    return wyctl_token_file_classify_windows_anchor_error (anchor.error,
+               WYCTL_TOKEN_FILE_SYMLINK);
   HANDLE current = CreateFileW (anchor.child_path, DELETE | FILE_READ_ATTRIBUTES,
           FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
   if (current == INVALID_HANDLE_VALUE ||
@@ -1406,7 +1438,7 @@ wyctl_token_file_status_message (WyctlTokenFileStatus status)
     case WYCTL_TOKEN_FILE_UNSAFE_PARENT:
       return "wyctl: unsafe token output parent: %s";
     case WYCTL_TOKEN_FILE_PERMISSION_DENIED:
-      return "wyctl: permission denied for token output: %s";
+      return "wyctl: permission denied for token file: %s";
     case WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS:
       return "wyctl: token output failed and an incomplete file remains: %s";
   }
@@ -1462,7 +1494,8 @@ wyctl_token_file_read (const gchar *path, gchar **out_token)
    * Win32 wide-string API. */
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
-    return WYCTL_TOKEN_FILE_SYMLINK;
+    return wyctl_token_file_classify_windows_anchor_error (anchor.error,
+               WYCTL_TOKEN_FILE_SYMLINK);
 
   HANDLE h = CreateFileW (anchor.child_path, GENERIC_READ, FILE_SHARE_READ,
           NULL,

@@ -99,7 +99,7 @@ WyctlTokenFileStatus wyctl_token_file_write_pair_protected (
  * POSIX that is the temporary's name inside the symlink-resolved parent
  * directory; on Windows it is path, as the caller spelled it, followed by
  * ".tmp." and a random id; the parent anchor keeps that directory from
- * being renamed while the replace runs. */
+ * being renamed while the replace runs (measured on NTFS, #1626). */
 WyctlTokenFileStatus wyctl_token_file_replace_protected (const gchar * path,
     const gchar * token, gsize token_len, gchar ** out_leftover);
 WyctlTokenFileStatus wyctl_token_file_remove_protected (const gchar * path);
@@ -242,13 +242,14 @@ typedef enum
  * name, so for it this is just another failure: IO.
  *
  * ERROR_PATH_NOT_FOUND means the path no longer reaches the parent the
- * anchor opened. The anchor pins its directory (#1626), and measured on
- * NTFS neither it nor a directory above it can be renamed while it is
- * open, so this is not expected; it is classified for a filesystem where
- * that does not hold. Whatever the parent held may then survive under a
- * new name. So CHECK and CREATE return UNSAFE_PARENT; READ returns IO,
- * not NOT_FOUND, because the file may well exist; and CLEANUP returns
- * INCOMPLETE_REMAINS, because the temporary file may survive. Detection is
+ * anchor opened. The anchor pins its directory (#1626); measured on NTFS,
+ * the directory could not be renamed while the anchor was open, nor (in
+ * #1558) a directory above it, so this is not expected there. It is
+ * classified for a filesystem where that does not hold. Whatever the
+ * parent held may then survive under a new name. So CHECK and CREATE
+ * return UNSAFE_PARENT; READ returns IO, not NOT_FOUND, because the file
+ * may well exist; and CLEANUP returns INCOMPLETE_REMAINS, because the
+ * temporary file may survive. Detection is
  * best effort: if something new stands at the parent's old name, the
  * lookup reaches it instead and reports on that. On POSIX the equivalent
  * cannot happen, because the lookup goes through the open directory; a
@@ -262,6 +263,20 @@ typedef enum
 WyctlTokenFileStatus
 wyctl_token_file_classify_windows_lookup_error (WyctlTokenFileWindowsLookup
     lookup, guint32 error);
+
+/* Pure-function classifier for a failed open of the Windows parent anchor
+ * itself (#1626), so its cause is not lost to a status that names another.
+ * ERROR is the open's GetLastError, or 0 when the anchor opened a
+ * directory and refused it (a reparse point, a path that resolves
+ * elsewhere) or refused the path before opening anything. REFUSED is the
+ * status the operation gives a parent the anchor cannot hold.
+ *
+ * ERROR_ACCESS_DENIED (5), such as a directory the caller may not list,
+ * returns PERMISSION_DENIED; ERROR_SHARING_VIOLATION (32), another open
+ * that keeps the directory from being pinned, returns IO; anything else
+ * returns REFUSED. */
+WyctlTokenFileStatus wyctl_token_file_classify_windows_anchor_error (
+  guint32 error, WyctlTokenFileStatus refused);
 
 #if defined (WYL_TEST_WYCTL_TOKEN_FILE_WINDOWS) && defined (G_OS_WIN32)
 /* Test-only (#1626), compiled in only when a test builds this translation
