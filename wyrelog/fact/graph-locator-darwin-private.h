@@ -41,6 +41,28 @@ typedef struct
   guint64 file_id;
 } WylFactGraphDarwinFileIdObservation;
 
+/* #1303: a remount can renumber a volume's st_dev.  An active lens maps the
+ * journal's recorded device RECORDED to the graph directory's live device
+ * LIVE.  It is a plain value so graph-locator-private.h, which already
+ * includes this header, can embed it. */
+typedef struct
+{
+  gboolean active;
+  guint64 recorded;
+  guint64 live;
+} WylFactGraphDarwinDeviceLens;
+
+/* What the anchor observes on a held graph directory descriptor. */
+typedef struct
+{
+  WylFactGraphDarwinVolumeObservation volume;
+  WylFactGraphDarwinFileIdObservation graph_file_id;
+  guint64 graph_inode;
+  guint64 graph_device;
+  gboolean read_only;
+  gboolean snapshot;
+} WylFactGraphDarwinAnchorObservation;
+
 gboolean wyl_fact_graph_darwin_operation_uuid_is_valid
   (const gchar * operation_uuid);
 wyrelog_error_t wyl_fact_graph_darwin_volume_observation_validate
@@ -71,6 +93,28 @@ wyrelog_error_t wyl_fact_graph_darwin_evidence_rebind
     const gchar * source_operation_uuid, const gchar * operation_uuid,
     guint64 artifact_file_id,
     WylFactGraphDarwinOperationEvidence * out_evidence);
+/* Proves OBSERVATION is the graph directory EVIDENCE (already decoded)
+ * names: same volume UUID, same file ID, and that file ID is the inode.
+ * Read-only and snapshot mounts and a zero recorded or live device refuse
+ * with POLICY.  The lens is inactive when RECORDED_DEVICE is the live
+ * device and active otherwise.  OUT_LENS is zeroed on every refusal.  No
+ * I/O. */
+wyrelog_error_t wyl_fact_graph_darwin_lens_classify
+  (const WylFactGraphDarwinAnchorObservation * observation,
+    const WylFactGraphDarwinOperationEvidence * evidence,
+    guint64 recorded_device, WylFactGraphDarwinDeviceLens * out_lens);
+/* Recorded space to live space: the recorded device becomes the live one;
+ * any other value, or a NULL or inactive lens, passes unchanged.  Callers
+ * pass only recorded-space values: a recorded value already on the live
+ * device would come back looking like the graph's. */
+guint64 wyl_fact_graph_darwin_lens_to_live
+  (const WylFactGraphDarwinDeviceLens * lens, guint64 recorded_device);
+/* Live space to recorded space: the live device becomes the recorded one.
+ * A live object on the recorded device is refused with POLICY, because its
+ * identity would alias the graph's.  Any other value passes unchanged. */
+wyrelog_error_t wyl_fact_graph_darwin_lens_to_recorded
+  (const WylFactGraphDarwinDeviceLens * lens, guint64 live_device,
+    guint64 * out_recorded_device);
 
 #ifdef __APPLE__
 /* Native capture and comparison query only held descriptors. */
@@ -81,6 +125,11 @@ wyrelog_error_t wyl_fact_graph_darwin_evidence_capture
 wyrelog_error_t wyl_fact_graph_darwin_evidence_compare
   (gint graph_directory_fd, gint artifact_fd, const gchar * operation_uuid,
     const WylFactGraphDarwinOperationEvidence * expected_evidence);
+/* Raw observation of GRAPH_DIRECTORY_FD for the lens classifier; only
+ * system call failures are reported here. */
+wyrelog_error_t wyl_fact_graph_darwin_anchor_observe
+  (gint graph_directory_fd,
+    WylFactGraphDarwinAnchorObservation * out_observation);
 #endif
 
 G_END_DECLS;

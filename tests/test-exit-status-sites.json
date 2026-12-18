@@ -148,7 +148,7 @@
   },
   {
     "path": "tests/test-fact-graph-locator-macos.c",
-    "line": 643,
+    "line": 693,
     "api": "_exit",
     "expression": "ok ? 0 : 1",
     "platform": "posix-normalized-wrapper"

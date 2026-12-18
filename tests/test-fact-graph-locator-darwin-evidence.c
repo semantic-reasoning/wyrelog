@@ -275,6 +275,179 @@ test_cross_volume_rejected (void)
       graph_volume, 1, artifact_volume, 2, &evidence), ==, WYRELOG_E_OK);
 }
 
+/* #1303: a remount can renumber st_dev while the APFS volume UUID and the
+ * graph directory's file ID stay put.  The anchor ties the journal's
+ * recorded device R to the live device N only on that evidence. */
+static const guint64 recorded_device = 0x1000017;
+static const guint64 live_device = 0x1000023;
+static const guint64 graph_file_id = G_GUINT64_CONSTANT (0x0102030405060708);
+
+static WylFactGraphDarwinAnchorObservation
+valid_anchor_observation (guint64 graph_device)
+{
+  WylFactGraphDarwinAnchorObservation observation = {
+    .volume = valid_volume_observation (),
+    .graph_file_id = {
+      .returned_attributes = TRUE,
+      .returned_file_id = TRUE,
+      .file_id = graph_file_id,
+    },
+    .graph_inode = graph_file_id,
+    .graph_device = graph_device,
+  };
+  for (gsize i = 0; i < sizeof observation.volume.volume_uuid; i++)
+    observation.volume.volume_uuid[i] = (guint8) (0x10 + i);
+  return observation;
+}
+
+static void
+assert_lens_refused (const WylFactGraphDarwinAnchorObservation *observation,
+    const WylFactGraphDarwinOperationEvidence *evidence, guint64 recorded)
+{
+  WylFactGraphDarwinDeviceLens lens;
+  memset (&lens, 0xa5, sizeof lens);
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (observation,
+      evidence, recorded, &lens), ==, WYRELOG_E_POLICY);
+  static const WylFactGraphDarwinDeviceLens zero = { 0 };
+  g_assert_cmpmem (&lens, sizeof lens, &zero, sizeof zero);
+}
+
+static void
+test_lens_same_device_inactive (void)
+{
+  WylFactGraphDarwinOperationEvidence evidence = valid_evidence ();
+  WylFactGraphDarwinAnchorObservation observation =
+      valid_anchor_observation (recorded_device);
+  WylFactGraphDarwinDeviceLens lens;
+  memset (&lens, 0xa5, sizeof lens);
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&observation,
+      &evidence, recorded_device, &lens), ==, WYRELOG_E_OK);
+  g_assert_false (lens.active);
+
+  /* An inactive lens leaves every device unchanged in both directions. */
+  const guint64 devices[] = { recorded_device, live_device, 7 };
+  for (gsize i = 0; i < G_N_ELEMENTS (devices); i++) {
+    g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, devices[i]),
+        ==, devices[i]);
+    guint64 out = 0;
+    g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (&lens,
+        devices[i], &out), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (out, ==, devices[i]);
+    g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (NULL, devices[i]),
+        ==, devices[i]);
+    out = 0;
+    g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (NULL,
+        devices[i], &out), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (out, ==, devices[i]);
+  }
+}
+
+static void
+test_lens_rebase_maps_devices (void)
+{
+  WylFactGraphDarwinOperationEvidence evidence = valid_evidence ();
+  WylFactGraphDarwinAnchorObservation observation =
+      valid_anchor_observation (live_device);
+  WylFactGraphDarwinDeviceLens lens = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&observation,
+      &evidence, recorded_device, &lens), ==, WYRELOG_E_OK);
+  g_assert_true (lens.active);
+  g_assert_cmpuint (lens.recorded, ==, recorded_device);
+  g_assert_cmpuint (lens.live, ==, live_device);
+
+  /* Recorded space to live space: R becomes N, anything else stays. */
+  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens,
+      recorded_device), ==, live_device);
+  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, live_device),
+      ==, live_device);
+  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, 7), ==, 7);
+  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, 0), ==, 0);
+
+  /* Live space to recorded space: N becomes R, anything else stays. */
+  guint64 out = 0;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (&lens,
+      live_device, &out), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (out, ==, recorded_device);
+  out = 0;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (&lens, 7, &out),
+      ==, WYRELOG_E_OK);
+  g_assert_cmpuint (out, ==, 7);
+
+  /* A live object on R cannot be minted: it would alias the graph. */
+  out = 0xa5;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (&lens,
+      recorded_device, &out), ==, WYRELOG_E_POLICY);
+  g_assert_cmpuint (out, ==, 0);
+
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (&lens,
+      live_device, NULL), ==, WYRELOG_E_INVALID);
+}
+
+static void
+test_lens_refusals (void)
+{
+  WylFactGraphDarwinOperationEvidence evidence = valid_evidence ();
+  const guint64 graph_devices[] = { recorded_device, live_device };
+  for (gsize i = 0; i < G_N_ELEMENTS (graph_devices); i++) {
+    const guint64 device = graph_devices[i];
+    WylFactGraphDarwinAnchorObservation observation =
+        valid_anchor_observation (device);
+
+    observation.volume.volume_uuid[15] ^= 1;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+
+    observation.graph_file_id.file_id++;
+    observation.graph_inode++;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+
+    observation.graph_inode++;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+
+    assert_lens_refused (&observation, &evidence, 0);
+
+    observation.graph_device = 0;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+
+    /* Read-only and snapshot mounts refuse whether or not the lens would
+     * activate. */
+    observation.read_only = TRUE;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+    observation.snapshot = TRUE;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+
+    /* The native gates still apply. */
+    observation.volume.apfs = FALSE;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+    observation.graph_file_id.returned_file_id = FALSE;
+    assert_lens_refused (&observation, &evidence, recorded_device);
+    observation = valid_anchor_observation (device);
+
+    /* Evidence that did not decode is all zero and cannot match. */
+    const WylFactGraphDarwinOperationEvidence zero = { 0 };
+    assert_lens_refused (&observation, &zero, recorded_device);
+  }
+
+  WylFactGraphDarwinAnchorObservation observation =
+      valid_anchor_observation (live_device);
+  WylFactGraphDarwinDeviceLens lens;
+  memset (&lens, 0xa5, sizeof lens);
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (NULL, &evidence,
+      recorded_device, &lens), ==, WYRELOG_E_INVALID);
+  static const WylFactGraphDarwinDeviceLens zero = { 0 };
+  g_assert_cmpmem (&lens, sizeof lens, &zero, sizeof zero);
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&observation, NULL,
+      recorded_device, &lens), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&observation,
+      &evidence, recorded_device, NULL), ==, WYRELOG_E_INVALID);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -290,5 +463,11 @@ main (int argc, char **argv)
       test_native_observation_classifier);
   g_test_add_func ("/fact/darwin-evidence/cross-volume-rejected",
       test_cross_volume_rejected);
+  g_test_add_func ("/fact/darwin-evidence/lens-same-device-inactive",
+      test_lens_same_device_inactive);
+  g_test_add_func ("/fact/darwin-evidence/lens-rebase-maps-devices",
+      test_lens_rebase_maps_devices);
+  g_test_add_func ("/fact/darwin-evidence/lens-refusals",
+      test_lens_refusals);
   return wyl_test_normalize_exit_status (g_test_run ());
 }
