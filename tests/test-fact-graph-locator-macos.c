@@ -3194,6 +3194,370 @@ test_published_terminal_lock_type (void)
   published_fixture_clear (&p);
 }
 
+/* ------------------------------------------------------------------ */
+/* remount anchor (#1303)                                             */
+/* ------------------------------------------------------------------ */
+
+/* A remount renumbers st_dev.  The model: the journal recorded a device R
+ * that differs from the live one, while the volume UUID and every file ID
+ * stay put. */
+static guint64
+remount_recorded_device (const WylFactGraphDirectory *graph)
+{
+  return graph->graph_device ^ G_GUINT64_CONSTANT (0x5a000000);
+}
+
+static WylFactArtifactInventoryIdentity
+remount_recorded (const WylFactArtifactInventoryIdentity *live,
+    guint64 recorded_device)
+{
+  WylFactArtifactInventoryIdentity recorded = *live;
+  recorded.domain = recorded_device;
+  return recorded;
+}
+
+static void
+assert_lens_inactive (const WylFactGraphDirectory *graph)
+{
+  const WylFactGraphDarwinDeviceLens zero = { 0 };
+  g_assert_cmpmem (&graph->darwin_lens, sizeof graph->darwin_lens, &zero,
+      sizeof zero);
+}
+
+static WylFactGraphDarwinOperationEvidence
+remount_evidence_with (const WylFactGraphDarwinOperationEvidence *source,
+    gsize offset, guint8 flip)
+{
+  WylFactGraphDarwinOperationEvidence decoded = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_evidence_decode (source->bytes,
+      sizeof source->bytes, operation_uuid, &decoded), ==, WYRELOG_E_OK);
+  guint8 volume[16];
+  memcpy (volume, decoded.bytes + 24, sizeof volume);
+  guint64 graph_id = 0;
+  guint64 artifact_id = 0;
+  for (gsize i = 0; i < 8; i++) {
+    graph_id = (graph_id << 8) | decoded.bytes[40 + i];
+    artifact_id = (artifact_id << 8) | decoded.bytes[48 + i];
+  }
+  if (offset == 24)
+    volume[15] ^= flip;
+  else
+    graph_id ^= (guint64) flip << 40;
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_evidence_encode (operation_uuid,
+      volume, graph_id, artifact_id, &evidence), ==, WYRELOG_E_OK);
+  return evidence;
+}
+
+static void
+test_remount_anchor (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-remount-anchor", operation_uuid);
+  const guint64 live = f.graph.graph_device;
+  const guint64 recorded = remount_recorded_device (&f.graph);
+
+  /* Evidence for another volume or another graph directory. */
+  WylFactGraphDarwinOperationEvidence foreign_volume =
+      remount_evidence_with (&f.evidence, 24, 1);
+  WylFactGraphDarwinOperationEvidence foreign_graph =
+      remount_evidence_with (&f.evidence, 40, 1);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &foreign_volume, recorded), ==, WYRELOG_E_POLICY);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &foreign_graph, recorded), ==, WYRELOG_E_POLICY);
+  /* Evidence decodes only against its own operation. */
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      witness_restore_uuid, &f.evidence, recorded), ==, WYRELOG_E_POLICY);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, NULL, recorded), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (NULL,
+      operation_uuid, &f.evidence, recorded), ==, WYRELOG_E_INVALID);
+  assert_lens_inactive (&f.graph);
+
+  /* No recorded device (no main, no stage): nothing to anchor. */
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph, NULL,
+      NULL, 0), ==, WYRELOG_E_OK);
+  assert_lens_inactive (&f.graph);
+
+  /* A rebase activates the lens; the same anchor again is idempotent and a
+   * different recorded device is refused. */
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, recorded), ==, WYRELOG_E_OK);
+  g_assert_true (f.graph.darwin_lens.active);
+  g_assert_cmpuint (f.graph.darwin_lens.recorded, ==, recorded);
+  g_assert_cmpuint (f.graph.darwin_lens.live, ==, live);
+  WylFactGraphDarwinDeviceLens lens = f.graph.darwin_lens;
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, recorded), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, recorded + 1), ==, WYRELOG_E_POLICY);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, live), ==, WYRELOG_E_POLICY);
+  g_assert_cmpmem (&f.graph.darwin_lens, sizeof lens, &lens, sizeof lens);
+
+  /* A directory anchored on its live device keeps an inactive lens and
+   * refuses a later rebase. */
+  WylFactGraphDirectory same = WYL_FACT_GRAPH_DIRECTORY_INIT;
+  g_assert_cmpint (wyl_fact_graph_resolver_open_directory (&f.resolver,
+      &f.locator, FALSE, &same), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&same,
+      operation_uuid, &f.evidence, live), ==, WYRELOG_E_OK);
+  assert_lens_inactive (&same);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&same,
+      operation_uuid, &f.evidence, live), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&same,
+      operation_uuid, &f.evidence, recorded), ==, WYRELOG_E_POLICY);
+  assert_lens_inactive (&same);
+  wyl_fact_graph_directory_clear (&same);
+
+  /* The held descriptor must still be the directory's pinned object. */
+  WylFactGraphDirectory moved = WYL_FACT_GRAPH_DIRECTORY_INIT;
+  g_assert_cmpint (wyl_fact_graph_resolver_open_directory (&f.resolver,
+      &f.locator, FALSE, &moved), ==, WYRELOG_E_OK);
+  moved.graph_inode++;
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&moved,
+      operation_uuid, &f.evidence, recorded), ==, WYRELOG_E_POLICY);
+  moved.graph_inode--;
+  moved.graph_device++;
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&moved,
+      operation_uuid, &f.evidence, recorded), ==, WYRELOG_E_POLICY);
+  moved.graph_device--;
+  assert_lens_inactive (&moved);
+  wyl_fact_graph_directory_clear (&moved);
+  witness_fixture_clear (&f);
+}
+
+/* The witness reads recorded identities through the lens; the negative
+ * rollback compare still refuses the old main renamed onto facts.duckdb. */
+static void
+test_remount_witness (void)
+{
+  const WylFactGraphProvisionedRestoreSlot rollback_slot =
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK;
+  g_autofree gchar *rollback = g_strdup_printf ("restore-%s.duckdb.superseded",
+          witness_restore_uuid);
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-remount-witness", operation_uuid);
+  const guint64 device = remount_recorded_device (&f.graph);
+  WylFactArtifactInventoryIdentity old_main =
+      remount_recorded (&f.old_main, device);
+
+  /* Unanchored, the recorded device is foreign: today's refusal. */
+  assert_witness_open_refused (&f, &f.evidence, &old_main,
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, WYRELOG_E_POLICY);
+
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, device), ==, WYRELOG_E_OK);
+  WylFactGraphProvisionedRestoreWitness *witness = NULL;
+  g_assert_cmpint (witness_open (&f, &f.evidence, &old_main,
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, &witness), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_provisioned_restore_witness_revalidate
+        (witness, &f.graph), ==, WYRELOG_E_OK);
+  wyl_fact_graph_provisioned_restore_witness_free (witness);
+
+  witness_rename (&f, "facts.duckdb", rollback);
+  witness = NULL;
+  g_assert_cmpint (witness_open (&f, &f.evidence, &old_main, rollback_slot,
+      &witness), ==, WYRELOG_E_OK);
+  assert_rollback_revalidate (&f, witness, WYRELOG_E_OK);
+  witness_create_extra_file (&f, "facts.duckdb", 0600);
+  assert_rollback_revalidate (&f, witness, WYRELOG_E_OK);
+  g_assert_cmpint (unlinkat (f.graph.graph_fd, "facts.duckdb", 0), ==, 0);
+
+  /* The rename between the pass's two lookups: only the live-space
+   * inequality refuses it. */
+  RollbackRace race = {
+    .graph_fd = f.graph.graph_fd,
+    .rollback = rollback,
+  };
+  f.graph.checkpoint = rollback_race_checkpoint;
+  f.graph.checkpoint_data = &race;
+  assert_rollback_revalidate (&f, witness, WYRELOG_E_POLICY);
+  g_assert_cmpuint (race.acted, ==, 1);
+  f.graph.checkpoint = NULL;
+  f.graph.checkpoint_data = NULL;
+  wyl_fact_graph_provisioned_restore_witness_free (witness);
+  witness_fixture_clear (&f);
+}
+
+static wyrelog_error_t
+remount_reader_open (WylFactGraphDirectory *graph,
+    const WylFactArtifactInventoryIdentity *stage)
+{
+  WylFactGraphRestoreStageReader *reader = NULL;
+  wyrelog_error_t rc = wyl_fact_graph_directory_restore_stage_reader_open_exact
+        (graph, witness_restore_uuid, stage, &reader);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_restore_stage_reader_revalidate (reader);
+  if (reader != NULL)
+    wyl_fact_graph_restore_stage_reader_free (reader);
+  return rc;
+}
+
+/* The restore inventory and stage reader translate the journal's recorded
+ * identities once at entry and report the recorded inputs unchanged. */
+static void
+test_remount_inventory_and_reader (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-remount-inventory", operation_uuid);
+  WylFactRootWriterLease *lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (f.root, &lease), ==,
+      WYRELOG_E_OK);
+  WylFactGraphStage created = WYL_FACT_GRAPH_STAGE_INIT;
+  g_assert_cmpint (wyl_fact_graph_directory_restore_stage_create_exact
+        (&f.graph, witness_restore_uuid, &created), ==, WYRELOG_E_OK);
+  struct stat status;
+  g_assert_cmpint (fstat (created.fd, &status), ==, 0);
+  wyl_fact_graph_stage_clear (&created);
+  const WylFactArtifactInventoryIdentity live_stage = {
+    .domain = (guint64) status.st_dev, .object = (guint64) status.st_ino,
+  };
+  const guint64 device = remount_recorded_device (&f.graph);
+  WylFactArtifactInventoryIdentity stage = remount_recorded (&live_stage,
+          device);
+  WylFactArtifactInventoryIdentity main = remount_recorded (&f.old_main,
+          device);
+
+  /* Unanchored: the recorded device is foreign. */
+  g_assert_cmpint (remount_reader_open (&f.graph, &stage), ==,
+      WYRELOG_E_POLICY);
+  WylFactGraphProvisionedPair *pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_OK);
+  WylFactGraphRestoreInventory inventory = { 0 };
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f.resolver,
+      &f.graph, lease, pair, witness_restore_uuid, &stage, &main,
+      &inventory), ==, WYRELOG_E_POLICY);
+  WylFactArtifactInventoryIdentity minted = { 0 };
+  g_assert_cmpint (wyl_fact_graph_provisioned_pair_main_identity (pair,
+      &minted), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (minted.domain, ==, f.old_main.domain);
+  wyl_fact_graph_provisioned_pair_free (pair);
+
+  /* Anchored before the pair: everything accepts, in recorded space. */
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, device), ==, WYRELOG_E_OK);
+  g_assert_cmpint (remount_reader_open (&f.graph, &stage), ==, WYRELOG_E_OK);
+  pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_provisioned_pair_main_identity (pair,
+      &minted), ==, WYRELOG_E_OK);
+  g_assert_true (wyl_fact_artifact_inventory_identity_equal (&minted,
+      &main));
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f.resolver,
+      &f.graph, lease, pair, witness_restore_uuid, &stage, &main,
+      &inventory), ==, WYRELOG_E_OK);
+  g_assert_true (wyl_fact_artifact_inventory_identity_equal
+        (&inventory.stage_identity, &stage));
+  g_assert_true (wyl_fact_artifact_inventory_identity_equal
+        (&inventory.main_identity, &main));
+
+  /* A substituted stage: a copy at the same name has a new file ID. */
+  g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+          witness_restore_uuid);
+  witness_create_extra_file (&f, "stage-copy", 0600);
+  witness_rename (&f, "stage-copy", stage_name);
+  g_assert_cmpint (remount_reader_open (&f.graph, &stage), ==,
+      WYRELOG_E_POLICY);
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f.resolver,
+      &f.graph, lease, pair, witness_restore_uuid, &stage, &main,
+      &inventory), ==, WYRELOG_E_POLICY);
+  wyl_fact_graph_provisioned_pair_free (pair);
+  wyl_fact_root_writer_lease_release (lease);
+  witness_fixture_clear (&f);
+}
+
+/* A graph with no main and no stage records no device: the anchor is
+ * skipped and the pre-stage inventory still works. */
+static void
+test_remount_absent_main (void)
+{
+  g_autofree gchar *root = make_resolver_root ("wyl-macos-remount-XXXXXX");
+  WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
+  WylFactGraphLocator locator = { 0 };
+  WylFactGraphDirectory graph = WYL_FACT_GRAPH_DIRECTORY_INIT;
+  g_assert_cmpint (wyl_fact_graph_resolver_open (root, &resolver), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_locator_init (&locator, "tenant-restore",
+      "graph-remount-absent"), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_resolver_open_directory (&resolver,
+      &locator, TRUE, &graph), ==, WYRELOG_E_OK);
+  WylFactRootWriterLease *lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (root, &lease), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&graph, NULL,
+      NULL, 0), ==, WYRELOG_E_OK);
+  assert_lens_inactive (&graph);
+  const WylFactArtifactInventoryIdentity absent = { 0 };
+  WylFactGraphPreStageInventory inventory = { 0 };
+  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
+      &graph, lease, NULL, &absent, &inventory), ==, WYRELOG_E_OK);
+  g_assert_false (inventory.main_present);
+  wyl_fact_root_writer_lease_release (lease);
+  wyl_fact_graph_directory_clear (&graph);
+  wyl_fact_graph_locator_clear (&locator);
+  wyl_fact_graph_resolver_clear (&resolver);
+  remove_tree (root);
+}
+
+/* The published replacement and the post-publication namespace, both
+ * proved against recorded identities. */
+static void
+test_remount_replacement_and_shape (void)
+{
+  ShapeFixture s;
+  shape_fixture_init (&s);
+  ReplacementFixture *f = &s.fixture;
+  const guint64 device = remount_recorded_device (&f->graph);
+  WylFactArtifactInventoryIdentity old_main = remount_recorded (&f->old_main,
+          device);
+  WylFactArtifactInventoryIdentity staged = remount_recorded (&f->staged,
+          device);
+  WylFactGraphDarwinOperationEvidence captured = { 0 };
+
+  g_assert_cmpint (wyl_fact_graph_directory_capture_darwin_replacement_evidence
+        (&f->graph, replacement_uuid, &staged, f->logical_bytes, f->checksum,
+      &captured), ==, WYRELOG_E_POLICY);
+  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+      replacement_uuid, &old_main, &staged, f->logical_bytes), ==,
+      WYRELOG_E_POLICY);
+
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f->graph,
+      operation_uuid, &f->old_evidence, device), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_capture_darwin_replacement_evidence
+        (&f->graph, replacement_uuid, &staged, f->logical_bytes, f->checksum,
+      &captured), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_compare_darwin_replacement_evidence
+        (&f->graph, replacement_uuid, &staged, f->logical_bytes, f->checksum,
+      &captured), ==, WYRELOG_E_OK);
+  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+      replacement_uuid, &old_main, &staged, f->logical_bytes), ==,
+      WYRELOG_E_OK);
+  WylFactGraphRestoreSelectedCleanupShape shape =
+      WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
+  g_assert_cmpint (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
+        (&f->resolver, &f->graph, s.lease, operation_uuid, &f->old_evidence,
+      witness_restore_uuid, replacement_uuid, &old_main, &staged,
+      f->logical_bytes, &shape), ==, WYRELOG_E_OK);
+  g_assert_cmpint (shape, ==, WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL);
+  /* TERMINAL: the rollback name is gone; facts.duckdb is still staged. */
+  shape_park (&s, f->rollback);
+  g_assert_cmpint (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
+        (&f->resolver, &f->graph, s.lease, operation_uuid, &f->old_evidence,
+      witness_restore_uuid, replacement_uuid, &old_main, &staged,
+      f->logical_bytes, &shape), ==, WYRELOG_E_OK);
+  g_assert_cmpint (shape, ==,
+      WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_TERMINAL);
+  shape_unpark (&s, f->rollback);
+  shape_fixture_clear (&s);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3202,6 +3566,17 @@ main (int argc, char **argv)
       test_hosted_volume_contract);
   g_test_add_func ("/fact/macos-object-identity/anchor-observation",
       test_anchor_observation);
+  g_test_add_func ("/fact/macos-object-identity/remount/anchor",
+      test_remount_anchor);
+  g_test_add_func ("/fact/macos-object-identity/remount/witness",
+      test_remount_witness);
+  g_test_add_func ("/fact/macos-object-identity/remount/inventory-and-reader",
+      test_remount_inventory_and_reader);
+  g_test_add_func ("/fact/macos-object-identity/remount/absent-main",
+      test_remount_absent_main);
+  g_test_add_func (
+    "/fact/macos-object-identity/remount/replacement-and-shape",
+    test_remount_replacement_and_shape);
   g_test_add_func ("/fact/macos-object-identity/stability-and-replacement",
       test_descriptor_stability_and_replacement);
   g_test_add_func ("/fact/macos-object-identity/direct-final-contract",
