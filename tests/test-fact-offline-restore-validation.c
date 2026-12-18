@@ -117,8 +117,9 @@ fixture_init_scope_versions (Fixture *fixture, gboolean staged,
     for (guint i = 0; i < fixture->journal.graphs->len; i++) {
       WylFactOfflineRestoreJournalGraph *graph =
           g_ptr_array_index (fixture->journal.graphs, i);
+      /* A stage shares its main's device (#1303). */
       WylFactArtifactInventoryIdentity staged_identity =
-          g_str_equal (graph->graph_id, "alpha") ? identity (2, 201) :
+          g_str_equal (graph->graph_id, "alpha") ? identity (1, 201) :
           wide_identity (3, 0xca);
       g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
             (&fixture->journal, graph->graph_id, &staged_identity), ==,

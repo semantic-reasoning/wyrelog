@@ -1038,8 +1038,18 @@ windows_zero_domain_stage_round_trip (void)
   WylFactArtifactInventoryIdentity stage = {
     .object_width = 16, .object_bytes = { [15] = 1 },
   };
+#ifdef __APPLE__
+  /* #1303: Darwin binds only a recorded st_dev; the Windows shape is planted
+   * so its encoding is still covered. */
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
+        (&journal, "alpha", &stage), ==, WYRELOG_E_POLICY);
+  ((WylFactOfflineRestoreJournalGraph *) g_ptr_array_index (journal.graphs,
+  0))->staged_main_identity = stage;
+  journal.revision++;
+#else
   g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
         (&journal, "alpha", &stage), ==, WYRELOG_E_OK);
+#endif
   g_autoptr (GBytes) encoded = NULL;
   g_assert_cmpint (wyl_fact_offline_restore_journal_encode
         (&journal, &encoded), ==, WYRELOG_E_OK);
@@ -1342,6 +1352,91 @@ orphan_stage_admitted_for_rollback (void)
 }
 
 static void
+assert_recorded_domain (const WylFactOfflineRestoreJournalGraph *graph,
+    wyrelog_error_t expected_rc, guint64 expected_domain)
+{
+  guint64 domain = 0xa5;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_graph_recorded_domain
+        (graph, &domain), ==, expected_rc);
+  g_assert_cmpuint (domain, ==, expected_domain);
+}
+
+/* #1303: one graph's journal identities carry one recorded device, which
+ * the Darwin anchor maps to the live one. */
+static void
+graph_recorded_domain (void)
+{
+  WylFactOfflineRestoreJournalGraph graph = { 0 };
+  assert_recorded_domain (&graph, WYRELOG_E_OK, 0);
+
+  graph.expected_main_identity = identity (101);
+  graph.expected_main_identity.domain = 5;
+  assert_recorded_domain (&graph, WYRELOG_E_OK, 5);
+
+  graph.staged_main_identity = identity (201);
+  graph.staged_main_identity.domain = 5;
+  assert_recorded_domain (&graph, WYRELOG_E_OK, 5);
+
+  graph.staged_main_identity.domain = 6;
+  assert_recorded_domain (&graph, WYRELOG_E_POLICY, 0);
+
+  graph.expected_main_absent = TRUE;
+  graph.expected_main_identity = (WylFactArtifactInventoryIdentity) { 0 };
+  assert_recorded_domain (&graph, WYRELOG_E_OK, 6);
+
+  guint64 domain = 0;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_graph_recorded_domain
+        (NULL, &domain), ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_graph_recorded_domain
+        (&graph, NULL), ==, WYRELOG_E_INVALID);
+}
+
+#ifdef __APPLE__
+static void
+assert_darwin_bind_refused (WylFactOfflineRestoreJournal *journal,
+    const gchar *graph_id, const WylFactArtifactInventoryIdentity *stage)
+{
+  g_autoptr (GBytes) before = journal_bytes (journal);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
+        (journal, graph_id, stage), ==, WYRELOG_E_POLICY);
+  g_autoptr (GBytes) after = journal_bytes (journal);
+  g_assert_true (g_bytes_equal (before, after));
+}
+
+/* #1303: a stage minted from a live st_dev that the lens did not translate,
+ * or one with no device at all, never enters a Darwin journal. */
+static void
+darwin_mutators_bind_recorded_domain (void)
+{
+  g_autoptr (GBytes) manifest = manifest_bytes (TRUE);
+  g_autoptr (GPtrArray) targets = target_graphs ();
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_init (&journal, manifest,
+      OP, WYL_FACT_OFFLINE_RESTORE_SCOPE_TENANT, NULL, 31, 32, targets,
+      WYL_FACT_OFFLINE_RESTORE_CONFIRMATION_EXPLICIT,
+      WYL_FACT_OFFLINE_RESTORE_MANIFEST_AUTHENTICATED), ==, WYRELOG_E_OK);
+  WylFactArtifactInventoryIdentity live = identity (501);
+  live.domain = 2;
+  WylFactArtifactInventoryIdentity no_device = identity (502);
+  no_device.domain = 0;
+
+  assert_darwin_bind_refused (&journal, "alpha", &live);
+  assert_darwin_bind_refused (&journal, "alpha", &no_device);
+  assert_darwin_bind_refused (&journal, "zeta", &no_device);
+  assert_orphan_refused (&journal, "alpha", &live);
+  assert_orphan_refused (&journal, "alpha", &no_device);
+  assert_orphan_refused (&journal, "zeta", &no_device);
+
+  /* The recorded device binds; with no main any non-zero device does. */
+  WylFactArtifactInventoryIdentity recorded = identity (503);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
+        (&journal, "alpha", &recorded), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
+        (&journal, "zeta", &live), ==, WYRELOG_E_OK);
+}
+#endif
+
+static void
 tamper_and_invalid_scope (void)
 {
   g_autoptr (GBytes) manifest = manifest_bytes (TRUE);
@@ -1418,6 +1513,12 @@ main (int argc, char **argv)
       windows_zero_domain_stage_round_trip);
   g_test_add_func ("/fact/offline-restore/orphan-stage-admission",
       orphan_stage_admitted_for_rollback);
+  g_test_add_func ("/fact/offline-restore/graph-recorded-domain",
+      graph_recorded_domain);
+#ifdef __APPLE__
+  g_test_add_func ("/fact/offline-restore/darwin-recorded-domain-binding",
+      darwin_mutators_bind_recorded_domain);
+#endif
   g_test_add_func ("/fact/offline-restore/tamper-scope",
       tamper_and_invalid_scope);
   return wyl_test_normalize_exit_status (g_test_run ());

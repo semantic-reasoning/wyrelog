@@ -237,6 +237,12 @@ wyrelog_error_t wyl_fact_offline_restore_journal_bind_staged_identity
 wyrelog_error_t wyl_fact_offline_restore_journal_admit_orphan_stage
   (WylFactOfflineRestoreJournal *journal, const gchar *graph_id,
     const WylFactArtifactInventoryIdentity *identity);
+/* #1303: the one device domain GRAPH's non-zero journal identities carry,
+ * or 0 when it has none.  Identities on different domains are refused with
+ * POLICY and OUT_DOMAIN is 0.  On Darwin the bind and orphan mutators below
+ * keep a graph on one non-zero domain. */
+wyrelog_error_t wyl_fact_offline_restore_journal_graph_recorded_domain
+  (const WylFactOfflineRestoreJournalGraph *graph, guint64 *out_domain);
 /* Records the old policy provisioning UUID for graph-local mode-A restore.
  * Caller must verify the ACTIVE record and matching graph/store generations;
  * this pure mutator does not prove those external facts. COMMIT stays closed
