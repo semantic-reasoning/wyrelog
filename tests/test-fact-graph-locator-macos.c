@@ -260,6 +260,56 @@ test_hosted_volume_contract (void)
   fixture_clear (&fixture);
 }
 
+/* #1303: the anchor observer reports the graph directory's own volume,
+ * file ID, inode and device, and the live device classifies as no rebase. */
+static void
+test_anchor_observation (void)
+{
+  ProbeFixture fixture = fixture_create ();
+  DarwinIdentity graph = { 0 };
+  DarwinIdentity artifact = { 0 };
+  struct stat graph_stat = { 0 };
+
+  g_assert_true (identity_for_fd (fixture.graph_fd, &graph, NULL));
+  g_assert_true (identity_for_fd (fixture.artifact_fd, &artifact, NULL));
+  g_assert_cmpint (fstat (fixture.graph_fd, &graph_stat), ==, 0);
+
+  WylFactGraphDarwinAnchorObservation observation;
+  memset (&observation, 0xa5, sizeof observation);
+  g_assert_cmpint (wyl_fact_graph_darwin_anchor_observe (fixture.graph_fd,
+      &observation), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_darwin_volume_observation_validate
+        (&observation.volume), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_darwin_file_id_observation_validate
+        (&observation.graph_file_id), ==, WYRELOG_E_OK);
+  g_assert_cmpmem (observation.volume.volume_uuid,
+      sizeof observation.volume.volume_uuid, graph.volume_uuid,
+      sizeof graph.volume_uuid);
+  g_assert_cmpuint (observation.graph_file_id.file_id, ==, graph.file_id);
+  g_assert_cmpuint (observation.graph_inode, ==, (guint64) graph_stat.st_ino);
+  g_assert_cmpuint (observation.graph_device, ==,
+      (guint64) graph_stat.st_dev);
+  g_assert_false (observation.read_only);
+  g_assert_false (observation.snapshot);
+
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_evidence_capture (fixture.graph_fd,
+      fixture.artifact_fd, operation_uuid, &evidence), ==, WYRELOG_E_OK);
+  WylFactGraphDarwinDeviceLens lens = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&observation,
+      &evidence, (guint64) graph_stat.st_dev, &lens), ==, WYRELOG_E_OK);
+  g_assert_false (lens.active);
+
+  g_assert_cmpint (wyl_fact_graph_darwin_anchor_observe (-1, &observation),
+      ==, WYRELOG_E_INVALID);
+  g_assert_cmpint (wyl_fact_graph_darwin_anchor_observe (fixture.graph_fd,
+      NULL), ==, WYRELOG_E_INVALID);
+
+  g_assert_cmpint (unlinkat (fixture.graph_fd, "facts.duckdb", 0), ==, 0);
+  g_assert_cmpint (unlinkat (fixture.root_fd, "graph", AT_REMOVEDIR), ==, 0);
+  fixture_clear (&fixture);
+}
+
 typedef struct
 {
   const gchar *fail_at;
@@ -3150,6 +3200,8 @@ main (int argc, char **argv)
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/fact/macos-object-identity/hosted-volume-contract",
       test_hosted_volume_contract);
+  g_test_add_func ("/fact/macos-object-identity/anchor-observation",
+      test_anchor_observation);
   g_test_add_func ("/fact/macos-object-identity/stability-and-replacement",
       test_descriptor_stability_and_replacement);
   g_test_add_func ("/fact/macos-object-identity/direct-final-contract",

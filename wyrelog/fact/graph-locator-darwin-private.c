@@ -12,6 +12,7 @@
 #ifdef __APPLE__
 #include <sys/attr.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 #endif
@@ -223,6 +224,63 @@ wyl_fact_graph_darwin_evidence_rebind (
              artifact_file_id, out_evidence);
 }
 
+wyrelog_error_t
+wyl_fact_graph_darwin_lens_classify (
+  const WylFactGraphDarwinAnchorObservation *observation,
+  const WylFactGraphDarwinOperationEvidence *evidence,
+  guint64 recorded_device, WylFactGraphDarwinDeviceLens *out_lens)
+{
+  if (out_lens != NULL)
+    memset (out_lens, 0, sizeof *out_lens);
+  if (observation == NULL || evidence == NULL || out_lens == NULL)
+    return WYRELOG_E_INVALID;
+  if (wyl_fact_graph_darwin_volume_observation_validate (
+        &observation->volume) != WYRELOG_E_OK
+      || wyl_fact_graph_darwin_file_id_observation_validate (
+        &observation->graph_file_id) != WYRELOG_E_OK
+      || memcmp (observation->volume.volume_uuid,
+      evidence->bytes + VOLUME_UUID_OFFSET, 16) != 0
+      || observation->graph_file_id.file_id
+      != read_u64_be (evidence->bytes + GRAPH_FILE_ID_OFFSET)
+      || observation->graph_file_id.file_id != observation->graph_inode
+      || recorded_device == 0 || observation->graph_device == 0
+      || observation->read_only || observation->snapshot)
+    return WYRELOG_E_POLICY;
+  if (recorded_device != observation->graph_device) {
+    out_lens->active = TRUE;
+    out_lens->recorded = recorded_device;
+    out_lens->live = observation->graph_device;
+  }
+  return WYRELOG_E_OK;
+}
+
+guint64
+wyl_fact_graph_darwin_lens_to_live (const WylFactGraphDarwinDeviceLens *lens,
+    guint64 recorded_device)
+{
+  if (lens != NULL && lens->active && recorded_device == lens->recorded)
+    return lens->live;
+  return recorded_device;
+}
+
+wyrelog_error_t
+wyl_fact_graph_darwin_lens_to_recorded (
+  const WylFactGraphDarwinDeviceLens *lens, guint64 live_device,
+  guint64 *out_recorded_device)
+{
+  if (out_recorded_device == NULL)
+    return WYRELOG_E_INVALID;
+  *out_recorded_device = 0;
+  if (lens != NULL && lens->active) {
+    if (live_device == lens->recorded)
+      return WYRELOG_E_POLICY;
+    if (live_device == lens->live)
+      live_device = lens->recorded;
+  }
+  *out_recorded_device = live_device;
+  return WYRELOG_E_OK;
+}
+
 #ifdef __APPLE__
 typedef struct
 {
@@ -246,7 +304,9 @@ typedef struct
 } DarwinDescriptorIdentity;
 
 static wyrelog_error_t
-volume_contract_for_fd (gint fd, guint8 out_uuid[16])
+volume_observation_for_fd (gint fd,
+    WylFactGraphDarwinVolumeObservation *out_observation,
+    guint32 *out_mount_flags)
 {
   struct statfs filesystem = { 0 };
   if (fstatfs (fd, &filesystem) != 0)
@@ -281,15 +341,27 @@ volume_contract_for_fd (gint fd, guint8 out_uuid[16])
   };
   memcpy (observation.volume_uuid, buffer.volume_uuid,
       sizeof observation.volume_uuid);
-  wyrelog_error_t rc =
-      wyl_fact_graph_darwin_volume_observation_validate (&observation);
+  *out_observation = observation;
+  if (out_mount_flags != NULL)
+    *out_mount_flags = filesystem.f_flags;
+  return WYRELOG_E_OK;
+}
+
+static wyrelog_error_t
+volume_contract_for_fd (gint fd, guint8 out_uuid[16])
+{
+  WylFactGraphDarwinVolumeObservation observation = { 0 };
+  wyrelog_error_t rc = volume_observation_for_fd (fd, &observation, NULL);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_volume_observation_validate (&observation);
   if (rc == WYRELOG_E_OK)
     memcpy (out_uuid, observation.volume_uuid, 16);
   return rc;
 }
 
 static wyrelog_error_t
-file_id_for_fd (gint fd, guint64 *out_file_id)
+file_id_observation_for_fd (gint fd,
+    WylFactGraphDarwinFileIdObservation *out_observation)
 {
   struct attrlist attributes = {
     .bitmapcount = ATTR_BIT_MAP_COUNT,
@@ -304,8 +376,17 @@ file_id_for_fd (gint fd, guint64 *out_file_id)
     .returned_file_id = (buffer.returned.commonattr & ATTR_CMN_FILEID) != 0,
     .file_id = buffer.file_id,
   };
-  wyrelog_error_t rc =
-      wyl_fact_graph_darwin_file_id_observation_validate (&observation);
+  *out_observation = observation;
+  return WYRELOG_E_OK;
+}
+
+static wyrelog_error_t
+file_id_for_fd (gint fd, guint64 *out_file_id)
+{
+  WylFactGraphDarwinFileIdObservation observation = { 0 };
+  wyrelog_error_t rc = file_id_observation_for_fd (fd, &observation);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_file_id_observation_validate (&observation);
   if (rc == WYRELOG_E_OK)
     *out_file_id = observation.file_id;
   return rc;
@@ -372,5 +453,33 @@ wyl_fact_graph_darwin_evidence_compare (gint graph_directory_fd,
       && !wyl_fact_graph_darwin_evidence_equal (&decoded, &actual))
     rc = WYRELOG_E_POLICY;
   return rc;
+}
+
+wyrelog_error_t
+wyl_fact_graph_darwin_anchor_observe (gint graph_directory_fd,
+    WylFactGraphDarwinAnchorObservation *out_observation)
+{
+  if (out_observation != NULL)
+    memset (out_observation, 0, sizeof *out_observation);
+  if (graph_directory_fd < 0 || out_observation == NULL)
+    return WYRELOG_E_INVALID;
+  WylFactGraphDarwinAnchorObservation observation = { 0 };
+  guint32 mount_flags = 0;
+  struct stat directory = { 0 };
+  wyrelog_error_t rc = volume_observation_for_fd (graph_directory_fd,
+          &observation.volume, &mount_flags);
+  if (rc == WYRELOG_E_OK)
+    rc = file_id_observation_for_fd (graph_directory_fd,
+            &observation.graph_file_id);
+  if (rc == WYRELOG_E_OK && fstat (graph_directory_fd, &directory) != 0)
+    rc = WYRELOG_E_IO;
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  observation.graph_inode = (guint64) directory.st_ino;
+  observation.graph_device = (guint64) directory.st_dev;
+  observation.read_only = (mount_flags & MNT_RDONLY) != 0;
+  observation.snapshot = (mount_flags & MNT_SNAPSHOT) != 0;
+  *out_observation = observation;
+  return WYRELOG_E_OK;
 }
 #endif
