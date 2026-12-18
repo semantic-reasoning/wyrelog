@@ -592,7 +592,7 @@ def validate_repository(root: Path) -> list[str]:
   if sites != expected_sites:
     errors.append("direct termination inventory differs from "
         + SITES_MANIFEST)
-  if returns["source_count"] != 185 or returns["main_definitions"] != 192:
+  if returns["source_count"] != 186 or returns["main_definitions"] != 194:
     errors.append("main census changed; review and update the inventory")
   if (len(sites) != 79
       or sum(site["api"] == "_exit" for site in sites) != 55
