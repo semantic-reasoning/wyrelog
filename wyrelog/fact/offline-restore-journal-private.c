@@ -1464,6 +1464,46 @@ wyl_fact_offline_restore_journal_mark_tenant_selected_published
 }
 
 wyrelog_error_t
+wyl_fact_offline_restore_journal_graph_recorded_domain
+  (const WylFactOfflineRestoreJournalGraph *graph, guint64 *out_domain)
+{
+  if (out_domain != NULL)
+    *out_domain = 0;
+  if (graph == NULL || out_domain == NULL)
+    return WYRELOG_E_INVALID;
+  const WylFactArtifactInventoryIdentity *identities[] = {
+    &graph->expected_main_identity,
+    &graph->staged_main_identity,
+  };
+  guint64 domain = 0;
+  gboolean seen = FALSE;
+  for (gsize i = 0; i < G_N_ELEMENTS (identities); i++) {
+    if (identity_is_zero (identities[i]))
+      continue;
+    if (seen && identities[i]->domain != domain)
+      return WYRELOG_E_POLICY;
+    domain = identities[i]->domain;
+    seen = TRUE;
+  }
+  *out_domain = domain;
+  return WYRELOG_E_OK;
+}
+
+#ifdef __APPLE__
+/* #1303: a Darwin stage carries the graph's recorded device.  A zero device
+ * or one other than the main's is a live st_dev that bypassed the lens. */
+static gboolean
+darwin_identity_off_recorded_domain
+  (const WylFactOfflineRestoreJournalGraph *graph,
+    const WylFactArtifactInventoryIdentity *identity)
+{
+  return identity->domain == 0
+         || (!graph->expected_main_absent
+         && identity->domain != graph->expected_main_identity.domain);
+}
+#endif
+
+wyrelog_error_t
 wyl_fact_offline_restore_journal_bind_staged_identity
   (WylFactOfflineRestoreJournal *journal, const gchar *graph_id,
     const WylFactArtifactInventoryIdentity *identity)
@@ -1476,6 +1516,9 @@ wyl_fact_offline_restore_journal_bind_staged_identity
       || (!graph->expected_main_absent
       && identity_equal
         (identity, &graph->expected_main_identity))
+#ifdef __APPLE__
+      || darwin_identity_off_recorded_domain (graph, identity)
+#endif
       || !identity_is_zero (&graph->staged_main_identity)
       || graph->copied)
     return WYRELOG_E_POLICY;
@@ -1495,6 +1538,9 @@ wyl_fact_offline_restore_journal_admit_orphan_stage
       || !identity_is_valid (identity)
       || (!graph->expected_main_absent
       && identity_equal (identity, &graph->expected_main_identity))
+#ifdef __APPLE__
+      || darwin_identity_off_recorded_domain (graph, identity)
+#endif
       || !identity_is_zero (&graph->staged_main_identity)
       || graph->copied
       || graph->attempt != WYL_FACT_OFFLINE_RESTORE_ATTEMPT_NONE
