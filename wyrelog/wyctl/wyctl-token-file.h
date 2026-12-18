@@ -98,7 +98,9 @@ WyctlTokenFileStatus wyctl_token_file_write_pair_protected (
  * path of the temporary file, which the caller frees with g_free(). On
  * POSIX that is the temporary's name inside the symlink-resolved parent
  * directory; on Windows it is path, as the caller spelled it, followed by
- * ".tmp." and a random id. */
+ * ".tmp." and a random id. If the parent directory was renamed during the
+ * replace, the Windows leftover is in the renamed directory, not at that
+ * path (see wyctl_token_file_classify_windows_lookup_error). */
 WyctlTokenFileStatus wyctl_token_file_replace_protected (const gchar * path,
     const gchar * token, gsize token_len, gchar ** out_leftover);
 WyctlTokenFileStatus wyctl_token_file_remove_protected (const gchar * path);
@@ -212,6 +214,56 @@ WyctlTokenFileStatus wyctl_token_file_classify_stat (const struct stat *st,
  * WYCTL_TOKEN_FILE_WINDOWS_NOT_READONLY if the read-only bit is
  * unset, and WYCTL_TOKEN_FILE_OK otherwise. */
 WyctlTokenFileStatus wyctl_token_file_classify_windows_attrs (guint32 attrs);
+
+/* The operations that look a name up under the Windows parent anchor. */
+typedef enum
+{
+  /* wyctl_token_file_check_available: is the destination free? */
+  WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK,
+  /* wyctl_token_file_write_protected: create the destination, no replace. */
+  WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE,
+  /* wyctl_token_file_read: is there a token file to read? */
+  WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_READ,
+  /* The cleanup of a failed replace: is its temporary file gone? */
+  WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CLEANUP,
+} WyctlTokenFileWindowsLookup;
+
+/* Pure-function classifier for the Win32 error of a failed lookup under
+ * the parent anchor, so the operations above cannot drift apart (#1558).
+ * Like the attribute classifier it takes a plain guint32, so every
+ * platform runs its tests. ERROR is the GetLastError value of the failed
+ * call; the codes it distinguishes are stable across every Windows SDK:
+ *   ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3,
+ *   ERROR_ACCESS_DENIED  = 5, ERROR_FILE_EXISTS    = 80,
+ *   ERROR_ALREADY_EXISTS = 183.
+ *
+ * ERROR_FILE_NOT_FOUND means the anchored parent was reached and holds no
+ * such name: CHECK returns OK, READ returns NOT_FOUND and CLEANUP returns
+ * OK. For CLEANUP, OK means only that the name is gone. CREATE makes the
+ * name, so for it this is just another failure: IO.
+ *
+ * ERROR_PATH_NOT_FOUND means the path no longer reaches the parent the
+ * anchor opened: something at or above it moved after the anchor opened,
+ * and the code alone does not say what. Measured on NTFS for #1558, the
+ * anchor does not stop the parent itself from being renamed, or removed
+ * once empty, while the directory above it and the one above that could
+ * not be renamed. After a rename, whatever the parent held is still there
+ * under its new name. So CHECK and CREATE return UNSAFE_PARENT; READ
+ * returns IO, not NOT_FOUND, because the file may well exist; and CLEANUP
+ * returns INCOMPLETE_REMAINS, because the temporary file may survive in
+ * the renamed parent. Detection is best effort: if something new now
+ * stands at the parent's old name, the lookup reaches it instead and
+ * reports on that. On POSIX the equivalent cannot happen, because the
+ * lookup goes through the open directory; a parent that is missing
+ * before the lookup makes check_available return IO there.
+ *
+ * Any other error says nothing about the name. CHECK and CREATE return
+ * PERMISSION_DENIED for ERROR_ACCESS_DENIED and IO otherwise, and CREATE
+ * returns ALREADY_EXISTS for ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS;
+ * READ returns IO and CLEANUP returns INCOMPLETE_REMAINS. */
+WyctlTokenFileStatus
+wyctl_token_file_classify_windows_lookup_error (WyctlTokenFileWindowsLookup
+    lookup, guint32 error);
 
 /* Human-readable diagnostic string for a status code. The returned
  * string contains a single '%s' placeholder for the path (except

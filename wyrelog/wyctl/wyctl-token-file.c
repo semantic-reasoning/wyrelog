@@ -426,11 +426,17 @@ wyctl_token_file_windows_parent_anchor_clear (WyctlTokenFileWindowsParentAnchor
   anchor->child_path = NULL;
 }
 
-/* Open and pin the real parent directory, then construct the final path from
- * its handle-resolved canonical name.  Omitting FILE_SHARE_DELETE keeps the
- * pinned directory from being renamed or removed while its child is opened;
- * using the canonical path means an ancestor junction swap cannot redirect
- * the subsequent traversal. */
+/* Open the real parent directory, then construct the final path from its
+ * handle-resolved canonical name. The handle does not pin the parent: an
+ * open for FILE_READ_ATTRIBUTES alone takes no part in share-mode checks,
+ * so omitting FILE_SHARE_DELETE does not stop the parent being renamed,
+ * or removed once empty. Measured on NTFS for #1558, the directories
+ * above it could not be renamed meanwhile. A lookup through the canonical
+ * path after such a move fails with ERROR_PATH_NOT_FOUND if nothing stands
+ * at the old name (see wyctl_token_file_classify_windows_lookup_error);
+ * if a directory or junction was put there, the lookup reaches that
+ * instead, since FILE_FLAG_OPEN_REPARSE_POINT covers only a final
+ * component. #1626 tracks pinning the parent. */
 static gboolean
 wyctl_token_file_windows_parent_anchor_open (const gchar *path,
     WyctlTokenFileWindowsParentAnchor *anchor)
@@ -547,6 +553,48 @@ wyctl_token_file_open_resolved_parent (const gchar *parent)
 #endif
 
 WyctlTokenFileStatus
+wyctl_token_file_classify_windows_lookup_error (WyctlTokenFileWindowsLookup
+    lookup, guint32 error)
+{
+  /* Literal codes, so this builds and is tested on every platform; the
+   * Windows build checks them against <winerror.h> below. */
+  const guint32 file_not_found = 2u;
+  const guint32 path_not_found = 3u;
+  const guint32 access_denied = 5u;
+  const guint32 file_exists = 80u;
+  const guint32 already_exists = 183u;
+  switch (lookup) {
+    case WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK:
+    case WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE:
+      if (lookup == WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK
+          && error == file_not_found)
+        return WYCTL_TOKEN_FILE_OK;
+      if (lookup == WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE
+          && (error == file_exists || error == already_exists))
+        return WYCTL_TOKEN_FILE_ALREADY_EXISTS;
+      if (error == path_not_found)
+        return WYCTL_TOKEN_FILE_UNSAFE_PARENT;
+      return error == access_denied ? WYCTL_TOKEN_FILE_PERMISSION_DENIED
+                                    : WYCTL_TOKEN_FILE_IO;
+    case WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_READ:
+      return error == file_not_found ? WYCTL_TOKEN_FILE_NOT_FOUND
+                                     : WYCTL_TOKEN_FILE_IO;
+    case WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CLEANUP:
+      return error == file_not_found ? WYCTL_TOKEN_FILE_OK
+                                     : WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS;
+  }
+  return WYCTL_TOKEN_FILE_IO;
+}
+
+#ifdef G_OS_WIN32
+G_STATIC_ASSERT (ERROR_FILE_NOT_FOUND == 2);
+G_STATIC_ASSERT (ERROR_PATH_NOT_FOUND == 3);
+G_STATIC_ASSERT (ERROR_ACCESS_DENIED == 5);
+G_STATIC_ASSERT (ERROR_FILE_EXISTS == 80);
+G_STATIC_ASSERT (ERROR_ALREADY_EXISTS == 183);
+#endif
+
+WyctlTokenFileStatus
 wyctl_token_file_check_available (const gchar *path)
 {
   if (path == NULL || path[0] == '\0')
@@ -560,10 +608,8 @@ wyctl_token_file_check_available (const gchar *path)
   wyctl_token_file_windows_parent_anchor_clear (&anchor);
   if (attrs != INVALID_FILE_ATTRIBUTES)
     return WYCTL_TOKEN_FILE_ALREADY_EXISTS;
-  if (error == ERROR_FILE_NOT_FOUND)
-    return WYCTL_TOKEN_FILE_OK;
-  return error == ERROR_ACCESS_DENIED ? WYCTL_TOKEN_FILE_PERMISSION_DENIED
-                                     : WYCTL_TOKEN_FILE_IO;
+  return wyctl_token_file_classify_windows_lookup_error
+           (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK, error);
 #else
   g_autofree gchar *parent = g_path_get_dirname (path);
   g_autofree gchar *basename = g_path_get_basename (path);
@@ -627,10 +673,12 @@ wyctl_token_file_windows_discard_handle (HANDLE h,
 
 /* Remove a closed temporary file of a failed replace. It was created
  * read-only, so the attribute is cleared first. A name that is already gone
- * counts as removed. If another process holds it open with FILE_SHARE_DELETE,
- * DeleteFileW succeeds but only marks it for deletion: the name goes when the
- * last handle closes, and no new open can succeed meanwhile. Without that
- * share mode DeleteFileW fails and the name remains. */
+ * counts as removed; a path that no longer reaches the parent does not
+ * (see wyctl_token_file_classify_windows_lookup_error). If another process
+ * holds it open with FILE_SHARE_DELETE, DeleteFileW succeeds but only marks
+ * it for deletion: the name goes when the last handle closes, and no new
+ * open can succeed meanwhile. Without that share mode DeleteFileW fails and
+ * the name remains. */
 static WyctlTokenFileStatus
 wyctl_token_file_windows_discard_path (const wchar_t *tmp_path,
     WyctlTokenFileStatus failed)
@@ -639,7 +687,9 @@ wyctl_token_file_windows_discard_path (const wchar_t *tmp_path,
   gboolean deleted = DeleteFileW (tmp_path) != 0;
   /* Read before any other call can change it. */
   DWORD error = deleted ? ERROR_SUCCESS : GetLastError ();
-  gboolean name_gone = deleted || error == ERROR_FILE_NOT_FOUND;
+  gboolean name_gone = deleted
+      || wyctl_token_file_classify_windows_lookup_error
+        (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CLEANUP, error) == WYCTL_TOKEN_FILE_OK;
   return wyctl_token_file_cleanup_status (name_gone, failed);
 }
 
@@ -718,10 +768,8 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
   if (h == INVALID_HANDLE_VALUE) {
     DWORD error = GetLastError ();
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
-    if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
-      return WYCTL_TOKEN_FILE_ALREADY_EXISTS;
-    return error == ERROR_ACCESS_DENIED ? WYCTL_TOKEN_FILE_PERMISSION_DENIED
-                                        : WYCTL_TOKEN_FILE_IO;
+    return wyctl_token_file_classify_windows_lookup_error
+             (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE, error);
   }
   if (wyctl_token_file_windows_handle_is_reparse (h)) {
     WyctlTokenFileStatus status = wyctl_token_file_windows_discard_handle (h,
@@ -1389,9 +1437,8 @@ wyctl_token_file_read (const gchar *path, gchar **out_token)
   DWORD err = (h == INVALID_HANDLE_VALUE) ? GetLastError () : 0;
   if (h == INVALID_HANDLE_VALUE) {
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
-    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-      return WYCTL_TOKEN_FILE_NOT_FOUND;
-    return WYCTL_TOKEN_FILE_IO;
+    return wyctl_token_file_classify_windows_lookup_error
+             (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_READ, err);
   }
   BY_HANDLE_FILE_INFORMATION info;
   if (!GetFileInformationByHandle (h, &info)) {

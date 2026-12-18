@@ -301,6 +301,94 @@ test_windows_attrs_reject_reparse_point (void)
         (WYCTL_WIN_ATTR_REPARSE_POINT), ==, WYCTL_TOKEN_FILE_SYMLINK);
 }
 
+/* Win32 error codes a lookup under the parent anchor can fail with
+ * (#1558). The literals are stable across every Windows SDK. */
+#define WYCTL_WIN_ERROR_FILE_NOT_FOUND 2u
+#define WYCTL_WIN_ERROR_PATH_NOT_FOUND 3u
+#define WYCTL_WIN_ERROR_ACCESS_DENIED 5u
+#define WYCTL_WIN_ERROR_SHARING_VIOLATION 32u
+#define WYCTL_WIN_ERROR_FILE_EXISTS 80u
+#define WYCTL_WIN_ERROR_INVALID_NAME 123u
+#define WYCTL_WIN_ERROR_ALREADY_EXISTS 183u
+
+static WyctlTokenFileStatus
+classify_lookup (WyctlTokenFileWindowsLookup lookup, guint32 error)
+{
+  return wyctl_token_file_classify_windows_lookup_error (lookup, error);
+}
+
+/* FILE_NOT_FOUND: the anchored parent was reached and holds no such
+ * name, so the destination is free, a read finds nothing and a cleanup
+ * has nothing left to remove. A create makes the name, so for it the
+ * code is just another failure. */
+static void
+test_windows_lookup_file_not_found (void)
+{
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK,
+      WYCTL_WIN_ERROR_FILE_NOT_FOUND), ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_READ,
+      WYCTL_WIN_ERROR_FILE_NOT_FOUND), ==, WYCTL_TOKEN_FILE_NOT_FOUND);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CLEANUP,
+      WYCTL_WIN_ERROR_FILE_NOT_FOUND), ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE,
+      WYCTL_WIN_ERROR_FILE_NOT_FOUND), ==, WYCTL_TOKEN_FILE_IO);
+}
+
+/* PATH_NOT_FOUND: the path no longer reaches the anchored parent, which
+ * moved after the anchor opened, and whatever it held may survive under
+ * its new name. A check or a create reports an unsafe parent, a read
+ * fails instead of reporting a missing file, and a cleanup cannot claim
+ * its file is gone. */
+static void
+test_windows_lookup_path_not_found (void)
+{
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK,
+      WYCTL_WIN_ERROR_PATH_NOT_FOUND), ==, WYCTL_TOKEN_FILE_UNSAFE_PARENT);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE,
+      WYCTL_WIN_ERROR_PATH_NOT_FOUND), ==, WYCTL_TOKEN_FILE_UNSAFE_PARENT);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_READ,
+      WYCTL_WIN_ERROR_PATH_NOT_FOUND), ==, WYCTL_TOKEN_FILE_IO);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CLEANUP,
+      WYCTL_WIN_ERROR_PATH_NOT_FOUND), ==,
+      WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
+}
+
+/* A create that meets an existing name refuses to replace it. */
+static void
+test_windows_lookup_create_exists (void)
+{
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE,
+      WYCTL_WIN_ERROR_FILE_EXISTS), ==, WYCTL_TOKEN_FILE_ALREADY_EXISTS);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE,
+      WYCTL_WIN_ERROR_ALREADY_EXISTS), ==, WYCTL_TOKEN_FILE_ALREADY_EXISTS);
+}
+
+/* Any other failure says nothing about whether the name exists. */
+static void
+test_windows_lookup_other_errors (void)
+{
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK,
+      WYCTL_WIN_ERROR_ACCESS_DENIED), ==,
+      WYCTL_TOKEN_FILE_PERMISSION_DENIED);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CHECK,
+      WYCTL_WIN_ERROR_INVALID_NAME), ==, WYCTL_TOKEN_FILE_IO);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE,
+      WYCTL_WIN_ERROR_ACCESS_DENIED), ==,
+      WYCTL_TOKEN_FILE_PERMISSION_DENIED);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE,
+      WYCTL_WIN_ERROR_SHARING_VIOLATION), ==, WYCTL_TOKEN_FILE_IO);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_READ,
+      WYCTL_WIN_ERROR_ACCESS_DENIED), ==, WYCTL_TOKEN_FILE_IO);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_READ,
+      WYCTL_WIN_ERROR_SHARING_VIOLATION), ==, WYCTL_TOKEN_FILE_IO);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CLEANUP,
+      WYCTL_WIN_ERROR_ACCESS_DENIED), ==,
+      WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
+  g_assert_cmpint (classify_lookup (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CLEANUP,
+      WYCTL_WIN_ERROR_SHARING_VIOLATION), ==,
+      WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
+}
+
 static void
 test_status_message_table_has_no_token_placeholder (void)
 {
@@ -1496,6 +1584,14 @@ main (int argc, char **argv)
       test_windows_attrs_reject_not_readonly);
   g_test_add_func ("/wyctl/token-file/windows-attrs-reject-reparse-point",
       test_windows_attrs_reject_reparse_point);
+  g_test_add_func ("/wyctl/token-file/windows-lookup-file-not-found",
+      test_windows_lookup_file_not_found);
+  g_test_add_func ("/wyctl/token-file/windows-lookup-path-not-found",
+      test_windows_lookup_path_not_found);
+  g_test_add_func ("/wyctl/token-file/windows-lookup-create-exists",
+      test_windows_lookup_create_exists);
+  g_test_add_func ("/wyctl/token-file/windows-lookup-other-errors",
+      test_windows_lookup_other_errors);
   g_test_add_func ("/wyctl/token-file/protected-writer-no-replace",
       test_protected_writer_is_no_replace);
   g_test_add_func ("/wyctl/token-file/output-preflight",
