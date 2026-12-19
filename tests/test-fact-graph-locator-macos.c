@@ -3216,12 +3216,21 @@ remount_recorded (const WylFactArtifactInventoryIdentity *live,
   return recorded;
 }
 
+/* Field by field: the struct has padding, which a memory compare reads. */
+static void
+assert_lens_equal (const WylFactGraphDarwinDeviceLens *lens,
+    const WylFactGraphDarwinDeviceLens *expected)
+{
+  g_assert_cmpint (lens->active, ==, expected->active);
+  g_assert_cmpuint (lens->recorded, ==, expected->recorded);
+  g_assert_cmpuint (lens->live, ==, expected->live);
+}
+
 static void
 assert_lens_inactive (const WylFactGraphDirectory *graph)
 {
   const WylFactGraphDarwinDeviceLens zero = { 0 };
-  g_assert_cmpmem (&graph->darwin_lens, sizeof graph->darwin_lens, &zero,
-      sizeof zero);
+  assert_lens_equal (&graph->darwin_lens, &zero);
 }
 
 static WylFactGraphDarwinOperationEvidence
@@ -3294,7 +3303,11 @@ test_remount_anchor (void)
       operation_uuid, &f.evidence, recorded + 1), ==, WYRELOG_E_POLICY);
   g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
       operation_uuid, &f.evidence, live), ==, WYRELOG_E_POLICY);
-  g_assert_cmpmem (&f.graph.darwin_lens, sizeof lens, &lens, sizeof lens);
+  assert_lens_equal (&f.graph.darwin_lens, &lens);
+  /* No recorded device on an anchored directory changes nothing. */
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph, NULL,
+      NULL, 0), ==, WYRELOG_E_OK);
+  assert_lens_equal (&f.graph.darwin_lens, &lens);
 
   /* A directory anchored on its live device keeps an inactive lens and
    * refuses a later rebase. */
@@ -3558,6 +3571,63 @@ test_remount_replacement_and_shape (void)
   shape_fixture_clear (&s);
 }
 
+/* A pair opened before the anchor keeps an inactive lens and would mint
+ * its main live; the restore inventories refuse it until it is reopened. */
+static void
+test_remount_stale_pair (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-remount-stale-pair", operation_uuid);
+  WylFactRootWriterLease *lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (f.root, &lease), ==,
+      WYRELOG_E_OK);
+  WylFactGraphStage created = WYL_FACT_GRAPH_STAGE_INIT;
+  g_assert_cmpint (wyl_fact_graph_directory_restore_stage_create_exact
+        (&f.graph, witness_restore_uuid, &created), ==, WYRELOG_E_OK);
+  struct stat status;
+  g_assert_cmpint (fstat (created.fd, &status), ==, 0);
+  wyl_fact_graph_stage_clear (&created);
+  const WylFactArtifactInventoryIdentity live_stage = {
+    .domain = (guint64) status.st_dev, .object = (guint64) status.st_ino,
+  };
+  const guint64 device = remount_recorded_device (&f.graph);
+  WylFactArtifactInventoryIdentity stage = remount_recorded (&live_stage,
+          device);
+  WylFactArtifactInventoryIdentity main = remount_recorded (&f.old_main,
+          device);
+
+  WylFactGraphProvisionedPair *pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, device), ==, WYRELOG_E_OK);
+  WylFactArtifactInventoryIdentity minted = { 0 };
+  g_assert_cmpint (wyl_fact_graph_provisioned_pair_main_identity (pair,
+      &minted), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (minted.domain, ==, f.old_main.domain);
+  WylFactGraphRestoreInventory inventory = { 0 };
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f.resolver,
+      &f.graph, lease, pair, witness_restore_uuid, &stage, &main,
+      &inventory), ==, WYRELOG_E_POLICY);
+  WylFactGraphPreStageInventory pre_stage = { 0 };
+  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&f.resolver,
+      &f.graph, lease, pair, &minted, &pre_stage), ==, WYRELOG_E_POLICY);
+  wyl_fact_graph_provisioned_pair_free (pair);
+
+  /* Reopened after the anchor, the pair carries the lens. */
+  pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f.resolver,
+      &f.graph, lease, pair, witness_restore_uuid, &stage, &main,
+      &inventory), ==, WYRELOG_E_OK);
+  wyl_fact_graph_provisioned_pair_free (pair);
+  wyl_fact_root_writer_lease_release (lease);
+  witness_fixture_clear (&f);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3577,6 +3647,8 @@ main (int argc, char **argv)
   g_test_add_func (
     "/fact/macos-object-identity/remount/replacement-and-shape",
     test_remount_replacement_and_shape);
+  g_test_add_func ("/fact/macos-object-identity/remount/stale-pair",
+      test_remount_stale_pair);
   g_test_add_func ("/fact/macos-object-identity/stability-and-replacement",
       test_descriptor_stability_and_replacement);
   g_test_add_func ("/fact/macos-object-identity/direct-final-contract",

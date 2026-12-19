@@ -6,6 +6,9 @@
 #include "fact/graph-artifact-inventory-private.h"
 #include "fact/graph-artifact-main-transition-private.h"
 #include "wyrelog/error.h"
+#ifdef __APPLE__
+#include "fact/graph-locator-private.h"
+#endif
 
 G_BEGIN_DECLS
 
@@ -50,6 +53,24 @@ wyrelog_error_t wyl_fact_artifact_inventory_posix_capture_with_old_pair
     WylFactArtifactInventorySnapshot **out_snapshot,
     WylFactArtifactMainTransitionEntryEvidence
     out_entries[WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_COUNT]);
+#ifdef __APPLE__
+/* The capture above with entry and slot identities minted through LENS, the
+ * anchored graph directory's device lens: in recorded space after a remount
+ * (#1303), so they compare with the journal's.  A live entry on the
+ * recorded device aborts the capture with POLICY.  OLD_PAIR's witness is
+ * matched in live space, so an active LENS with an OLD_PAIR is INVALID.
+ * Directory and guard identities stay live. */
+wyrelog_error_t wyl_fact_artifact_inventory_posix_capture_with_old_pair_lens
+  (gint graph_fd, guint64 owner, gint guard_fd, const gchar *stage_name,
+    const gchar *rollback_name,
+    const WylFactArtifactInventoryPosixOldPair *old_pair,
+    const WylFactGraphDarwinDeviceLens *lens,
+    WylFactArtifactInventoryPosixRevalidate revalidate,
+    WylFactArtifactInventoryPosixBeforeEnd before_end, gpointer user_data,
+    WylFactArtifactInventorySnapshot **out_snapshot,
+    WylFactArtifactMainTransitionEntryEvidence
+    out_entries[WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_COUNT]);
+#endif
 #endif
 
 G_END_DECLS

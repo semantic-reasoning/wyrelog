@@ -235,6 +235,17 @@ wyl_fact_artifact_transition_posix_set_recovery_post_sync_hook_for_test
   transition_posix_recovery_post_sync_hook = hook;
   transition_posix_recovery_post_sync_data = user_data;
 }
+#ifdef __APPLE__
+
+static gint transition_posix_entry_lens_bypass;
+
+void
+wyl_fact_artifact_transition_posix_set_entry_lens_bypass_for_test
+  (gboolean bypass)
+{
+  g_atomic_int_set (&transition_posix_entry_lens_bypass, bypass ? 1 : 0);
+}
+#endif
 
 /*
  * A no-replace rename, owned by this backend, REPORTING ITS ERRNO RATHER THAN
@@ -287,13 +298,64 @@ transition_rename_no_replace (gint dirfd, const gchar *source,
 #endif
 }
 
-static WylFactArtifactInventoryIdentity
-identity_from_stat (const struct stat *st)
+/* The graph directory or the lock, minted as the capture minted it: on
+ * Apple through the directory's device lens, so in recorded space once the
+ * directory is anchored after a remount (#1303), because the model requires
+ * every entry on the directory's device.  FALSE when the lens refuses. */
+static gboolean
+identity_from_stat_container (const WylFactArtifactTransitionPosix *provider,
+    const struct stat *st, WylFactArtifactInventoryIdentity *out_identity)
 {
-  return (WylFactArtifactInventoryIdentity) {
-           .domain = (guint64) st->st_dev,
-           .object = (guint64) st->st_ino,
+  *out_identity = (WylFactArtifactInventoryIdentity) {
+    .domain = (guint64) st->st_dev,
+    .object = (guint64) st->st_ino,
   };
+#ifdef __APPLE__
+  return wyl_fact_graph_darwin_lens_to_recorded
+           (&provider->directory->darwin_lens, (guint64) st->st_dev,
+             &out_identity->domain) == WYRELOG_E_OK;
+#else
+  (void) provider;
+  return TRUE;
+#endif
+}
+
+/* An entry identity, minted as the container above.  The test seam mints it
+ * live instead, to exercise a domain-only miss. */
+static gboolean
+identity_from_stat_entry (const WylFactArtifactTransitionPosix *provider,
+    const struct stat *st, WylFactArtifactInventoryIdentity *out_identity)
+{
+#ifdef __APPLE__
+  if (g_atomic_int_get (&transition_posix_entry_lens_bypass)) {
+    *out_identity = (WylFactArtifactInventoryIdentity) {
+      .domain = (guint64) st->st_dev,
+      .object = (guint64) st->st_ino,
+    };
+    return TRUE;
+  }
+#endif
+  return identity_from_stat_container (provider, st, out_identity);
+}
+
+/* The effect of an entry whose identity is not the authorized one.  On an
+ * anchored Darwin directory a miss on the same inode is a device-lens fault
+ * rather than a different file, so the effect is UNKNOWN, which every caller
+ * maps to BUSY without a journal write, never NOT_APPLIED (#1303). */
+static WylFactArtifactMainTransitionEffect
+execute_identity_miss_effect (const WylFactArtifactTransitionPosix *provider,
+    const struct stat *st, const WylFactArtifactInventoryIdentity *expected)
+{
+#ifdef __APPLE__
+  if (provider->directory->darwin_lens.active
+      && (guint64) st->st_ino == expected->object)
+    return WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
+#else
+  (void) provider;
+  (void) st;
+  (void) expected;
+#endif
+  return WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_NOT_APPLIED;
 }
 
 /* ------------------------------------------------------------------ */
@@ -691,10 +753,18 @@ capture_internal
     close (guard_fd);
     return WYRELOG_E_POLICY;
   }
+#ifdef __APPLE__
+  status = wyl_fact_artifact_inventory_posix_capture_with_old_pair_lens
+        (provider->graph_fd, geteuid (), guard_fd, provider->names.stage,
+          provider->names.rollback, old_pair,
+          &provider->directory->darwin_lens, inventory_provider_revalidate,
+          inventory_provider_before_end, provider, &snapshot, entries);
+#else
   status = wyl_fact_artifact_inventory_posix_capture_with_old_pair
         (provider->graph_fd, geteuid (), guard_fd, provider->names.stage,
           provider->names.rollback, old_pair, inventory_provider_revalidate,
           inventory_provider_before_end, provider, &snapshot, entries);
+#endif
   close (guard_fd);
   if (status != WYRELOG_E_OK) {
     g_clear_pointer (&snapshot, wyl_fact_artifact_inventory_snapshot_free);
@@ -959,16 +1029,23 @@ execute_open_expected (const WylFactArtifactTransitionPosix *provider,
     *out_effect = WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
     return FALSE;
   }
-  WylFactArtifactInventoryIdentity identity = identity_from_stat (&st);
+  WylFactArtifactInventoryIdentity identity = { 0 };
+  gboolean same_identity = identity_from_stat_entry (provider, &st, &identity)
+      && wyl_fact_artifact_inventory_identity_equal (&identity,
+          &expected->identity);
+  if (!same_identity) {
+    close (fd);
+    *out_effect = execute_identity_miss_effect (provider, &st,
+            &expected->identity);
+    return FALSE;
+  }
   if (!expected->present || expected->reparse
       || expected->link_count != expected_links
       || expected->owner_state
       != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OWNER_CONFORMING
       || !S_ISREG (st.st_mode) || st.st_uid != geteuid ()
       || (st.st_mode & 07777) != 0600
-      || (guint) st.st_nlink != expected_links
-      || !wyl_fact_artifact_inventory_identity_equal (&identity,
-      &expected->identity)) {
+      || (guint) st.st_nlink != expected_links) {
     close (fd);
     *out_effect = WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_NOT_APPLIED;
     return FALSE;
@@ -1002,12 +1079,17 @@ execute_name_still_expected (const WylFactArtifactTransitionPosix *provider,
       : WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
     return FALSE;
   }
-  WylFactArtifactInventoryIdentity identity = identity_from_stat (&st);
-  if (!S_ISREG (st.st_mode) || st.st_uid != geteuid ()
-      || (st.st_mode & 07777) != 0600
-      || (guint) st.st_nlink != expected_links
+  WylFactArtifactInventoryIdentity identity = { 0 };
+  if (!identity_from_stat_entry (provider, &st, &identity)
       || !wyl_fact_artifact_inventory_identity_equal (&identity,
       &expected->identity)) {
+    *out_effect = execute_identity_miss_effect (provider, &st,
+            &expected->identity);
+    return FALSE;
+  }
+  if (!S_ISREG (st.st_mode) || st.st_uid != geteuid ()
+      || (st.st_mode & 07777) != 0600
+      || (guint) st.st_nlink != expected_links) {
     *out_effect = WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_NOT_APPLIED;
     return FALSE;
   }
@@ -1022,9 +1104,10 @@ execute_verify_authorization
   struct stat directory = { 0 };
   if (fstat (provider->graph_fd, &directory) != 0)
     return WYRELOG_E_IO;
-  WylFactArtifactInventoryIdentity directory_identity
-    = identity_from_stat (&directory);
-  if (!wyl_fact_artifact_inventory_identity_equal (&directory_identity,
+  WylFactArtifactInventoryIdentity directory_identity = { 0 };
+  if (!identity_from_stat_container (provider, &directory,
+      &directory_identity)
+      || !wyl_fact_artifact_inventory_identity_equal (&directory_identity,
       &authorized->directory_identity))
     return WYRELOG_E_POLICY;
 
@@ -1032,8 +1115,9 @@ execute_verify_authorization
   if (fstatat (provider->graph_fd, WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME,
       &lock, AT_SYMLINK_NOFOLLOW) != 0)
     return WYRELOG_E_IO;
-  WylFactArtifactInventoryIdentity lease_identity = identity_from_stat (&lock);
-  if (!wyl_fact_artifact_inventory_identity_equal (&lease_identity,
+  WylFactArtifactInventoryIdentity lease_identity = { 0 };
+  if (!identity_from_stat_container (provider, &lock, &lease_identity)
+      || !wyl_fact_artifact_inventory_identity_equal (&lease_identity,
       &authorized->lease_identity))
     return WYRELOG_E_POLICY;
   return WYRELOG_E_OK;

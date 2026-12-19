@@ -283,10 +283,11 @@ wyrelog_error_t wyl_fact_graph_directory_secure_file_mode
  * for this graph, to its live device.  A rebase activates the directory's
  * lens; read-only and snapshot mounts refuse.  RECORDED_DEVICE 0 means the
  * journal recorded no identity for this graph: nothing is anchored and
- * OPERATION_UUID and EVIDENCE may be NULL.  Anchoring again with the same
- * device is OK; another device is POLICY.  Call after the directory open
- * and before any pair, witness, provider or reader open, whose clones copy
- * the lens. */
+ * OPERATION_UUID and EVIDENCE may be NULL, and that holds on an already
+ * anchored directory too, which keeps its lens.  Anchoring again with the
+ * same device is OK; another device is POLICY.  Call after the directory
+ * open and before any pair, witness, provider or reader open, whose clones
+ * copy the lens; a restore inventory refuses a pair whose lens differs. */
 wyrelog_error_t wyl_fact_graph_directory_darwin_anchor
   (WylFactGraphDirectory * directory, const gchar * operation_uuid,
     const WylFactGraphDarwinOperationEvidence * evidence,

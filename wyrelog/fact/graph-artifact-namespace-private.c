@@ -5466,8 +5466,23 @@ inventory_hash_temp_root (gint root_fd, guint64 *hash)
   return ok;
 }
 
+/* An identity in the space the journal binds: through LENS, recorded on an
+ * anchored Darwin directory (#1303 remount); live under a NULL or inactive
+ * lens, which is every caller off Apple.  Entries, slots, the directory and
+ * the guard share that one space, because the model requires every entry on
+ * the directory's device; the fingerprint stays live. */
+static wyrelog_error_t
+inventory_identity_for_stat (const WylFactGraphDarwinDeviceLens *lens,
+    const struct stat *statbuf, WylFactArtifactInventoryIdentity *out_identity)
+{
+  out_identity->object = (guint64) statbuf->st_ino;
+  return wyl_fact_graph_darwin_lens_to_recorded (lens,
+             (guint64) statbuf->st_dev, &out_identity->domain);
+}
+
 static gboolean
 inventory_observation_for_directory (gint graph_fd, gint guard_fd,
+    const WylFactGraphDarwinDeviceLens *lens,
     WylFactArtifactInventoryObservation *observation)
 {
   struct stat directory = { 0 };
@@ -5479,14 +5494,15 @@ inventory_observation_for_directory (gint graph_fd, gint guard_fd,
     observation->entry_fingerprint = 0;
     return FALSE;
   }
-  observation->directory_identity = (WylFactArtifactInventoryIdentity) {
-    .domain = (guint64) directory.st_dev,
-    .object = (guint64) directory.st_ino,
-  };
-  observation->guard_identity = (WylFactArtifactInventoryIdentity) {
-    .domain = (guint64) lock.st_dev,
-    .object = (guint64) lock.st_ino,
-  };
+  observation->directory_identity = (WylFactArtifactInventoryIdentity) { 0 };
+  observation->guard_identity = (WylFactArtifactInventoryIdentity) { 0 };
+  if (inventory_identity_for_stat (lens, &directory,
+      &observation->directory_identity) != WYRELOG_E_OK
+      || inventory_identity_for_stat (lens, &lock,
+      &observation->guard_identity) != WYRELOG_E_OK) {
+    observation->entry_fingerprint = 0;
+    return FALSE;
+  }
   fingerprint = inventory_hash_mix (fingerprint, (guint64) directory.st_mtime);
   gint scan_fd = openat (graph_fd, ".",
           O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -5610,7 +5626,8 @@ inventory_scan_temp_root (WylFactArtifactInventorySnapshot *snapshot,
 
 static wyrelog_error_t
 inventory_capture_named_entry (gint graph_fd, guint64 owner,
-    const gchar *name, WylFactArtifactMainTransitionEntryEvidence *out_entry)
+    const WylFactGraphDarwinDeviceLens *lens, const gchar *name,
+    WylFactArtifactMainTransitionEntryEvidence *out_entry)
 {
   struct stat statbuf = { 0 };
   if (out_entry != NULL)
@@ -5622,10 +5639,10 @@ inventory_capture_named_entry (gint graph_fd, guint64 owner,
   out_entry->present = TRUE;
   out_entry->link_count = (guint) statbuf.st_nlink;
   out_entry->reparse = S_ISLNK (statbuf.st_mode);
-  if (!out_entry->reparse) {
-    out_entry->identity.domain = (guint64) statbuf.st_dev;
-    out_entry->identity.object = (guint64) statbuf.st_ino;
-  }
+  if (!out_entry->reparse
+      && inventory_identity_for_stat (lens, &statbuf, &out_entry->identity)
+      != WYRELOG_E_OK)
+    return WYRELOG_E_POLICY;
   out_entry->owner_state = !S_ISREG (statbuf.st_mode)
       ? WYL_FACT_ARTIFACT_MAIN_TRANSITION_OWNER_UNKNOWN
       : (guint64) statbuf.st_uid != owner
@@ -5636,11 +5653,12 @@ inventory_capture_named_entry (gint graph_fd, guint64 owner,
   return WYRELOG_E_OK;
 }
 
-wyrelog_error_t
-wyl_fact_artifact_inventory_posix_capture_with_old_pair
+static wyrelog_error_t
+inventory_posix_capture
   (gint graph_fd, guint64 owner, gint guard_fd, const gchar *stage_name,
     const gchar *rollback_name,
     const WylFactArtifactInventoryPosixOldPair *old_pair,
+    const WylFactGraphDarwinDeviceLens *lens,
     WylFactArtifactInventoryPosixRevalidate revalidate,
     WylFactArtifactInventoryPosixBeforeEnd before_end, gpointer user_data,
     WylFactArtifactInventorySnapshot **out_snapshot,
@@ -5665,7 +5683,8 @@ wyl_fact_artifact_inventory_posix_capture_with_old_pair
       || old_pair->identity.domain == 0 || old_pair->identity.object == 0
       || old_pair->identity.object_width != 0
       || !wyl_fact_artifact_inventory_identity_equal
-        (&old_pair->identity, &old_pair->identity))))
+        (&old_pair->identity, &old_pair->identity)
+      || (lens != NULL && lens->active))))
     return WYRELOG_E_INVALID;
   snapshot = wyl_fact_artifact_inventory_snapshot_new (256);
   if (snapshot == NULL)
@@ -5673,7 +5692,7 @@ wyl_fact_artifact_inventory_posix_capture_with_old_pair
   if (revalidate != NULL)
     result = revalidate (user_data);
   if (result == WYRELOG_E_OK
-      && !inventory_observation_for_directory (graph_fd, guard_fd,
+      && !inventory_observation_for_directory (graph_fd, guard_fd, lens,
       &observation))
     result = WYRELOG_E_POLICY;
   if (result == WYRELOG_E_OK)
@@ -5725,22 +5744,27 @@ wyl_fact_artifact_inventory_posix_capture_with_old_pair
         allocation_supported = TRUE;
       }
     }
-    identity.domain = (guint64) statbuf.st_dev;
-    identity.object = (guint64) statbuf.st_ino;
+    if (inventory_identity_for_stat (lens, &statbuf, &identity)
+        != WYRELOG_E_OK) {
+      result = WYRELOG_E_POLICY;
+      break;
+    }
     result = wyl_fact_artifact_inventory_snapshot_set_slot (snapshot, slot,
             &identity, TRUE, logical, allocation_supported, allocated);
     slot_seen[slot] = TRUE;
     if (result == WYRELOG_E_OK && out_entries != NULL
         && slot == WYL_FACT_ARTIFACT_INVENTORY_MAIN)
-      result = inventory_capture_named_entry (graph_fd, owner, name,
+      result = inventory_capture_named_entry (graph_fd, owner, lens, name,
               &out_entries[WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_MAIN]);
   }
   if (result == WYRELOG_E_OK && out_entries != NULL && stage_name != NULL)
-    result = inventory_capture_named_entry (graph_fd, owner, stage_name,
+    result = inventory_capture_named_entry (graph_fd, owner, lens,
+            stage_name,
             &out_entries[WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_STAGE]);
   if (result == WYRELOG_E_OK && out_entries != NULL
       && rollback_name != NULL)
-    result = inventory_capture_named_entry (graph_fd, owner, rollback_name,
+    result = inventory_capture_named_entry (graph_fd, owner, lens,
+            rollback_name,
             &out_entries[WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_ROLLBACK]);
   if (result == WYRELOG_E_OK) {
     guint64 temporary_logical = 0, temporary_allocated = 0;
@@ -5864,7 +5888,8 @@ wyl_fact_artifact_inventory_posix_capture_with_old_pair
     if (revalidate != NULL)
       result = revalidate (user_data);
     if (result == WYRELOG_E_OK
-        && !inventory_observation_for_directory (graph_fd, guard_fd, &end))
+        && !inventory_observation_for_directory (graph_fd, guard_fd, lens,
+        &end))
       result = WYRELOG_E_POLICY;
     if (result == WYRELOG_E_OK
         && namespace_fault_take
@@ -5896,6 +5921,41 @@ wyl_fact_artifact_inventory_posix_capture_with_old_pair
 }
 
 wyrelog_error_t
+wyl_fact_artifact_inventory_posix_capture_with_old_pair
+  (gint graph_fd, guint64 owner, gint guard_fd, const gchar *stage_name,
+    const gchar *rollback_name,
+    const WylFactArtifactInventoryPosixOldPair *old_pair,
+    WylFactArtifactInventoryPosixRevalidate revalidate,
+    WylFactArtifactInventoryPosixBeforeEnd before_end, gpointer user_data,
+    WylFactArtifactInventorySnapshot **out_snapshot,
+    WylFactArtifactMainTransitionEntryEvidence out_entries
+    [WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_COUNT])
+{
+  return inventory_posix_capture (graph_fd, owner, guard_fd, stage_name,
+             rollback_name, old_pair, NULL, revalidate, before_end,
+             user_data, out_snapshot, out_entries);
+}
+#ifdef __APPLE__
+
+wyrelog_error_t
+wyl_fact_artifact_inventory_posix_capture_with_old_pair_lens
+  (gint graph_fd, guint64 owner, gint guard_fd, const gchar *stage_name,
+    const gchar *rollback_name,
+    const WylFactArtifactInventoryPosixOldPair *old_pair,
+    const WylFactGraphDarwinDeviceLens *lens,
+    WylFactArtifactInventoryPosixRevalidate revalidate,
+    WylFactArtifactInventoryPosixBeforeEnd before_end, gpointer user_data,
+    WylFactArtifactInventorySnapshot **out_snapshot,
+    WylFactArtifactMainTransitionEntryEvidence out_entries
+    [WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_COUNT])
+{
+  return inventory_posix_capture (graph_fd, owner, guard_fd, stage_name,
+             rollback_name, old_pair, lens, revalidate, before_end,
+             user_data, out_snapshot, out_entries);
+}
+#endif
+
+wyrelog_error_t
 wyl_fact_artifact_inventory_posix_capture
   (gint graph_fd, guint64 owner, gint guard_fd, const gchar *stage_name,
     const gchar *rollback_name,
@@ -5905,9 +5965,9 @@ wyl_fact_artifact_inventory_posix_capture
     WylFactArtifactMainTransitionEntryEvidence out_entries
     [WYL_FACT_ARTIFACT_MAIN_TRANSITION_SLOT_COUNT])
 {
-  return wyl_fact_artifact_inventory_posix_capture_with_old_pair (graph_fd,
-             owner, guard_fd, stage_name, rollback_name, NULL, revalidate,
-             before_end, user_data, out_snapshot, out_entries);
+  return inventory_posix_capture (graph_fd, owner, guard_fd, stage_name,
+             rollback_name, NULL, NULL, revalidate, before_end, user_data,
+             out_snapshot, out_entries);
 }
 
 static wyrelog_error_t

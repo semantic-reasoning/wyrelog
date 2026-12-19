@@ -1269,6 +1269,17 @@ restore_inventory_authority (WylFactGraphResolver *resolver,
       || pair->expected_device != main->domain
       || pair->expected_inode != main->object)
     return WYRELOG_E_POLICY;
+#ifdef __APPLE__
+  /* #1303: a pair opened before the anchor keeps an inactive lens, so its
+   * main identity would be minted live rather than recorded. */
+  if (pair->directory.darwin_anchored_device
+      != directory->darwin_anchored_device
+      || pair->directory.darwin_lens.active != directory->darwin_lens.active
+      || pair->directory.darwin_lens.recorded
+      != directory->darwin_lens.recorded
+      || pair->directory.darwin_lens.live != directory->darwin_lens.live)
+    return WYRELOG_E_POLICY;
+#endif
   return wyl_fact_graph_provisioned_pair_revalidate (pair);
 }
 

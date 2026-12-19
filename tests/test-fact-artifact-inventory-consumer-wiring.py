@@ -50,7 +50,7 @@ EXPECTED_POSIX_OPENAT_PROFILE_SHA256 = (
     "8784fa854e9d9a16a61961693c244e3538d6e06a14038018e0098f35b385208d"
 )
 EXPECTED_POSIX_DIRECTIVE_PROFILE_SHA256 = (
-    "cd2142b6b47c0fe29c2aa4089e40cce8b130ac83cd62ec0d9982bd98900ca86f"
+    "e5dfb2febafdf599b77b8add63fff1b4709c0334ee617206be8f70a889affeec"
 )
 EXPECTED_POSIX_SYSCALL_PROFILE_SHA256 = (
     "dd48522fa6ad547569db5958756489866cf22f2e2f61e9693c511b42e68833cd"
@@ -58,25 +58,25 @@ EXPECTED_POSIX_SYSCALL_PROFILE_SHA256 = (
 # #1512 checks exact exclusive leases; #1550 scopes errno to each readdir.
 # Open/syscall and preprocessing/header profiles retain their identities.
 EXPECTED_POSIX_CALL_PROFILE_SHA256 = (
-    "fadaff01f5b2c34980bb00543255cc8cbf21c7ec759765736a1d4898ba571e8c"
+    "55d15ef467eb3d8490ce757e5b7c28e02914e91604864f3597978384d829dd6c"
 )
 EXPECTED_POSIX_SEMANTIC_TOKEN_PROFILE_SHA256 = (
-    "e03caa779b1b88c5495277eff95fd863d14f64ecfe1aa96a93419edcdb2de252"
+    "06dd3b20c6aef84d7c7a536e232ef812be2c330f61dff9fb6e0defd4c2ec4192"
 )
 BASELINE_POSIX_COMMENTLESS_SHA256 = (
-    "52742b63fbdb778655424edc5b1dcf8e203ebc967e9fbe76be864103a43231d1"
+    "924e8b4cdda4c9cdca990a1827d0697da03409b1a438d08863da1dbf189f50a3"
 )
 EXPECTED_POSIX_LOCK_HEADER_CLOSURE_DIRECTIVE_COUNTS = (
-    13, 7, 10, 8, 2, 3, 4, 45, 6, 5, 3,
+    13, 12, 10, 8, 2, 3, 4, 45, 6, 5, 3,
 )
 EXPECTED_POSIX_LOCK_HEADER_CLOSURE_DIRECTIVE_PROFILE_SHA256 = (
-    "19ff30be36b3784fb32942de748304633ddd1fc460df892511cc31462d4d1059"
+    "fa525926e516d340736c958d916d3fc4b694bf9635c872df12e3cfc8b51d5e34"
 )
 EXPECTED_POSIX_LOCK_HEADER_CLOSURE_SEMANTIC_TOKEN_COUNTS = (
-    1329, 130, 65, 98, 109, 474, 532, 2039, 120, 315, 525,
+    1329, 183, 65, 98, 109, 474, 532, 2039, 120, 315, 525,
 )
 EXPECTED_POSIX_LOCK_HEADER_CLOSURE_SEMANTIC_TOKEN_PROFILE_SHA256 = (
-    "3e9902e8e0c708744e0a330899c96dc8c02a384ec32ab65072be11df6a882e11"
+    "d07c9a90311784bf3ff936511060456b816d9ba508e061ea3b35df6f68301fc2"
 )
 POSIX_CALL_CALLEE_PATTERN = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\("
@@ -724,13 +724,13 @@ def validate_artifact_lock_access_mode(inputs: dict[str, str]) -> None:
             "", commentless_source
         )
         semantic_tokens = c_tokens(strip_c_literals(semantic_source))
-        artifact_lock_require(len(semantic_tokens) == 31833)
+        artifact_lock_require(len(semantic_tokens) == 32090)
         artifact_lock_require(
             hashlib.sha256(repr(semantic_tokens).encode("utf-8")).hexdigest()
             == EXPECTED_POSIX_SEMANTIC_TOKEN_PROFILE_SHA256
         )
         call_profile = c_named_call_profile(commentless_source)
-        artifact_lock_require(call_profile is not None and len(call_profile) == 2146)
+        artifact_lock_require(call_profile is not None and len(call_profile) == 2158)
         assert call_profile is not None
         artifact_lock_require(
             hashlib.sha256(repr(call_profile).encode("utf-8")).hexdigest()

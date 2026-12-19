@@ -61,6 +61,7 @@ tests/test-fact-artifact-namespace-windows.c
 tests/test-fact-artifact-namespace.c
 tests/test-fact-artifact-transition-driver.c
 tests/test-fact-artifact-transition-names.c
+tests/test-fact-artifact-transition-posix-lens.c
 tests/test-fact-artifact-transition-posix.c
 tests/test-fact-artifact-transition-windows.c
 tests/test-fact-compound.c
