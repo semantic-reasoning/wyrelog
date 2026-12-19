@@ -509,8 +509,20 @@ wyl_fact_offline_restore_stage_finalize (WylFactOfflineRestoreStage *stage,
     rc = WYRELOG_E_POLICY;
   if (rc == WYRELOG_E_OK)
     rc = authority_revalidate (stage);
+#ifdef __APPLE__
+  /* The journal binds this identity, so on an anchored directory it carries
+   * the recorded device rather than the live one (#1303 remount). */
+  guint64 recorded_device = 0;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_darwin_lens_to_recorded
+          (&stage->directory->darwin_lens, stage->native_stage.device,
+            &recorded_device);
+#endif
   if (rc == WYRELOG_E_OK) {
     stage_identity (&stage->native_stage, out_identity);
+#ifdef __APPLE__
+    out_identity->domain = recorded_device;
+#endif
     *out_bytes_written = stage->bytes_written;
     /* Finalization retains the operation-named orphan on disk. Close only the
      * held descriptor; the generic clear primitive never unlinks it. */

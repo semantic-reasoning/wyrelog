@@ -376,5 +376,13 @@ gboolean wyl_fact_artifact_transition_posix_test_fault_was_consumed
 
 void wyl_fact_artifact_transition_posix_set_test_post_open_hook
   (WylFactArtifactTransitionPosixTestPostOpenHook hook, gpointer user_data);
+#ifdef __APPLE__
+/* While set, execute mints entry identities from the live st_dev instead of
+ * through the directory's device lens, so a domain-only mismatch against
+ * the authorized observation can be exercised (#1303 remount).  The caller
+ * clears it after use. */
+void wyl_fact_artifact_transition_posix_set_entry_lens_bypass_for_test
+  (gboolean bypass);
+#endif
 
 G_END_DECLS

@@ -220,7 +220,7 @@ POSIX_AUTHORITY_CALLER_BODY_SHA256 = {
     "wyl_fact_artifact_transition_posix_open":
         "b05beb11af8ccf5f1806992f5974318d91e2ce543bfce2e491e0152943b2febd",
     "capture_internal":
-        "67bd0e840624176d6500924222e770ec8ab7271f63c4c30bdab5b4ffc74fd631",
+        "45a533eac34807e427af0a81187112e2bc697e18522b6bf796d9be46c99874f1",
     "wyl_fact_artifact_transition_posix_execute":
         "ae40b09dbc6196789a6df1a2f8457a87ba5c88dfc120e995b43bfc428415705e",
 }

@@ -298,6 +298,26 @@ test('darwin-restore-bind-wiring-self', python3,
   env : python_strict_encoding_env,
   timeout : 300,
 )
+# #1303 remount: identities minted and compared through the device lens.
+darwin_device_lens_wiring_checker = files(
+  'test-darwin-device-lens-wiring.py',
+)
+test('darwin-device-lens-wiring', python3,
+  args : [
+    darwin_device_lens_wiring_checker,
+    meson.project_source_root(),
+  ],
+  env : python_strict_encoding_env,
+  timeout : 120,
+)
+test('darwin-device-lens-wiring-self', python3,
+  args : [
+    darwin_device_lens_wiring_checker,
+    '--self-test',
+  ],
+  env : python_strict_encoding_env,
+  timeout : 120,
+)
 
 posix_errno_capability_pair_checker = files(
   'test-posix-errno-capability-pair.py',
@@ -2624,6 +2644,20 @@ if host_machine.system() != 'windows'
     args : ['--tap'],
     protocol : 'tap',
   )
+endif
+
+# The lens needs an anchored Darwin graph directory (#1303 remount).
+if host_machine.system() == 'darwin'
+  test_fact_artifact_transition_posix_lens = executable(
+    'test-fact-artifact-transition-posix-lens',
+    'test-fact-artifact-transition-posix-lens.c',
+    'fact-test-support.c',
+    include_directories : include_directories('../wyrelog'),
+    c_args : fact_test_support_c_args,
+    dependencies : [wyrelog_dep] + fact_test_support_deps,
+  )
+  test('fact-artifact-transition-posix-lens',
+    test_fact_artifact_transition_posix_lens)
 endif
 
 if host_machine.system() == 'windows'
