@@ -267,6 +267,86 @@ test_denied_listing_is_permission_denied (void)
   g_assert_true (RemoveDirectoryW (wroot));
 }
 
+/* Return the owner of PATH; free with LocalFree. */
+static PSECURITY_DESCRIPTOR
+owner_of (const gchar *path, PSID *out_owner)
+{
+  g_autofree wchar_t *w = wide (path);
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  g_assert_cmpuint (GetNamedSecurityInfoW (w, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION, out_owner, NULL, NULL, NULL, &descriptor),
+      ==, ERROR_SUCCESS);
+  return descriptor;
+}
+
+/* An administrator whose token is elevated with UAC off, like the CI
+ * runner's, has BUILTIN\Administrators as its default owner. The files
+ * the protected writers create must still be owned by the user, or
+ * lock_refresh refuses the lock it just made. Force that default owner on
+ * this process's token when the token allows it; skip otherwise. */
+static void
+test_files_owned_by_user_under_admin_default_owner (void)
+{
+  HANDLE token = NULL;
+  g_assert_true (OpenProcessToken (GetCurrentProcess (),
+      TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &token));
+  DWORD needed = 0;
+  (void) GetTokenInformation (token, TokenUser, NULL, 0, &needed);
+  g_autofree TOKEN_USER *user = g_malloc0 (needed);
+  g_assert_true (GetTokenInformation (token, TokenUser, user, needed,
+      &needed));
+  (void) GetTokenInformation (token, TokenOwner, NULL, 0, &needed);
+  g_autofree TOKEN_OWNER *saved = g_malloc0 (needed);
+  g_assert_true (GetTokenInformation (token, TokenOwner, saved, needed,
+      &needed));
+
+  BYTE admins[SECURITY_MAX_SID_SIZE];
+  DWORD admins_size = sizeof admins;
+  g_assert_true (CreateWellKnownSid (WinBuiltinAdministratorsSid, NULL,
+      admins, &admins_size));
+  TOKEN_OWNER forced = { (PSID) admins };
+  if (!SetTokenInformation (token, TokenOwner, &forced, sizeof forced)) {
+    g_assert_cmpuint (GetLastError (), ==, ERROR_INVALID_OWNER);
+    CloseHandle (token);
+    g_test_skip ("this token cannot make Administrators its owner");
+    return;
+  }
+
+  g_autofree gchar *root = make_long_tmp_dir ();
+  g_autofree gchar *access = g_build_filename (root, "access", NULL);
+  g_autofree gchar *refresh = g_build_filename (root, "refresh", NULL);
+  g_autofree gchar *lock_path = g_strconcat (refresh, ".lock", NULL);
+  WyctlTokenFileStatus written = wyctl_token_file_write_protected (access,
+          "one", 3);
+  gchar *leftover = NULL;
+  WyctlTokenFileStatus replaced = wyctl_token_file_replace_protected (access,
+          "two", 3, &leftover);
+  WyctlTokenFileLock *lock = NULL;
+  WyctlTokenFileStatus locked = wyctl_token_file_lock_refresh (refresh,
+          &lock);
+  if (lock != NULL)
+    wyctl_token_file_unlock_refresh (lock);
+  g_assert_true (SetTokenInformation (token, TokenOwner, saved, needed));
+  CloseHandle (token);
+
+  g_assert_cmpint (written, ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpint (replaced, ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_null (leftover);
+  g_assert_cmpint (locked, ==, WYCTL_TOKEN_FILE_OK);
+  PSID owner = NULL;
+  PSECURITY_DESCRIPTOR held = owner_of (access, &owner);
+  g_assert_true (EqualSid (owner, user->User.Sid));
+  LocalFree (held);
+  held = owner_of (lock_path, &owner);
+  g_assert_true (EqualSid (owner, user->User.Sid));
+  LocalFree (held);
+
+  remove_file (access);
+  remove_file (lock_path);
+  g_autofree wchar_t *wroot = wide (root);
+  g_assert_true (RemoveDirectoryW (wroot));
+}
+
 int
 main (int argc, char **argv)
 {
@@ -277,6 +357,8 @@ main (int argc, char **argv)
       test_operations_under_pinning_anchor);
   g_test_add_func ("/wyctl/token-file/windows/denied-listing",
       test_denied_listing_is_permission_denied);
+  g_test_add_func ("/wyctl/token-file/windows/admin-default-owner",
+      test_files_owned_by_user_under_admin_default_owner);
   return wyl_test_normalize_exit_status (g_test_run ());
 }
 

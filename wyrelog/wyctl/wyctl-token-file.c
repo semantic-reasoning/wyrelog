@@ -261,6 +261,54 @@ wyctl_token_file_windows_handle_is_reparse (HANDLE handle)
   return (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
+/* A descriptor for a new token-directory file: owned by the user, with one
+ * protected ACE that gives the owner full access. The owner is named
+ * explicitly because a token's default owner need not be its user: an
+ * administrator whose token is elevated with UAC off (the CI runner) gets
+ * BUILTIN\Administrators, and handle_is_owner_only would then refuse the
+ * file this process just made. Free the result with LocalFree. */
+static PSECURITY_DESCRIPTOR
+wyctl_token_file_windows_owner_only_descriptor (void)
+{
+  HANDLE token = NULL;
+  DWORD needed = 0;
+  TOKEN_USER *user = NULL;
+  wchar_t *sid = NULL;
+  gchar *usid = NULL;
+  gchar *sddl = NULL;
+  wchar_t *wsddl = NULL;
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+
+  if (!OpenProcessToken (GetCurrentProcess (), TOKEN_QUERY, &token))
+    return NULL;
+  if (!GetTokenInformation (token, TokenUser, NULL, 0, &needed)
+      && GetLastError () != ERROR_INSUFFICIENT_BUFFER)
+    goto done;
+  user = g_malloc0 (needed);
+  if (!GetTokenInformation (token, TokenUser, user, needed, &needed)
+      || !ConvertSidToStringSidW (user->User.Sid, &sid))
+    goto done;
+  usid = g_utf16_to_utf8 ((const gunichar2 *) sid, -1, NULL, NULL, NULL);
+  if (usid == NULL)
+    goto done;
+  sddl = g_strdup_printf ("O:%sD:P(A;;GA;;;OW)", usid);
+  wsddl = (wchar_t *) g_utf8_to_utf16 (sddl, -1, NULL, NULL, NULL);
+  if (wsddl == NULL
+      || !ConvertStringSecurityDescriptorToSecurityDescriptorW (wsddl,
+      SDDL_REVISION_1, &descriptor, NULL))
+    descriptor = NULL;
+
+done:
+  g_free (wsddl);
+  g_free (sddl);
+  g_free (usid);
+  if (sid != NULL)
+    LocalFree (sid);
+  g_free (user);
+  CloseHandle (token);
+  return descriptor;
+}
+
 static gboolean
 wyctl_token_file_windows_handle_is_owner_only (HANDLE handle)
 {
@@ -813,8 +861,8 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
                WYCTL_TOKEN_FILE_UNSAFE_PARENT);
   PSECURITY_DESCRIPTOR descriptor = NULL;
   SECURITY_ATTRIBUTES security = { 0 };
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW
-        (L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
+  descriptor = wyctl_token_file_windows_owner_only_descriptor ();
+  if (descriptor == NULL) {
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
     return WYCTL_TOKEN_FILE_IO;
   }
@@ -948,8 +996,8 @@ wyctl_token_file_lock_refresh (const gchar *path, WyctlTokenFileLock **out_lock)
     return wyctl_token_file_classify_windows_anchor_error (anchor.error,
                WYCTL_TOKEN_FILE_IO);
   }
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW
-        (L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
+  descriptor = wyctl_token_file_windows_owner_only_descriptor ();
+  if (descriptor == NULL) {
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
     g_free (lock);
     return WYCTL_TOKEN_FILE_IO;
@@ -1067,8 +1115,8 @@ wyctl_token_file_replace_protected (const gchar *path, const gchar *token,
       sizeof (wchar_t) * (nonce_length + 1));
   PSECURITY_DESCRIPTOR descriptor = NULL;
   SECURITY_ATTRIBUTES security = { 0 };
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW
-        (L"D:P(A;;GA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
+  descriptor = wyctl_token_file_windows_owner_only_descriptor ();
+  if (descriptor == NULL) {
     g_free (tmp_path);
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
     return WYCTL_TOKEN_FILE_IO;
