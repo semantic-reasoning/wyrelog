@@ -456,6 +456,15 @@ if host_machine.system() == 'windows'
   fact_test_support_c_args += '-D_WIN32_WINNT=0x0602'
 endif
 
+# Never silently inactive: requesting it where it cannot run is an error.
+if get_option('enable_darwin_remount_tests').enabled() and (
+    host_machine.system() != 'darwin'
+    or not get_option('enable_fact_store').allowed()
+    or not get_option('enable_secure_duckdb_bridge').enabled())
+  error('enable_darwin_remount_tests requires macOS and '
+    + 'enable_secure_duckdb_bridge=enabled')
+endif
+
 if get_option('enable_fact_store').allowed() and \
     get_option('enable_secure_duckdb_bridge').enabled()
   test_offline_backup_source = executable('test-fact-offline-backup-source',
@@ -510,7 +519,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/daemon-tenant-force-graph-restores',
             '-x', '/fact-offline-backup-source/daemon-tenant-force-tenant-restore',
             '-x', '/fact-offline-backup-source/force-recovery',
-            '-x', '/fact-offline-backup-source/macos/tenant'],
+            '-x', '/fact-offline-backup-source/macos/tenant',
+            '-x', '/fact-offline-backup-source/remount'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
     # seconds in the secure-bridge suite at one wyrelog commit on one Linux
@@ -522,6 +532,21 @@ if get_option('enable_fact_store').allowed() and \
   # The tenant bind to the old provisioning operations.  #1303 U6-12 runs
   # its 19 cases on macOS too: 43.0 seconds alone and 107.2 inside the
   # full run on one Apple M2 Max, past the former 90.
+  # The macOS remount cases (#1303), on APFS disk images that
+  # tests/darwin-remount-run.sh remounts under a new st_dev, one process per
+  # case; registered everywhere, they skip without its hook.  Serial: the
+  # wrapper attaches and detaches images.  Two cases took about 16 seconds
+  # with calibration on one Apple M2 Max.
+  if host_machine.system() == 'darwin' and \
+      get_option('enable_darwin_remount_tests').enabled()
+    test('fact-offline-restore-darwin-remount', find_program('sh'),
+      args : [files('darwin-remount-run.sh'),
+              test_offline_backup_source.full_path()],
+      depends : test_offline_backup_source,
+      is_parallel : false,
+      timeout : 1800,
+    )
+  endif
   test('fact-offline-restore-tenant-old-binding', test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/tenant-provisioned-binding'],

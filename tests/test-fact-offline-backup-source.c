@@ -26,6 +26,7 @@
 #include "fact-test-support.h"
 #include "wyrelog/fact/graph-locator-private.h"
 #include "wyrelog/fact/graph-seal-private.h"
+#include "wyrelog/fact/graph-artifact-transition-names-private.h"
 #include "wyrelog/fact/graph-artifact-transition-posix-private.h"
 #ifdef G_OS_WIN32
 #include "wyrelog/fact/graph-artifact-transition-windows-private.h"
@@ -36941,6 +36942,284 @@ test_graph_commit_publish_windows (gconstpointer data)
 #endif
 }
 
+#ifdef __APPLE__
+/* #1303: the remount harness, tests/darwin-remount-run.sh, holds TMPDIR on
+ * a disk image and names tests/darwin-remount-hook.sh in WYL_REMOUNT_HOOK.
+ * The hook's "changed" mode detaches the image and attaches it again behind
+ * a filler image, so every st_dev on it changes while the volume UUID and
+ * every file ID stay.  No descriptor on the volume may be open across it.
+ * Without the hook the cases skip; with it, an unchanged st_dev fails. */
+static gboolean
+remount_unhooked (void)
+{
+  if (g_getenv ("WYL_REMOUNT_HOOK") != NULL)
+    return FALSE;
+  g_test_skip ("WYL_REMOUNT_HOOK is unset: run tests/darwin-remount-run.sh");
+  return TRUE;
+}
+
+static guint64
+remount_device (const gchar *path)
+{
+  GStatBuf status = { 0 };
+  g_assert_cmpint (g_stat (path, &status), ==, 0);
+  return (guint64) status.st_dev;
+}
+
+static void
+remount_volume (const gchar *path)
+{
+  const guint64 before = remount_device (path);
+  const gchar *argv[] = {
+    "/bin/sh", g_getenv ("WYL_REMOUNT_HOOK"), "changed", NULL,
+  };
+  gint wait_status = 0;
+  g_autoptr (GError) error = NULL;
+  g_assert_true (g_spawn_sync ("/", (gchar **) argv, NULL, G_SPAWN_DEFAULT,
+      NULL, NULL, NULL, NULL, &wait_status, &error));
+  g_assert_no_error (error);
+  g_assert_true (g_spawn_check_wait_status (wait_status, &error));
+  g_assert_no_error (error);
+  const guint64 after = remount_device (path);
+  g_test_message ("REMOUNT st_dev %" G_GUINT64_FORMAT " -> %"
+      G_GUINT64_FORMAT, before, after);
+  g_assert_cmpuint (after, !=, before);
+}
+
+/* daemon_commit_restart with the volume remounted while nothing runs. */
+static void
+remount_daemon_restart (DaemonCommit *d)
+{
+  daemon_commit_stop (d);
+  remount_volume (d->f.fixture.root);
+  g_autofree gchar *policy_path = g_build_filename (d->f.fixture.root,
+          "policy.db", NULL);
+  WylHandleOpenOptions open_options = {
+    .template_dir = WYL_TEST_TEMPLATE_DIR,
+    .policy_store_path = policy_path,
+    .fact_root = d->f.fixture.root,
+  };
+  g_assert_cmpint (wyl_handle_open_with_options (&open_options, &d->handle),
+      ==, WYRELOG_E_OK);
+  d->runtime = wyl_handle_fact_graph_runtime_ref (d->handle);
+  g_assert_nonnull (d->runtime);
+  daemon_commit_serve (d);
+}
+
+/* A graph directory held as the transition provider holds it. */
+typedef struct
+{
+  WylFactRootWriterLease *lease;
+  WylFactGraphResolver resolver;
+  WylFactGraphLocator locator;
+  WylFactGraphDirectory directory;
+} RemountGraph;
+
+static void
+remount_graph_open (RemountGraph *g, const gchar *root, gboolean create)
+{
+  memset (g, 0, sizeof *g);
+  g->resolver = (WylFactGraphResolver) WYL_FACT_GRAPH_RESOLVER_INIT;
+  g->directory = (WylFactGraphDirectory) WYL_FACT_GRAPH_DIRECTORY_INIT;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (root, &g->lease), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_resolver_open (root, &g->resolver), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_locator_init (&g->locator, "tenant-a",
+      "alpha"), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_graph_resolver_open_directory (&g->resolver,
+      &g->locator, create, &g->directory), ==, WYRELOG_E_OK);
+}
+
+static void
+remount_graph_close (RemountGraph *g)
+{
+  wyl_fact_graph_directory_clear (&g->directory);
+  wyl_fact_graph_locator_clear (&g->locator);
+  wyl_fact_graph_resolver_clear (&g->resolver);
+  wyl_fact_root_writer_lease_release (g->lease);
+}
+
+static const gchar remount_operation[] =
+    "018f1a2b-3c4d-7e5f-8a9b-0c1d2e3f4a5b";
+static const gchar remount_provisioning[] =
+    "01890f47-3c4b-7cc2-b8c4-dc0c0c070544";
+
+/* The rollback's capture, admit and RETIRE_STAGE authorization. */
+static wyrelog_error_t
+remount_authorize_retire (WylFactArtifactTransitionPosix *provider,
+    const WylFactArtifactInventoryIdentity *main,
+    const WylFactArtifactInventoryIdentity *stage,
+    WylFactArtifactMainTransitionObservation *out_before)
+{
+  WylFactArtifactTransitionPosixLifecycle lifecycle = { .sealed = TRUE };
+  g_autoptr (WylFactArtifactInventorySnapshot) snapshot = NULL;
+  wyrelog_error_t rc = wyl_fact_artifact_transition_posix_capture (provider,
+          &lifecycle, &snapshot, out_before);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  WylFactArtifactMainTransitionRequest request = {
+    .operation_uuid = remount_operation,
+    .directory_identity = out_before->directory_identity,
+    .lease_identity = out_before->lease_identity,
+    .expected_main_identity = *main,
+    .staged_main_identity = *stage,
+    .resume_forbidden = TRUE,
+  };
+  WylFactArtifactMainTransitionResult result = { 0 };
+  g_autoptr (WylFactArtifactMainTransition) transition = NULL;
+  rc = wyl_fact_artifact_main_transition_admit (&request, snapshot,
+          out_before, &result, &transition);
+  if (rc == WYRELOG_E_OK
+      && (transition == NULL
+      || result.state != WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY))
+    rc = WYRELOG_E_POLICY;
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_main_transition_authorize (transition,
+            WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETIRE_STAGE, out_before,
+            &result);
+  if (rc == WYRELOG_E_OK
+      && result.refusal != WYL_FACT_ARTIFACT_MAIN_TRANSITION_REFUSAL_NONE)
+    rc = WYRELOG_E_POLICY;
+  return rc;
+}
+
+static WylFactArtifactTransitionPosix *
+remount_provider_open (RemountGraph *g)
+{
+  WylFactArtifactTransitionPosixCapability capability = {
+    .no_replace_supported = TRUE,
+    .directory_flush = WYL_FACT_ARTIFACT_MAIN_TRANSITION_DURABILITY_PROVEN,
+  };
+  WylFactArtifactTransitionPosix *provider = NULL;
+  g_assert_cmpint (wyl_fact_artifact_transition_posix_open (&g->resolver,
+      &g->directory, g->lease, remount_operation, &capability, &provider),
+      ==, WYRELOG_E_OK);
+  return provider;
+}
+#endif
+
+#ifndef G_OS_WIN32
+/* #1303 (review NB3): the active lens end to end across a real remount.
+ * A provisioned main and a finalized restore stage are made, their
+ * identities recorded, and every descriptor closed; the volume is then
+ * remounted.  Reopened, the recorded identities are foreign until the
+ * directory is anchored with the recorded device; anchored, capture, the
+ * model and execute agree in recorded space and RETIRE_STAGE applies. */
+static void
+test_remount_lens_retire_stage (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *root = wyl_test_make_secure_fact_root
+        ("wyl-remount-lens-XXXXXX", &error);
+  g_assert_no_error (error);
+  RemountGraph g;
+  remount_graph_open (&g, root, TRUE);
+  gint lock = openat (g.directory.graph_fd,
+          WYL_FACT_ARTIFACT_TRANSITION_LOCK_NAME,
+          O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+  g_assert_cmpint (lock, >=, 0);
+  close (lock);
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  WylFactGraphRegularFile final = WYL_FACT_GRAPH_REGULAR_FILE_INIT;
+  g_assert_cmpint (wyl_fact_graph_directory_create_darwin_provisioned_final
+        (&g.directory, remount_provisioning, &evidence, &final), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (write (final.fd, "provisioned", 11), ==, 11);
+  struct stat status = { 0 };
+  g_assert_cmpint (fstat (final.fd, &status), ==, 0);
+  wyl_fact_graph_regular_file_clear (&final);
+  const WylFactArtifactInventoryIdentity main = {
+    .domain = (guint64) status.st_dev, .object = (guint64) status.st_ino,
+  };
+  static const gchar payload[] = "restore payload";
+  g_autoptr (WylFactOfflineRestoreStage) writer = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_stage_new (&g.resolver,
+      &g.directory, g.lease, remount_operation, strlen (payload),
+      "sha256:d89c09dbdbf32efe0a8d5f3693c6ae897d3a5ba818962db9d8d5dc052f767e2b",
+      &writer), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_stage_write (writer, 0,
+      (const guint8 *) payload, strlen (payload)), ==, WYRELOG_E_OK);
+  guint64 written = 0;
+  WylFactArtifactInventoryIdentity stage = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_stage_finalize (writer, &written,
+      &stage), ==, WYRELOG_E_OK);
+  g_clear_pointer (&writer, wyl_fact_offline_restore_stage_free);
+  const guint64 recorded = g.directory.graph_device;
+  g_assert_cmpuint (main.domain, ==, recorded);
+  g_assert_cmpuint (stage.domain, ==, recorded);
+  remount_graph_close (&g);
+
+  remount_volume (root);
+  remount_graph_open (&g, root, FALSE);
+  g_assert_cmpuint (g.directory.graph_device, !=, recorded);
+  WylFactArtifactMainTransitionObservation before = { 0 };
+  WylFactArtifactTransitionPosix *provider = remount_provider_open (&g);
+  g_assert_cmpint (remount_authorize_retire (provider, &main, &stage,
+      &before), ==, WYRELOG_E_POLICY);
+  wyl_fact_artifact_transition_posix_free (provider);
+
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&g.directory,
+      remount_provisioning, &evidence, recorded), ==, WYRELOG_E_OK);
+  g_assert_true (g.directory.darwin_lens.active);
+  g_assert_cmpuint (g.directory.darwin_lens.recorded, ==, recorded);
+  g_assert_cmpuint (g.directory.darwin_lens.live, ==,
+      g.directory.graph_device);
+  provider = remount_provider_open (&g);
+  g_assert_cmpint (remount_authorize_retire (provider, &main, &stage,
+      &before), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (before.directory_identity.domain, ==, recorded);
+  WylFactArtifactMainTransitionEffect effect =
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
+  WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
+  g_assert_cmpint (wyl_fact_artifact_transition_posix_execute (provider,
+      &before, WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETIRE_STAGE, &effect,
+      &durability), ==, WYRELOG_E_OK);
+  g_assert_cmpint (effect, ==,
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_APPLIED);
+  wyl_fact_artifact_transition_posix_free (provider);
+  WylFactArtifactTransitionNames names = { 0 };
+  g_assert_cmpint (wyl_fact_artifact_transition_names_derive
+        (remount_operation, &names), ==, WYRELOG_E_OK);
+  g_assert_cmpint (fstatat (g.directory.graph_fd, names.stage, &status,
+      AT_SYMLINK_NOFOLLOW), !=, 0);
+  wyl_fact_artifact_transition_names_clear (&names);
+  remount_graph_close (&g);
+  remove_tree (root);
+#endif
+}
+#endif
+
+#if defined(WYL_HAS_DAEMON_HTTP) && !defined(G_OS_WIN32)
+/* #1303: a graph restore committed through the daemon (22) and then the
+ * volume remounted: status and resume answer committed from the receipt,
+ * which compares no device, and the restore stays completed. */
+static void
+test_remount_graph_completed (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { 0 };
+  daemon_commit_init (&d);
+  g_autofree gchar *replacement = daemon_commit_decide (&d);
+  daemon_commit_expect_state (&d, "resume", 5, "committed", 22);
+  remount_daemon_restart (&d);
+  daemon_commit_expect_state (&d, "status", 0, "committed", 22);
+  daemon_commit_expect_state (&d, "resume", 22, "committed", 22);
+  daemon_commit_assert_completed (&d, replacement);
+  daemon_commit_clear (&d);
+#endif
+}
+#endif
+
 int
 main (int argc, char **argv)
 {
@@ -39229,6 +39508,12 @@ main (int argc, char **argv)
       test_restore_daemon_http_stateful_refusal);
   g_test_add_func ("/fact-offline-backup-source/restore-daemon-http-lifecycle",
       test_restore_daemon_http_lifecycle);
+  /* Their own meson test, under a disk image (tests/darwin-remount-run.sh);
+   * the main run excludes them. */
+  g_test_add_func ("/fact-offline-backup-source/remount/graph/completed",
+      test_remount_graph_completed);
+  g_test_add_func ("/fact-offline-backup-source/remount/lens/retire-stage",
+      test_remount_lens_retire_stage);
   /* Its own meson test, as the main run has no time left
    * (tests/meson.build). */
   const gchar *daemon_macos_commit_modes[] = {
