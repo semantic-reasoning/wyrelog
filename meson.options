@@ -119,6 +119,15 @@ option('enable_secure_duckdb_bridge',
               + 'enable_fact_store=enabled and duckdb_source=subproject.'
 )
 
+option('enable_darwin_remount_tests',
+  type : 'feature',
+  value : 'disabled',
+  description : 'Register fact-offline-restore-darwin-remount, the macOS '
+              + 'remount cases run on APFS disk images by '
+              + 'tests/darwin-remount-run.sh (#1303). Requires macOS and '
+              + 'enable_secure_duckdb_bridge=enabled.'
+)
+
 option('wyrelog_log_max_level',
   type : 'combo',
   choices : ['none', 'error', 'warn', 'info', 'debug', 'trace'],

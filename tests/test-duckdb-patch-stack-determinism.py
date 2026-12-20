@@ -382,6 +382,7 @@ EXPECTED_BUILD_STEP_NAMES = (
     "Test opposing fact lifecycle wrappers with secure DuckDB",
     "Test forced graph recovery for restore with secure DuckDB",
     "Test offline backup and restore with secure DuckDB",
+    "Test macOS remount recovery with secure DuckDB",
     "Test fact-store platform regressions with secure DuckDB",
     "Test data credentials with secure DuckDB",
     "Test audit DuckDB hardening with source DuckDB",

@@ -372,6 +372,22 @@ jobs:
             --timeout-multiplier 2 \
             --print-errorlogs
 
+      # The macOS remount cases (#1303) attach APFS disk images and remount
+      # them under a new st_dev, so they run serially in their own test.
+      # Reconfiguring the existing tree changes only tests/meson.build, so
+      # DuckDB is not rebuilt.
+      - name: Test macOS remount recovery with secure DuckDB
+        if: runner.os == 'macOS'
+        run: |
+          meson configure build-secure-duckdb \
+            -Denable_darwin_remount_tests=enabled
+          meson compile -C build-secure-duckdb -j 3 \
+            test-fact-offline-backup-source
+          meson test -C build-secure-duckdb --no-rebuild \
+            fact-offline-restore-darwin-remount \
+            --timeout-multiplier 2 \
+            --print-errorlogs
+
       # These suites failed on macOS while passing on Linux, unnoticed
       # because no job ran them there: symlinked temp roots, Apple's
       # libsqlite3, an Apple-only provisioning case, and a compile error
