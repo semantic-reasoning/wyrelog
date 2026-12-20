@@ -701,11 +701,13 @@ if get_option('enable_fact_store').allowed() and \
   # stay inside one -r prefix and one TAP plan.  34 cases: 79.2 seconds
   # alone on one Apple M2 Max, and 155.9 seconds inside the full run there
   # at #1303 U6-4b, where the suite above took 112.0; 127.1 seconds on the
-  # macos-latest CI runner.
+  # macos-latest CI runner.  By #1632 it took 77.2 seconds alone on the same
+  # machine but 282 to 294 seconds inside the full run, and over 300 seconds
+  # once one more serial suite joined it, so it gets about twice the slowest.
   test('fact-offline-restore-macos-tenant-retain', test_offline_backup_source,
     args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant/retain'],
     protocol : 'tap',
-    timeout : 300,
+    timeout : 600,
   )
   # The macOS tenant PUBLISH and SYNC_PUBLISH_DIR (#1303 U6-4b), one child
   # component of the first suite above, which excludes it, split by step
