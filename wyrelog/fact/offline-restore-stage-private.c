@@ -543,3 +543,21 @@ wyl_fact_offline_restore_stage_free (WylFactOfflineRestoreStage *stage)
   g_checksum_free (stage->stream_checksum);
   g_free (stage);
 }
+#ifdef __APPLE__
+
+wyrelog_error_t
+wyl_fact_offline_restore_darwin_anchor_graph
+  (WylFactGraphDirectory *directory,
+    const WylFactOfflineRestoreJournalGraph *graph,
+    const gchar *provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *evidence)
+{
+  guint64 recorded = 0;
+  wyrelog_error_t rc = wyl_fact_offline_restore_journal_graph_recorded_domain
+        (graph, &recorded);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_directory_darwin_anchor (directory,
+            provisioning_uuid, evidence, recorded);
+  return rc;
+}
+#endif

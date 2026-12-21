@@ -327,6 +327,9 @@ open_pair (WylFactOfflineRestoreValidationSession *session,
         wyl_fact_graph_darwin_evidence_decode (bytes, size,
             graph->provisioning_uuid, &evidence);
   if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&graph->directory,
+            expected, graph->provisioning_uuid, &evidence);
+  if (rc == WYRELOG_E_OK)
     rc = wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
           (&graph->directory, graph->provisioning_uuid, &evidence, &graph->pair);
 #else

@@ -7,11 +7,12 @@
 #
 #   darwin-remount-run.sh TEST_BINARY
 #
-# 1. Creates main.dmg and up to three fillers in a mktemp directory under
-#    the real TMPDIR, with mount points inside it.
+# 1. Creates main.dmg, other.dmg and up to four fillers in a mktemp
+#    directory under the real TMPDIR, with mount points inside it.
 # 2. Calibrates: attach main alone, then the filler first and main after
 #    it, and require a different st_dev; with up to three fillers, else
-#    fail.  It never skips.  The devices are logged.
+#    fail.  Then with more fillers, up to four, until a third st_dev, for
+#    the cases that remount twice.  It never skips.  The devices are logged.
 # 3. Runs every /remount/ case the binary lists with --tap -p, each from
 #    the main image attached alone, with TMPDIR=<mnt>/tmp (GLib caches the
 #    temp directory, so it is set before exec) and WYL_REMOUNT_HOOK set.
@@ -51,7 +52,8 @@ owned () {
 
 release () {
   owned "$1" || return 0
-  for point in "$1/mnt" "$1/fill1" "$1/fill2" "$1/fill3"; do
+  for point in "$1/mnt" "$1/other" "$1/fill1" "$1/fill2" "$1/fill3" \
+      "$1/fill4"; do
     tries=0
     while mount | grep -F " on $point (" > /dev/null; do
       hdiutil detach "$point" -quiet && break
@@ -118,7 +120,8 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 export WYL_REMOUNT_WORK="$work"
-mkdir "$work/mnt" "$work/fill1" "$work/fill2" "$work/fill3" || exit 1
+mkdir "$work/mnt" "$work/other" "$work/fill1" "$work/fill2" \
+  "$work/fill3" "$work/fill4" || exit 1
 image () {
   tries=1
   until hdiutil create -quiet -ov -size 128m -fs APFS -type UDIF \
@@ -133,6 +136,7 @@ image () {
   done
 }
 image main
+image other
 image fill1
 
 sh "$hook" orig || exit 1
@@ -157,6 +161,20 @@ if [ "$fillers" -eq 0 ]; then
   exit 1
 fi
 export WYL_REMOUNT_FILLERS="$fillers"
+again=$changed
+n=$fillers
+while [ "$again" = "$orig" ] || [ "$again" = "$changed" ]; do
+  n=$((n + 1))
+  if [ "$n" -gt 4 ]; then
+    echo "darwin-remount-run: no third st_dev with 4 fillers" >&2
+    exit 1
+  fi
+  [ -f "$work/fill$n.dmg" ] || image "fill$n"
+  WYL_REMOUNT_FILLERS_AGAIN=$n sh "$hook" again || exit 1
+  again=$(stat -f %d "$work/mnt")
+done
+echo "darwin-remount-run: calibration st_dev $again after $n filler(s)"
+export WYL_REMOUNT_FILLERS_AGAIN="$n"
 
 # GLib lists one path per line, under TAP behind "# ", as
 # tools/check-glib-test-list.sh reads it.

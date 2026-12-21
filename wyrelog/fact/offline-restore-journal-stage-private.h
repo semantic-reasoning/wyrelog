@@ -65,4 +65,14 @@ void wyl_fact_offline_restore_journal_stage_free
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (WylFactOfflineRestoreJournalStage,
     wyl_fact_offline_restore_journal_stage_free)
 
+#ifdef __APPLE__
+/* #1303: wyl_fact_offline_restore_darwin_anchor_graph by the evidence of
+ * GRAPH's one ACTIVE provisioning record in POLICY.  A graph with no
+ * recorded identity reads no record. */
+wyrelog_error_t wyl_fact_offline_restore_darwin_anchor_active_graph
+  (wyl_policy_store_t *policy, const gchar *tenant_id,
+    const WylFactOfflineRestoreJournalGraph *graph,
+    WylFactGraphDirectory *directory);
+#endif
+
 G_END_DECLS

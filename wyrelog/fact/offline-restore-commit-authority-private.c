@@ -1298,6 +1298,11 @@ wyl_fact_offline_restore_graph_bind_provisioned_old_run
     rc = wyl_fact_graph_resolver_open_directory (&resolver, &locator, FALSE,
             &directory);
   wyl_fact_graph_locator_clear (&locator);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            darwin_provisioning_uuid, &darwin_evidence);
+#endif
   WylFactArtifactTransitionCapability capability = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_probe_capability (&directory,
@@ -7131,6 +7136,10 @@ darwin_companion_recover (wyl_policy_store_t *policy,
   if (rc == WYRELOG_E_OK)
     provenance.uuid = graph->old_provisioning_uuid;
   if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
+  if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
             &raw_journal);
   if (rc == WYRELOG_E_OK
@@ -7335,6 +7344,10 @@ darwin_select_replacement (wyl_policy_store_t *policy,
     rc = graph_provenance_load (policy, &journal, row, &provenance);
   const WylFactOfflineRestoreJournalGraph *graph = rc == WYRELOG_E_OK
       ? g_ptr_array_index (journal.graphs, 0) : NULL;
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   WylFactGraphDarwinOperationEvidence expected = { 0 };
   if (rc == WYRELOG_E_OK)
     memcpy (expected.bytes, g_bytes_get_data (row->darwin_operation_evidence,
@@ -7640,6 +7653,10 @@ darwin_finalize_selected (wyl_policy_store_t *policy,
   GraphProvenance provenance = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   WylFactGraphRestoreSelectedCleanupShape shape =
       WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
   if (rc == WYRELOG_E_OK)
@@ -7902,6 +7919,10 @@ darwin_finalized_prove_terminal (wyl_policy_store_t *policy,
   GraphProvenance provenance = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   WylFactGraphRestoreSelectedCleanupShape shape =
       WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
   if (rc == WYRELOG_E_OK)
@@ -8041,6 +8062,10 @@ darwin_selected_namespace_prove (wyl_policy_store_t *policy,
   GraphProvenance provenance = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   WylFactGraphRestoreSelectedCleanupShape shape =
       WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
   if (rc == WYRELOG_E_OK)
@@ -8263,6 +8288,10 @@ darwin_promote_selected (wyl_policy_store_t *policy, const gchar *fact_root,
   GraphProvenance provenance = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   /* Fail fast: the effect proves TERMINAL again inside the transaction. */
   WylFactGraphRestoreSelectedCleanupShape shape =
       WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
@@ -8811,6 +8840,12 @@ wyl_fact_offline_restore_graph_commit_sync_staged_run
     rc = wyl_fact_graph_resolver_open_directory (&resolver, &locator,
             FALSE, &directory);
   wyl_fact_graph_locator_clear (&locator);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   WylFactArtifactTransitionCapability capability = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_probe_capability (&directory,
@@ -9234,6 +9269,12 @@ wyl_fact_offline_restore_graph_commit_retain_run
     rc = wyl_fact_graph_resolver_open_directory (&resolver, &locator,
             FALSE, &directory);
   wyl_fact_graph_locator_clear (&locator);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   WylFactArtifactTransitionCapability capability = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_probe_capability (&directory,
@@ -9514,6 +9555,12 @@ wyl_fact_offline_restore_graph_commit_sync_retained_run
     rc = wyl_fact_graph_resolver_open_directory (&resolver, &locator,
             FALSE, &directory);
   wyl_fact_graph_locator_clear (&locator);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   WylFactArtifactTransitionCapability capability = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_probe_capability (&directory,
@@ -9868,6 +9915,12 @@ wyl_fact_offline_restore_graph_commit_publish_run
     rc = wyl_fact_graph_resolver_open_directory (&resolver, &locator,
             FALSE, &directory);
   wyl_fact_graph_locator_clear (&locator);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   WylFactArtifactTransitionCapability capability = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_probe_capability (&directory,

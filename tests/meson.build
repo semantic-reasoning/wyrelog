@@ -534,7 +534,7 @@ if get_option('enable_fact_store').allowed() and \
   # case; registered everywhere, they skip without its hook.  Serial: the
   # wrapper attaches and detaches images.  Last: a serial test makes the
   # runner drain first and then start a dozen of the long restore suites
-  # below at once, which slowed them.  Twelve cases took 83 seconds,
+  # below at once, which slowed them.  25 cases took 192 seconds,
   # calibration included, on one Apple M2 Max.
   if host_machine.system() == 'darwin' and \
       get_option('enable_darwin_remount_tests').enabled()

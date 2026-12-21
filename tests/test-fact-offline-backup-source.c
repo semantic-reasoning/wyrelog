@@ -17,6 +17,7 @@
 #include <duckdb.h>
 #ifndef G_OS_WIN32
 #include <fcntl.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #else
 #include <windows.h>
@@ -18797,9 +18798,10 @@ test_graph_commit_sync_staged_macos (gconstpointer data)
   if (g_str_equal (mode, "foreign-main")
       || g_str_equal (mode, "missing-evidence")
       || g_str_equal (mode, "wrong-evidence")) {
-    /* The replaced main and the evidence naming another volume are refused
-     * by the evidence witness in the provider's capture, the record without
-     * evidence by the provenance read before the provider opens. */
+    /* The replaced main is refused by the evidence witness in the
+     * provider's capture; the evidence naming another volume by the
+     * directory anchor and the record without evidence by the provenance
+     * read, both before the provider opens. */
     if (g_str_equal (mode, "foreign-main")) {
       g_autofree gchar *swap = graph_file_path (&fixture, "zeta",
               "facts.duckdb.swap");
@@ -27369,8 +27371,8 @@ darwin_sync_retained_interrupted (BackupFixture *fixture,
  * that object by the ACTIVE record's evidence, and leave the graph RETAINED
  * with PUBLISH next.  Each sync resumes from an UNKNOWN attempt, and a
  * failed flush or a stop after it leaves that journal alone.  A record
- * without evidence is refused before any journal change; evidence naming
- * another volume and a same-bytes object at the rollback name are refused
+ * without evidence, and evidence naming another volume, are refused before
+ * any journal change; a same-bytes object at the rollback name is refused
  * by the witness after the run has journaled its attempt, which then
  * refuses the same way. */
 static void
@@ -27407,29 +27409,33 @@ test_graph_commit_sync_retained_macos (gconstpointer data)
           operation);
   g_autofree gchar *stage_path = graph_file_path (&fixture, "zeta",
           stage_name);
-  if (g_str_equal (mode, "missing-evidence")) {
-    /* The provenance read refuses before the run journals anything. */
-    darwin_rewrite_graph_evidence (&fixture, "zeta", NULL);
+  if (g_str_equal (mode, "missing-evidence")
+      || g_str_equal (mode, "wrong-evidence")) {
+    /* The provenance read, or for evidence naming another volume the
+     * directory anchor, refuses before the run journals anything. */
+    if (g_str_equal (mode, "missing-evidence"))
+      darwin_rewrite_graph_evidence (&fixture, "zeta", NULL);
+    else
+      darwin_flip_graph_evidence_volume (&fixture, "zeta");
     g_assert_cmpint (wyl_fact_offline_restore_graph_commit_sync_retained_run
           (fixture.policy, fixture.root, fixture.runtime, operation,
         retained, 0, &committed), ==, WYRELOG_E_POLICY);
     g_assert_null (committed.operation_uuid);
     assert_restore_journal_unchanged (fixture.policy, operation,
         retained_journal, retained);
-  } else if (g_str_equal (mode, "wrong-evidence")
-      || g_str_equal (mode, "substituted-rollback")) {
-    /* Refused after the run's begin: evidence naming another volume by the
-     * witness, and a same-bytes substitute first by the witness and also
-     * by the journal-pinned identity. */
-    WylFactArtifactInventoryIdentity expected = old_main;
-    if (g_str_equal (mode, "wrong-evidence")) {
-      darwin_flip_graph_evidence_volume (&fixture, "zeta");
-    } else {
-      darwin_replace_with_same_bytes (rollback_path);
-      expected = darwin_file_identity (rollback_path);
-      g_assert_false (wyl_fact_artifact_inventory_identity_equal (&old_main,
-          &expected));
-    }
+    g_assert_false (g_file_test (main_path, G_FILE_TEST_EXISTS));
+    const WylFactArtifactInventoryIdentity after =
+        darwin_file_identity (rollback_path);
+    g_assert_true (wyl_fact_artifact_inventory_identity_equal (&old_main,
+        &after));
+  } else if (g_str_equal (mode, "substituted-rollback")) {
+    /* Refused after the run's begin, first by the witness and also by the
+     * journal-pinned identity. */
+    darwin_replace_with_same_bytes (rollback_path);
+    const WylFactArtifactInventoryIdentity expected =
+        darwin_file_identity (rollback_path);
+    g_assert_false (wyl_fact_artifact_inventory_identity_equal (&old_main,
+        &expected));
     g_assert_cmpint (wyl_fact_offline_restore_graph_commit_sync_retained_run
           (fixture.policy, fixture.root, fixture.runtime, operation,
         retained, 0, &committed), ==, WYRELOG_E_POLICY);
@@ -27605,8 +27611,8 @@ darwin_publish_interrupted (BackupFixture *fixture, const gchar *operation,
  * selection with the select resume dispatcher; a run stopped after the
  * rename resumes to PUBLISHED_DURABLE.  Each step resumes from an UNKNOWN
  * attempt, and a failed rename or flush leaves that journal alone.  A record
- * without evidence is refused before any journal change; evidence naming
- * another volume, a same-bytes object at the rollback name and a foreign
+ * without evidence, and evidence naming another volume, are refused before
+ * any journal change; a same-bytes object at the rollback name and a foreign
  * object at the main name are refused after the run has journaled its
  * attempt, which then refuses the same way.  No evidence names the new main
  * yet, so a same-bytes substitute for it is refused by the journal-pinned
@@ -27707,9 +27713,14 @@ test_graph_commit_publish_macos (gconstpointer data)
     WylFactArtifactInventoryIdentity old_main = { 0 };
     const guint64 publishable = darwin_graph_commit_publishable (&fixture,
             operation, decided, &publishable_journal, &old_main);
-    if (g_str_equal (mode, "missing-evidence")) {
-      /* The provenance read refuses before the run journals anything. */
-      darwin_rewrite_graph_evidence (&fixture, "zeta", NULL);
+    if (g_str_equal (mode, "missing-evidence")
+        || g_str_equal (mode, "wrong-evidence")) {
+      /* The provenance read, or for evidence naming another volume the
+       * directory anchor, refuses before the run journals anything. */
+      if (g_str_equal (mode, "missing-evidence"))
+        darwin_rewrite_graph_evidence (&fixture, "zeta", NULL);
+      else
+        darwin_flip_graph_evidence_volume (&fixture, "zeta");
       g_assert_cmpint (wyl_fact_offline_restore_graph_commit_publish_run
             (fixture.policy, fixture.root, fixture.runtime, operation,
           publishable, 0, &committed), ==, WYRELOG_E_POLICY);
@@ -27721,19 +27732,20 @@ test_graph_commit_publish_macos (gconstpointer data)
           darwin_file_identity (stage_path);
       g_assert_true (wyl_fact_artifact_inventory_identity_equal (&stage,
           &at_stage));
-    } else if (g_str_equal (mode, "wrong-evidence")
-        || g_str_equal (mode, "substituted-rollback")
+      const WylFactArtifactInventoryIdentity after =
+          darwin_file_identity (rollback_path);
+      g_assert_true (wyl_fact_artifact_inventory_identity_equal (&old_main,
+          &after));
+    } else if (g_str_equal (mode, "substituted-rollback")
         || g_str_equal (mode, "foreign-main")) {
-      /* Refused after the run's begin, before any rename: evidence naming
-       * another volume by the witness; a same-bytes substitute at the
-       * rollback name first by the witness and also by the journal-pinned
-       * identity; and a copy of the stage at the main name by the
-       * transition model, which never lets the no-replace rename see it. */
+      /* Refused after the run's begin, before any rename: a same-bytes
+       * substitute at the rollback name first by the witness and also by
+       * the journal-pinned identity; and a copy of the stage at the main
+       * name by the transition model, which never lets the no-replace
+       * rename see it. */
       WylFactArtifactInventoryIdentity at_rollback = old_main;
       WylFactArtifactInventoryIdentity foreign = { 0 };
-      if (g_str_equal (mode, "wrong-evidence")) {
-        darwin_flip_graph_evidence_volume (&fixture, "zeta");
-      } else if (g_str_equal (mode, "substituted-rollback")) {
+      if (g_str_equal (mode, "substituted-rollback")) {
         darwin_replace_with_same_bytes (rollback_path);
         at_rollback = darwin_file_identity (rollback_path);
         g_assert_false (wyl_fact_artifact_inventory_identity_equal
@@ -29986,9 +29998,9 @@ test_graph_commit_finalize_macos (gconstpointer data)
   } else if (g_str_has_prefix (mode, "evidence-other-")) {
     /* The row and the restore_selected record agree on evidence naming
      * another volume or graph directory, so the rebuilt old evidence does
-     * too and the witness refuses; or another artifact, which the rebuild
-     * replaces, so the witness passes and the compare refuses.  Neither
-     * reaches the main read point. */
+     * too and the directory anchor refuses; or another artifact, which the
+     * rebuild replaces, so the witness passes and the compare refuses.
+     * Neither reaches the main read point. */
     gsize offset = g_str_equal (mode, "evidence-other-volume") ? 24
         : g_str_equal (mode, "evidence-other-graph") ? 40 : 48;
     g_assert_true (g_str_equal (mode, "evidence-other-volume")
@@ -30000,7 +30012,7 @@ test_graph_commit_finalize_macos (gconstpointer data)
         rewritten);
     rc = finalize_run (&fixture, &probe, operation, selected, &committed);
     g_assert_cmpuint (probe.main_read_hits, ==, 0);
-    g_assert_cmpuint (probe.witness_hits, ==, offset == 48 ? 4 : 1);
+    g_assert_cmpuint (probe.witness_hits, ==, offset == 48 ? 4 : 0);
     assert_finalize_points (&probe, offset == 48 ? to_compare : none);
     FinalizeExpect rewritten_expect = expect;
     rewritten_expect.stored = rewritten;
@@ -30574,8 +30586,9 @@ test_graph_commit_finalized_macos (gconstpointer data)
     assert_finalize_applied (&fixture, &expect, NULL);
   } else if (g_str_has_prefix (mode, "proof-evidence-other-")) {
     /* The row and the restore_selected record agree on evidence naming
-     * another volume, graph directory or artifact.  TERMINAL reads no old
-     * evidence, so the compare is what refuses, before the main read. */
+     * another volume, graph directory or artifact.  The directory anchor
+     * refuses the first two; TERMINAL reads no old evidence, so the compare
+     * is what refuses the artifact, before the main read. */
     gsize offset = g_str_equal (mode, "proof-evidence-other-volume") ? 24
         : g_str_equal (mode, "proof-evidence-other-graph") ? 40 : 48;
     g_assert_true (g_str_equal (mode, "proof-evidence-other-volume")
@@ -30587,7 +30600,7 @@ test_graph_commit_finalized_macos (gconstpointer data)
     darwin_rewrite_selected_evidence (&fixture, TRUE, rewritten, TRUE,
         rewritten);
     rc = prove_terminal_run (&fixture, &probe, &finalized, &committed);
-    assert_finalize_points (&probe, to_compare);
+    assert_finalize_points (&probe, offset == 48 ? to_compare : none);
     g_assert_cmpuint (probe.witness_hits, ==, 0);
     g_assert_cmpuint (probe.main_read_hits, ==, 0);
     FinalizeExpect rewritten_expect = expect;
@@ -31253,10 +31266,10 @@ test_graph_commit_select_resume_macos (gconstpointer data)
   } else if (g_str_has_prefix (mode, "replay-evidence-other-")) {
     /* The row and the restore_selected record agree on evidence naming
      * another volume, graph directory or artifact.  The volume and graph
-     * IDs are rebuilt into the old main's evidence, which the rollback
-     * witness refuses at its first pass; the artifact ID is replaced by the
-     * rebuild, so the witness passes and the compare refuses it, before the
-     * main read. */
+     * IDs are rebuilt into the old main's evidence, which the directory
+     * anchor refuses before the rollback witness runs; the artifact ID is
+     * replaced by the rebuild, so the witness passes and the compare refuses
+     * it, before the main read. */
     gsize offset = g_str_equal (mode, "replay-evidence-other-volume") ? 24
         : g_str_equal (mode, "replay-evidence-other-graph") ? 40 : 48;
     g_assert_true (g_str_equal (mode, "replay-evidence-other-volume")
@@ -31272,7 +31285,7 @@ test_graph_commit_select_resume_macos (gconstpointer data)
     g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
     assert_select_points (&probe, artifact ? replayed : none);
     g_assert_cmpuint (probe.witness_hits, ==,
-        artifact ? SELECT_RESUME_REPLAY_WITNESS : 1);
+        artifact ? SELECT_RESUME_REPLAY_WITNESS : 0);
     g_assert_cmpuint (probe.main_read_hits, ==, 0);
     g_assert_null (committed.operation_uuid);
     assert_restore_journal_unchanged (fixture.policy, operation,
@@ -32055,9 +32068,10 @@ test_graph_commit_promote_macos (gconstpointer data)
         &committed, finalized_revision, NULL);
   } else if (g_str_has_prefix (mode, "graph-promote-evidence-other-")) {
     /* The row and the restore_selected record agree on evidence naming
-     * another volume, graph directory or artifact.  TERMINAL reads no old
-     * evidence, so the in-transaction compare is what refuses, before the
-     * main read, and the transaction rolls back. */
+     * another volume, graph directory or artifact.  The directory anchor
+     * refuses the first two before the transaction; TERMINAL reads no old
+     * evidence, so the in-transaction compare is what refuses the artifact,
+     * before the main read, and the transaction rolls back. */
     gsize offset = g_str_equal (mode, "graph-promote-evidence-other-volume")
         ? 24 : g_str_equal (mode, "graph-promote-evidence-other-graph")
         ? 40 : 48;
@@ -32071,7 +32085,7 @@ test_graph_commit_promote_macos (gconstpointer data)
         rewritten);
     rc = promote_run (&fixture, &probe, operation, finalized_revision,
             &committed);
-    assert_finalize_points (&probe, full);
+    assert_finalize_points (&probe, offset == 48 ? full : none);
     g_assert_cmpuint (probe.witness_hits, ==, 0);
     g_assert_cmpuint (probe.main_read_hits, ==, 0);
     FinalizeExpect rewritten_expect = expect;
@@ -37147,8 +37161,11 @@ test_graph_commit_publish_windows (gconstpointer data)
  * a disk image and names tests/darwin-remount-hook.sh in WYL_REMOUNT_HOOK.
  * The hook's "changed" mode detaches the image and attaches it again behind
  * a filler image, so every st_dev on it changes while the volume UUID and
- * every file ID stay.  No descriptor on the volume may be open across it.
- * Without the hook the cases skip; with it, an unchanged st_dev fails. */
+ * every file ID stay.  "again" does so with a third st_dev, "readonly"
+ * attaches the image read-only, "other" mounts a second volume holding a
+ * copy of the files, and "orig" returns to the first volume and st_dev.  No
+ * descriptor on the volume may be open across it.  Without the hook the
+ * cases skip; with it, an unchanged st_dev fails. */
 static gboolean
 remount_unhooked (void)
 {
@@ -37167,11 +37184,11 @@ remount_device (const gchar *path)
 }
 
 static void
-remount_volume (const gchar *path)
+remount_volume_as (const gchar *path, const gchar *mode)
 {
   const guint64 before = remount_device (path);
   const gchar *argv[] = {
-    "/bin/sh", g_getenv ("WYL_REMOUNT_HOOK"), "changed", NULL,
+    "/bin/sh", g_getenv ("WYL_REMOUNT_HOOK"), mode, NULL,
   };
   gint wait_status = 0;
   g_autoptr (GError) error = NULL;
@@ -37181,17 +37198,23 @@ remount_volume (const gchar *path)
   g_assert_true (g_spawn_check_wait_status (wait_status, &error));
   g_assert_no_error (error);
   const guint64 after = remount_device (path);
-  g_test_message ("REMOUNT st_dev %" G_GUINT64_FORMAT " -> %"
-      G_GUINT64_FORMAT, before, after);
+  g_test_message ("REMOUNT %s st_dev %" G_GUINT64_FORMAT " -> %"
+      G_GUINT64_FORMAT, mode, before, after);
   g_assert_cmpuint (after, !=, before);
+}
+
+static void
+remount_volume (const gchar *path)
+{
+  remount_volume_as (path, "changed");
 }
 
 /* daemon_commit_restart with the volume remounted while nothing runs. */
 static void
-remount_daemon_restart (DaemonCommit *d)
+remount_daemon_restart_as (DaemonCommit *d, const gchar *mode)
 {
   daemon_commit_stop (d);
-  remount_volume (d->f.fixture.root);
+  remount_volume_as (d->f.fixture.root, mode);
   g_autofree gchar *policy_path = g_build_filename (d->f.fixture.root,
           "policy.db", NULL);
   WylHandleOpenOptions open_options = {
@@ -37204,6 +37227,12 @@ remount_daemon_restart (DaemonCommit *d)
   d->runtime = wyl_handle_fact_graph_runtime_ref (d->handle);
   g_assert_nonnull (d->runtime);
   daemon_commit_serve (d);
+}
+
+static void
+remount_daemon_restart (DaemonCommit *d)
+{
+  remount_daemon_restart_as (d, "changed");
 }
 
 /* A graph directory held as the transition provider holds it. */
@@ -37389,6 +37418,55 @@ test_remount_lens_retire_stage (void)
   g_assert_cmpint (fstatat (g.directory.graph_fd, names.stage, &status,
       AT_SYMLINK_NOFOLLOW), !=, 0);
   wyl_fact_artifact_transition_names_clear (&names);
+  remount_graph_close (&g);
+  remove_tree (root);
+#endif
+}
+
+/* #1303: the anchor on a real read-only mount.  The same directory, evidence
+ * and recorded device are refused while the volume is mounted read-only and
+ * accepted once it is mounted writable under yet another st_dev, so the
+ * mount flag alone decides. */
+static void
+test_remount_refuse_read_only (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *root = wyl_test_make_secure_fact_root
+        ("wyl-remount-read-only-XXXXXX", &error);
+  g_assert_no_error (error);
+  RemountGraph g;
+  remount_graph_open (&g, root, TRUE);
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  WylFactGraphRegularFile final = WYL_FACT_GRAPH_REGULAR_FILE_INIT;
+  g_assert_cmpint (wyl_fact_graph_directory_create_darwin_provisioned_final
+        (&g.directory, remount_provisioning, &evidence, &final), ==,
+      WYRELOG_E_OK);
+  wyl_fact_graph_regular_file_clear (&final);
+  const guint64 recorded = g.directory.graph_device;
+  remount_graph_close (&g);
+
+  remount_volume_as (root, "readonly");
+  struct statvfs mount = { 0 };
+  g_assert_cmpint (statvfs (root, &mount), ==, 0);
+  g_assert_true ((mount.f_flag & ST_RDONLY) != 0);
+  remount_graph_open (&g, root, FALSE);
+  g_assert_cmpuint (g.directory.graph_device, !=, recorded);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&g.directory,
+      remount_provisioning, &evidence, recorded), ==, WYRELOG_E_POLICY);
+  g_assert_false (g.directory.darwin_lens.active);
+  remount_graph_close (&g);
+
+  remount_volume_as (root, "again");
+  remount_graph_open (&g, root, FALSE);
+  g_assert_cmpuint (g.directory.graph_device, !=, recorded);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&g.directory,
+      remount_provisioning, &evidence, recorded), ==, WYRELOG_E_OK);
+  g_assert_true (g.directory.darwin_lens.active);
   remount_graph_close (&g);
   remove_tree (root);
 #endif
@@ -37608,13 +37686,284 @@ remount_fail_after_begin (WylFactOfflineRestoreRollbackCheckpoint point,
   return WYRELOG_E_IO;
 }
 
+/* After the stage is unlinked, before its completion is recorded. */
+static wyrelog_error_t
+remount_fail_before_complete (WylFactOfflineRestoreRollbackCheckpoint point,
+    gpointer data)
+{
+  guint *fired = data;
+  if (point != WYL_FACT_OFFLINE_RESTORE_ROLLBACK_BEFORE_COMPLETE)
+    return WYRELOG_E_OK;
+  (*fired)++;
+  return WYRELOG_E_IO;
+}
+
 static void
 remount_loosen_stage (gint directory_fd, const gchar *name,
     G_GNUC_UNUSED gpointer data)
 {
   g_assert_cmpint (fchmodat (directory_fd, name, 0644, 0), ==, 0);
 }
+
+/* Binds zeta, with alpha still unstaged, as a tenant prepare interrupted
+ * between its graphs leaves the journal (2).  Returns zeta's stage path. */
+static gchar *
+remount_bind_zeta (DaemonCommit *d)
+{
+  g_autofree gchar *name = g_path_get_basename (d->stage);
+  gchar *zeta = graph_file_path (&d->f.fixture, "zeta", name);
+  gsize length = 0;
+  const gchar *bytes = g_bytes_get_data (g_ptr_array_index
+            (d->f.capture.artifact_bytes, 1), &length);
+  g_assert_true (g_file_set_contents (zeta, bytes, (gssize) length, NULL));
+  g_assert_cmpint (g_chmod (zeta, 0600), ==, 0);
+  const WylFactArtifactInventoryIdentity staged = darwin_file_identity (zeta);
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d->policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
+        (&journal, "zeta", &staged), ==, WYRELOG_E_OK);
+  remount_journal_cas (d->policy, 1, &journal);
+  return zeta;
+}
+
+/* Every graph's main and stage are recorded, on the one device recorded. */
+static void
+remount_expect_recorded (DaemonCommit *d, guint64 recorded)
+{
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d->policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
+  for (guint i = 0; i < journal.graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, i);
+    g_assert_cmpuint (graph->expected_main_identity.domain, ==, recorded);
+    g_assert_cmpuint (graph->staged_main_identity.domain, ==, recorded);
+  }
+}
+
+/* A begin repeated after a remount mints its main on the new device, so it
+ * is not the stored journal: refused as in progress, the journal kept.  The
+ * operation goes on under its ID. */
+static void
+remount_expect_begin_kept (DaemonCommit *d)
+{
+  g_autoptr (GBytes) begun = daemon_commit_journal_bytes (d, 1);
+  daemon_commit_expect (d, "begin", 0, 409, "restore_in_progress");
+  assert_restore_journal_unchanged (d->policy, daemon_commit_operation,
+      begun, 1);
+  daemon_commit_expect_state (d, "status", 0, "preparing", 1);
+}
+
+/* resume at 5 failing before promotion's transaction: FINALIZED (20). */
+static void
+remount_finalize_interrupted (DaemonCommit *d)
+{
+  FinalizeProbe probe = {
+    .act_at = PROMOTE_BEFORE_TRANSACTION, .action = FINALIZE_PROBE_FAIL,
+    .seen = g_ptr_array_new_with_free_func (g_free),
+  };
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (finalize_probe_checkpoint, &probe);
+  daemon_commit_expect (d, "resume", 5, 500, "restore_operation_failed");
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (NULL, NULL);
+  g_assert_cmpuint (probe.hits, ==, 1);
+  g_ptr_array_unref (probe.seen);
+}
 #endif
+
+/* #1303: a graph restore that a remount interrupts, committed after it.
+ *   begun-prepare    begun (1); prepared, admitted and resumed after it
+ *   prepared-commit  prepared (3); bound and admitted after it, so
+ *                    admission compares recorded identities
+ *   decided          COMMIT decided (5); every step runs after it
+ *   synced-unknown   the first step begun and its flush done but not
+ *                    recorded (6)
+ *   finalized        finalized, not promoted (20)
+ *   finalized-twice  decided, remounted, finalized, remounted again
+ * Each keeps the first device in its journal.  From the decision on, abort
+ * stays refused with the journal unchanged. */
+static void
+test_remount_graph_commit (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  const gchar *mode = data;
+  DaemonCommit d = { .begun_only = g_str_equal (mode, "begun-prepare") };
+  daemon_commit_init (&d);
+  const guint64 recorded = d.alpha_main_before.domain;
+  g_autofree gchar *replacement = NULL;
+  guint64 revision = 5;
+  if (g_str_equal (mode, "begun-prepare")) {
+    remount_daemon_restart (&d);
+    remount_expect_begin_kept (&d);
+    daemon_commit_expect_state (&d, "prepare", 1, "prepared", 3);
+    remount_expect_recorded (&d, recorded);
+    replacement = daemon_commit_decide (&d);
+  } else if (g_str_equal (mode, "prepared-commit")) {
+    remount_daemon_restart (&d);
+    replacement = daemon_commit_decide (&d);
+  } else {
+    replacement = daemon_commit_decide (&d);
+    if (g_str_equal (mode, "synced-unknown")) {
+      gboolean fired = FALSE;
+      wyl_fact_offline_restore_graph_commit_sync_staged_set_checkpoint_for_test
+        (fail_sync_staged_after_fsync_once, &fired);
+      daemon_commit_expect (&d, "resume", 5, 500,
+          "restore_operation_failed");
+      wyl_fact_offline_restore_graph_commit_sync_staged_set_checkpoint_for_test
+        (NULL, NULL);
+      g_assert_true (fired);
+      revision = 6;
+    } else if (g_str_equal (mode, "finalized")) {
+      remount_finalize_interrupted (&d);
+      revision = 20;
+    }
+    g_autoptr (GBytes) before = daemon_commit_journal_bytes (&d, revision);
+    remount_daemon_restart (&d);
+    daemon_commit_expect (&d, "abort", revision, 403, "restore_refused");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        before, revision);
+    if (g_str_equal (mode, "finalized-twice")) {
+      remount_finalize_interrupted (&d);
+      revision = 20;
+      g_autoptr (GBytes) finalized = daemon_commit_journal_bytes (&d, 20);
+      remount_expect_recorded (&d, recorded);
+      remount_daemon_restart_as (&d, "again");
+      g_assert_cmpuint (remount_device (d.f.fixture.root), !=, recorded);
+      assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+          finalized, 20);
+    }
+  }
+  daemon_commit_expect_state (&d, "resume", revision, "committed", 22);
+  daemon_commit_assert_completed (&d, replacement);
+  g_autofree gchar *main_path = graph_file_path (&d.f.fixture, "alpha",
+          "facts.duckdb");
+  g_assert_cmpuint (darwin_file_identity (main_path).object, !=,
+      d.alpha_main_before.object);
+  daemon_commit_clear (&d);
+#endif
+}
+
+/* #1303: a restore begun (1) before a remount and aborted after it, with no
+ * stage of its own: the decision alone abandons the graph. */
+static void
+test_remount_begun_abort (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { .begun_only = TRUE };
+  daemon_commit_init (&d);
+  remount_daemon_restart (&d);
+  remount_expect_begin_kept (&d);
+  remount_expect_aborted (&d, 1, 2);
+  daemon_commit_clear (&d);
+#endif
+}
+
+/* #1303: a tenant restore prepared (5) after a remount, begun with nothing
+ * staged (1) or with its second graph already bound (2).  Each graph's
+ * import compares its live main with the recorded one, and each stage bound
+ * earlier is reopened by its recorded identity.  The commit steps are not
+ * anchored for a tenant yet, so it ends in an abort. */
+static void
+test_remount_tenant_prepare (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  const gboolean bound = g_str_equal (data, "one-bound");
+  DaemonCommit d = { .tenant = TRUE, .begun_only = TRUE };
+  daemon_commit_init (&d);
+  const guint64 recorded = d.alpha_main_before.domain;
+  if (bound) {
+    g_autofree gchar *zeta = remount_bind_zeta (&d);
+    g_assert_cmpuint (darwin_file_identity (zeta).domain, ==, recorded);
+  }
+  remount_daemon_restart (&d);
+  daemon_commit_expect_state (&d, "prepare", bound ? 2 : 1, "prepared", 5);
+  remount_expect_recorded (&d, recorded);
+  remount_expect_aborted (&d, 5, 10);
+  daemon_commit_clear (&d);
+#endif
+}
+
+/* #1303: decided (5), then after the remount the stage is replaced by a copy
+ * of itself.  resume's first capture does not compare the stage, so its first
+ * step is begun (6) and then refused, with nothing applied or recorded, as
+ * without a remount; a retry is refused with the journal unchanged.  The
+ * genuine stage back, it commits. */
+static void
+test_remount_refuse_decided_resume (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { 0 };
+  daemon_commit_init (&d);
+  g_autofree gchar *replacement = daemon_commit_decide (&d);
+  remount_daemon_restart (&d);
+  g_autofree gchar *parked = g_build_filename (d.bundle_root, "parked", NULL);
+  substitute_with_copy (d.stage, parked);
+  daemon_commit_expect (&d, "resume", 5, 403, "restore_refused");
+  g_autoptr (GBytes) begun = daemon_commit_journal_bytes (&d, 6);
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decode (begun, &journal),
+      ==, WYRELOG_E_OK);
+  const WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (journal.graphs, 0);
+  g_assert_cmpint (graph->attempt, ==,
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+  g_assert_cmpint (graph->pending_op, ==,
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_SYNC_STAGED);
+  daemon_commit_expect (&d, "resume", 6, 403, "restore_refused");
+  assert_restore_journal_unchanged (d.policy, daemon_commit_operation, begun,
+      6);
+  g_assert_cmpint (g_rename (parked, d.stage), ==, 0);
+  daemon_commit_expect_state (&d, "resume", 6, "committed", 22);
+  daemon_commit_assert_completed (&d, replacement);
+  daemon_commit_clear (&d);
+#endif
+}
+
+/* #1303: decided (5), then the fact root and its policy store served from a
+ * copy on another volume at the same path.  resume is refused there with the
+ * journal unchanged; back on the first volume, it commits. */
+static void
+test_remount_refuse_other_volume (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { 0 };
+  daemon_commit_init (&d);
+  g_autofree gchar *replacement = daemon_commit_decide (&d);
+  g_autoptr (GBytes) decided = daemon_commit_journal_bytes (&d, 5);
+  remount_daemon_restart_as (&d, "other");
+  daemon_commit_expect (&d, "resume", 5, 403, "restore_refused");
+  assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+      decided, 5);
+  remount_daemon_restart_as (&d, "orig");
+  daemon_commit_expect_state (&d, "resume", 5, "committed", 22);
+  daemon_commit_assert_completed (&d, replacement);
+  daemon_commit_clear (&d);
+#endif
+}
 
 /* #1303: a restore undecided at the remount aborts after it.
  *   graph   prepared (3): decided, begun, retired (6)
@@ -37689,20 +38038,7 @@ test_remount_refuse_tenant_mixed_abort (void)
     return;
   DaemonCommit d = { .tenant = TRUE, .begun_only = TRUE };
   daemon_commit_init (&d);
-  g_autofree gchar *name = g_path_get_basename (d.stage);
-  g_autofree gchar *zeta = graph_file_path (&d.f.fixture, "zeta", name);
-  gsize length = 0;
-  const gchar *bytes = g_bytes_get_data (g_ptr_array_index
-            (d.f.capture.artifact_bytes, 1), &length);
-  g_assert_true (g_file_set_contents (zeta, bytes, (gssize) length, NULL));
-  g_assert_cmpint (g_chmod (zeta, 0600), ==, 0);
-  const WylFactArtifactInventoryIdentity staged = darwin_file_identity (zeta);
-  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
-  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
-      daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
-  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
-        (&journal, "zeta", &staged), ==, WYRELOG_E_OK);
-  remount_journal_cas (d.policy, 1, &journal);
+  g_autofree gchar *zeta = remount_bind_zeta (&d);
   g_autoptr (GBytes) before = daemon_commit_journal_bytes (&d, 2);
 
   remount_daemon_restart (&d);
@@ -37721,6 +38057,8 @@ test_remount_refuse_tenant_mixed_abort (void)
  *   graph-aborting     decided and begun (5), the retire never executed:
  *                      what a binary without the lens leaves when it aborts
  *                      a remounted restore
+ *   graph-retired      begun (5) and the stage unlinked, its completion
+ *                      never recorded
  *   graph-not-applied  the retire recorded NOT_APPLIED (6)
  *   tenant-aborting    decided, and the first graph begun (7) */
 static void
@@ -37734,6 +38072,7 @@ test_remount_recover_abort (gconstpointer data)
     return;
   const gchar *mode = data;
   const gboolean not_applied = g_str_equal (mode, "graph-not-applied");
+  const gboolean retired = g_str_equal (mode, "graph-retired");
   DaemonCommit d = { .tenant = g_str_equal (mode, "tenant-aborting") };
   daemon_commit_init (&d);
   const guint64 prepared = d.tenant ? 5 : 3;
@@ -37749,13 +38088,15 @@ test_remount_recover_abort (gconstpointer data)
     g_assert_cmpint (g_chmod (d.stage, 0600), ==, 0);
   } else {
     wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test
-      (remount_fail_after_begin, &fired);
+      (retired ? remount_fail_before_complete : remount_fail_after_begin,
+        &fired);
     daemon_commit_expect (&d, "abort", prepared, 500,
         "restore_operation_failed");
     wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test (NULL,
         NULL);
     g_assert_cmpuint (fired, ==, 1);
   }
+  g_assert_cmpint (g_file_test (d.stage, G_FILE_TEST_EXISTS), ==, !retired);
   const guint64 residue = prepared + (not_applied ? 3 : 2);
   g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
   g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
@@ -40087,6 +40428,33 @@ main (int argc, char **argv)
       test_remount_graph_completed);
   g_test_add_func ("/fact-offline-backup-source/remount/lens/retire-stage",
       test_remount_lens_retire_stage);
+  {
+    static const gchar *const remount_commit_modes[] = {
+      "begun-prepare", "prepared-commit", "decided", "synced-unknown",
+      "finalized", "finalized-twice",
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (remount_commit_modes); i++) {
+      g_autofree gchar *path = g_strconcat
+            ("/fact-offline-backup-source/remount/graph/",
+              remount_commit_modes[i], NULL);
+      g_test_add_data_func (path, remount_commit_modes[i],
+          test_remount_graph_commit);
+    }
+  }
+  g_test_add_func ("/fact-offline-backup-source/remount/graph/begun-abort",
+      test_remount_begun_abort);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/tenant/begun-prepare", "begun",
+      test_remount_tenant_prepare);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/tenant/one-bound-prepare",
+      "one-bound", test_remount_tenant_prepare);
+  g_test_add_func ("/fact-offline-backup-source/remount/refuse/"
+      "decided-substituted-stage", test_remount_refuse_decided_resume);
+  g_test_add_func ("/fact-offline-backup-source/remount/refuse/other-volume",
+      test_remount_refuse_other_volume);
+  g_test_add_func ("/fact-offline-backup-source/remount/refuse/read-only",
+      test_remount_refuse_read_only);
   g_test_add_data_func
     ("/fact-offline-backup-source/remount/graph/prepared-abort", "graph",
       test_remount_undecided_abort);
@@ -40107,6 +40475,9 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/remount/recover/graph-aborting",
       "graph-aborting", test_remount_recover_abort);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/recover/graph-retired",
+      "graph-retired", test_remount_recover_abort);
   g_test_add_data_func
     ("/fact-offline-backup-source/remount/recover/graph-not-applied",
       "graph-not-applied", test_remount_recover_abort);

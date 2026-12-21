@@ -804,6 +804,21 @@ witness_open (WitnessFixture *fixture,
              old_main, slot, out_witness);
 }
 
+/* The evidence with one field changed, the volume UUID (24) or the graph
+ * directory's file ID (40): it still decodes for uuid, so what refuses it is
+ * the comparison with the object. */
+static WylFactGraphDarwinOperationEvidence
+evidence_flipped (const WylFactGraphDarwinOperationEvidence *evidence,
+    const gchar *uuid, gsize offset)
+{
+  WylFactGraphDarwinOperationEvidence flipped = *evidence;
+  flipped.bytes[offset] ^= 0x01u;
+  WylFactGraphDarwinOperationEvidence decoded = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_evidence_decode (flipped.bytes,
+      sizeof flipped.bytes, uuid, &decoded), ==, WYRELOG_E_OK);
+  return flipped;
+}
+
 static void
 assert_witness_open_refused (WitnessFixture *fixture,
     const WylFactGraphDarwinOperationEvidence *evidence,
@@ -882,6 +897,12 @@ test_provisioned_restore_witness_evidence (void)
   /* Evidence that does not describe this object. */
   WylFactGraphDarwinOperationEvidence flipped = f.evidence;
   flipped.bytes[55] ^= 0x01u;
+  assert_witness_open_refused (&f, &flipped, &f.old_main,
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, WYRELOG_E_POLICY);
+  flipped = evidence_flipped (&f.evidence, operation_uuid, 24);
+  assert_witness_open_refused (&f, &flipped, &f.old_main,
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, WYRELOG_E_POLICY);
+  flipped = evidence_flipped (&f.evidence, operation_uuid, 40);
   assert_witness_open_refused (&f, &flipped, &f.old_main,
       WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, WYRELOG_E_POLICY);
   WitnessFixture foreign_operation;
@@ -1183,6 +1204,12 @@ test_provisioned_restore_witness_rollback (void)
   /* Evidence and pins that do not describe this object. */
   WylFactGraphDarwinOperationEvidence flipped = f.evidence;
   flipped.bytes[55] ^= 0x01u;
+  assert_witness_open_refused (&f, &flipped, &f.old_main, rollback_slot,
+      WYRELOG_E_POLICY);
+  flipped = evidence_flipped (&f.evidence, operation_uuid, 24);
+  assert_witness_open_refused (&f, &flipped, &f.old_main, rollback_slot,
+      WYRELOG_E_POLICY);
+  flipped = evidence_flipped (&f.evidence, operation_uuid, 40);
   assert_witness_open_refused (&f, &flipped, &f.old_main, rollback_slot,
       WYRELOG_E_POLICY);
   WylFactArtifactInventoryIdentity shifted = f.old_main;
@@ -1827,6 +1854,12 @@ test_restore_replacement_evidence_compare (void)
 
   WylFactGraphDarwinOperationEvidence altered = evidence;
   altered.bytes[55] ^= 0x01u;
+  g_assert_cmpint (replacement_compare (&f, replacement_uuid, &f.staged,
+      f.logical_bytes, f.checksum, &altered), ==, WYRELOG_E_POLICY);
+  altered = evidence_flipped (&evidence, replacement_uuid, 24);
+  g_assert_cmpint (replacement_compare (&f, replacement_uuid, &f.staged,
+      f.logical_bytes, f.checksum, &altered), ==, WYRELOG_E_POLICY);
+  altered = evidence_flipped (&evidence, replacement_uuid, 40);
   g_assert_cmpint (replacement_compare (&f, replacement_uuid, &f.staged,
       f.logical_bytes, f.checksum, &altered), ==, WYRELOG_E_POLICY);
   g_assert_cmpint (replacement_compare (&f, replacement_uuid, &f.staged,
