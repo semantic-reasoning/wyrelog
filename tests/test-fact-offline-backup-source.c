@@ -6865,17 +6865,27 @@ test_tenant_rollback_partial_progress (void)
   g_assert_cmpint (wyl_fact_offline_restore_tenant_rollback_run
         (f.fixture.policy, f.fixture.root, f.fixture.runtime,
       session_operation, 3, 0, &committed), ==, WYRELOG_E_POLICY);
-  g_assert_false (g_file_test (alpha, G_FILE_TEST_EXISTS));
+#ifdef __APPLE__
+  /* #1303: macOS proves zeta before alpha's decision, so nothing changed. */
+  const gboolean decided = FALSE;
+#else
+  const gboolean decided = TRUE;
+#endif
+  g_assert_cmpint (g_file_test (alpha, G_FILE_TEST_EXISTS), ==, !decided);
   g_assert_cmpint (g_stat (zeta, &foreign_after), ==, 0);
   g_assert_cmpuint (foreign_after.st_ino, ==, foreign_before.st_ino);
   g_auto (WylFactOfflineRestoreJournal) pending = { 0 };
   g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
         (f.fixture.policy, session_operation, &pending), ==, WYRELOG_E_OK);
   g_assert_cmpint (((WylFactOfflineRestoreJournalGraph *)
-      g_ptr_array_index (pending.graphs, 0))->transition_state, ==,
-      WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_ABANDONED);
-  g_assert_cmpint (pending.decision, ==,
-      WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK);
+      g_ptr_array_index (pending.graphs, 0))->transition_state, ==, decided
+      ? WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_ABANDONED
+      : WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY);
+  g_assert_cmpint (pending.decision, ==, decided
+      ? WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK
+      : WYL_FACT_OFFLINE_RESTORE_DECISION_NONE);
+  if (!decided)
+    g_assert_cmpuint (pending.revision, ==, 3);
   g_assert_cmpint (g_remove (zeta), ==, 0);
   g_assert_cmpint (g_rename (parked, zeta), ==, 0);
   for (guint i = 0; i < 2; i++)
@@ -7238,6 +7248,119 @@ test_graph_rollback_rejects (gconstpointer data)
   session_fixture_clear (&f);
 }
 
+#ifdef __APPLE__
+/* path becomes a copy of itself, so the same bytes under a new file ID;
+ * the original goes to parked. */
+static void
+substitute_with_copy (const gchar *path, const gchar *parked)
+{
+  g_autofree gchar *bytes = NULL;
+  gsize length = 0;
+  GStatBuf before = { 0 }, after = { 0 };
+  g_assert_cmpint (g_stat (path, &before), ==, 0);
+  g_assert_cmpint (g_rename (path, parked), ==, 0);
+  g_assert_true (g_file_get_contents (parked, &bytes, &length, NULL));
+  g_assert_true (g_file_set_contents (path, bytes, (gssize) length, NULL));
+  g_assert_cmpint (g_chmod (path, 0600), ==, 0);
+  g_assert_cmpint (g_stat (path, &after), ==, 0);
+  g_assert_cmpuint (after.st_ino, !=, before.st_ino);
+}
+#endif
+
+/* #1303: macOS proves the retire before it decides ROLLBACK, so a stage
+ * substituted by its own bytes is refused with the journal unchanged and
+ * undecided; the genuine stage back at its name, the same abort finishes.
+ * tenant substitutes the second graph's stage, which must be refused before
+ * the first graph's decision. */
+static void
+test_rollback_refused_before_decision (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("the read-only proof before the decision is macOS only");
+#else
+  const gboolean tenant = g_str_equal (data, "tenant");
+  SessionFixture f = { 0 };
+  if (tenant)
+    session_fixture_init (&f, "success");
+  else
+    session_fixture_init_selected (&f, "success", "zeta");
+  g_autofree gchar *stage = session_stage_path (&f, "zeta");
+  g_autofree gchar *parked = g_build_filename (f.fixture.root,
+          "parked-stage", NULL);
+  g_autoptr (GBytes) before = session_journal_bytes (&f);
+  substitute_with_copy (stage, parked);
+  g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+  for (guint i = 0; i < 2; i++) {
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, 0, &committed), ==, WYRELOG_E_POLICY);
+    g_assert_null (committed.graphs);
+    g_autoptr (GBytes) after = session_journal_bytes (&f);
+    g_assert_true (g_bytes_equal (before, after));
+  }
+  g_assert_cmpint (g_rename (parked, stage), ==, 0);
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+        (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+      session_operation, 0, &committed), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_recovery (&committed), ==,
+      WYL_FACT_OFFLINE_RESTORE_RECOVERY_COMPLETE);
+  g_assert_false (g_file_test (stage, G_FILE_TEST_EXISTS));
+  g_clear_pointer (&f.journal_before, g_bytes_unref);
+  session_fixture_clear (&f);
+#endif
+}
+
+/* #1303: an orphan stage (#1407) whose own shape and bytes are right, beside
+ * an entry the retire's inventory refuses.  Admitting the orphan decides
+ * ROLLBACK, so macOS refuses it first, with the journal and every stage as
+ * they were; the entry gone, the same abort finishes.  tenant has the orphan
+ * as its second graph, behind a bound first one. */
+static void
+test_rollback_orphan_stray_entry (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("the read-only proof before the decision is macOS only");
+#else
+  const gboolean tenant = g_str_equal (data, "tenant");
+  SessionFixture f = { 0 };
+  if (tenant)
+    session_fixture_init (&f, "partial-staging");
+  else
+    session_fixture_init_selected (&f, "coordinator", "zeta");
+  WylFactArtifactInventoryIdentity identity = { 0 };
+  session_finalize_stage (&f, 1, &identity);
+  g_autofree gchar *alpha = session_stage_path (&f, "alpha");
+  g_autofree gchar *zeta = session_stage_path (&f, "zeta");
+  g_autofree gchar *stray = graph_file_path (&f.fixture, "zeta",
+          "stray-entry");
+  rollback_write_foreign (stray);
+  g_autoptr (GBytes) before = session_journal_bytes (&f);
+  g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+        (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+      session_operation, 0, &committed), ==, WYRELOG_E_POLICY);
+  g_assert_null (committed.graphs);
+  g_autoptr (GBytes) after = session_journal_bytes (&f);
+  g_assert_true (g_bytes_equal (before, after));
+  g_assert_cmpint (g_file_test (alpha, G_FILE_TEST_EXISTS), ==, tenant);
+  GStatBuf kept = { 0 };
+  g_assert_cmpint (g_stat (zeta, &kept), ==, 0);
+  g_assert_cmpuint (kept.st_ino, ==, identity.object);
+  g_assert_cmpint (g_remove (stray), ==, 0);
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+        (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+      session_operation, 0, &committed), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_recovery (&committed), ==,
+      WYL_FACT_OFFLINE_RESTORE_RECOVERY_COMPLETE);
+  g_assert_false (g_file_test (alpha, G_FILE_TEST_EXISTS));
+  g_assert_false (g_file_test (zeta, G_FILE_TEST_EXISTS));
+  g_clear_pointer (&f.journal_before, g_bytes_unref);
+  session_fixture_clear (&f);
+#endif
+}
+
 #ifdef WYL_TEST_HANDLE_SEAMS
 typedef struct
 {
@@ -7310,6 +7433,79 @@ test_graph_rollback_crash (gconstpointer data)
   g_clear_pointer (&f.journal_before, g_bytes_unref);
   f.journal_before = session_journal_bytes (&f);
   session_fixture_clear (&f);
+}
+
+#ifdef __APPLE__
+typedef struct
+{
+  const gchar *stage;
+  const gchar *parked;
+  guint calls;
+} LateSubstitute;
+
+static wyrelog_error_t
+substitute_after_decision (WylFactOfflineRestoreRollbackCheckpoint point,
+    gpointer user_data)
+{
+  LateSubstitute *late = user_data;
+  if (point == WYL_FACT_OFFLINE_RESTORE_ROLLBACK_AFTER_DECISION
+      && late->calls++ == 0)
+    substitute_with_copy (late->stage, late->parked);
+  return WYRELOG_E_OK;
+}
+#endif
+
+/* #1303: a second stage substituted once both graphs were proven and the
+ * first decided.  The first graph is retired and the second refused at its
+ * begin; the proof never runs again on a decided journal, so with the
+ * genuine stage back the retry skips the first and finishes. */
+static void
+test_rollback_refused_after_decision (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("tenant-partial-progress covers this off macOS");
+#else
+  SessionFixture f = { 0 };
+  session_fixture_init (&f, "success");
+  g_autofree gchar *alpha = session_stage_path (&f, "alpha");
+  g_autofree gchar *zeta = session_stage_path (&f, "zeta");
+  g_autofree gchar *parked = g_build_filename (f.fixture.root,
+          "parked-stage", NULL);
+  LateSubstitute late = { .stage = zeta, .parked = parked };
+  wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test
+    (substitute_after_decision, &late);
+  g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+        (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+      session_operation, 0, &committed), ==, WYRELOG_E_POLICY);
+  wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test (NULL,
+      NULL);
+  g_assert_cmpuint (late.calls, ==, 1);
+  g_assert_null (committed.graphs);
+  g_assert_false (g_file_test (alpha, G_FILE_TEST_EXISTS));
+  g_assert_true (g_file_test (zeta, G_FILE_TEST_EXISTS));
+  g_auto (WylFactOfflineRestoreJournal) pending = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+        (f.fixture.policy, session_operation, &pending), ==, WYRELOG_E_OK);
+  /* Staged at 3: the decision, alpha begun and retired, zeta begun. */
+  g_assert_cmpuint (pending.revision, ==, 7);
+  g_assert_cmpint (((WylFactOfflineRestoreJournalGraph *)
+      g_ptr_array_index (pending.graphs, 0))->transition_state, ==,
+      WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_ABANDONED);
+  g_assert_cmpint (((WylFactOfflineRestoreJournalGraph *)
+      g_ptr_array_index (pending.graphs, 1))->attempt, ==,
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+  g_assert_cmpint (g_rename (parked, zeta), ==, 0);
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+        (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+      session_operation, 0, &committed), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (committed.revision, ==, 8);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_recovery (&committed), ==,
+      WYL_FACT_OFFLINE_RESTORE_RECOVERY_COMPLETE);
+  g_assert_false (g_file_test (zeta, G_FILE_TEST_EXISTS));
+  g_clear_pointer (&f.journal_before, g_bytes_unref);
+  session_fixture_clear (&f);
+#endif
 }
 
 /* The admission CAS is the durable decision; a crash on either side of it
@@ -34041,6 +34237,8 @@ test_graph_commit_admit_macos (gconstpointer data)
 typedef struct
 {
   gboolean tenant;
+  /* Stop init after begin (1), with nothing prepared. */
+  gboolean begun_only;
   SessionFixture f;
   WylHandle *handle;
   WylDaemonRuntime daemon_runtime;
@@ -34273,12 +34471,14 @@ daemon_commit_init (DaemonCommit *d)
   d->session = soup_session_new ();
 
   const guint64 prepared = d->tenant ? 5 : 3;
-  daemon_commit_expect_state (d, "begin", 0, "preparing", 1);
-  daemon_commit_expect_state (d, "prepare", 1, "prepared", prepared);
-  d->prepared_journal = daemon_commit_journal_bytes (d, prepared);
   g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
           daemon_commit_operation);
   d->stage = graph_file_path (&d->f.fixture, "alpha", stage_name);
+  daemon_commit_expect_state (d, "begin", 0, "preparing", 1);
+  if (d->begun_only)
+    return;
+  daemon_commit_expect_state (d, "prepare", 1, "prepared", prepared);
+  d->prepared_journal = daemon_commit_journal_bytes (d, prepared);
   g_assert_true (g_file_test (d->stage, G_FILE_TEST_EXISTS));
 }
 
@@ -37220,6 +37420,364 @@ test_remount_graph_completed (void)
 }
 #endif
 
+#ifndef G_OS_WIN32
+#ifdef __APPLE__
+/* The session fixture's volume remounted, with its policy store and its
+ * runtime opened anew. */
+static void
+remount_session (SessionFixture *f)
+{
+  for (guint i = 0; i < G_N_ELEMENTS (f->snapshots); i++)
+    g_clear_pointer (&f->snapshots[i], wyl_fact_graph_snapshot_unref);
+  g_clear_pointer (&f->fixture.runtime, wyl_fact_graph_runtime_manager_unref);
+  g_clear_pointer (&f->fixture.policy, wyl_policy_store_close);
+  remount_volume (f->fixture.root);
+  tenant_bound_abort_reopen (f);
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_new (&f->fixture.runtime),
+      ==, WYRELOG_E_OK);
+}
+
+/* The abort of the session's restore, retired and released. */
+static void
+remount_session_abort (SessionFixture *f, const gchar *stage,
+    guint64 expected_revision)
+{
+  g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+        (f->fixture.policy, f->fixture.root, f->fixture.runtime,
+      session_operation, 0, &committed), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (committed.revision, ==, expected_revision);
+  g_assert_false (g_file_test (stage, G_FILE_TEST_EXISTS));
+  g_assert_cmpint (wyl_fact_offline_restore_rollback_release_run
+        (f->fixture.policy, f->fixture.root, f->fixture.runtime,
+      session_operation, expected_revision, 0), ==, WYRELOG_E_OK);
+  assert_restore_operation_aborted (f->fixture.policy, session_operation, 1);
+  g_clear_pointer (&f->journal_before, g_bytes_unref);
+}
+
+/* The journal store's compare-and-swap of a journal built by the test. */
+static void
+remount_journal_cas (wyl_policy_store_t *policy, guint64 revision,
+    const WylFactOfflineRestoreJournal *desired)
+{
+  WylFactOfflineRestoreStoreResult result
+    = WYL_FACT_OFFLINE_RESTORE_STORE_CONFLICT;
+  g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_cas (policy,
+      revision, desired, &result, &committed), ==, WYRELOG_E_OK);
+  g_assert_cmpint (result, ==, WYL_FACT_OFFLINE_RESTORE_STORE_APPLIED);
+}
+#endif
+
+/* #1303 (R-N4): RETIRE_STAGE on an anchored directory whose execute mints a
+ * live identity is a lens fault, not a foreign file.  Abort answers BUSY
+ * with the journal at its BEGIN, no NOT_APPLIED recorded and the stage kept,
+ * as often as it is retried; the lens back, it finishes. */
+static void
+test_remount_entry_lens_bypass (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  SessionFixture f = { 0 };
+  session_fixture_init_selected (&f, "success", "zeta");
+  g_autofree gchar *stage = session_stage_path (&f, "zeta");
+  remount_session (&f);
+  wyl_fact_artifact_transition_posix_set_entry_lens_bypass_for_test (TRUE);
+  for (guint i = 0; i < 2; i++) {
+    g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_rollback_recover_run
+          (f.fixture.policy, f.fixture.root, f.fixture.runtime,
+        session_operation, 0, &committed), ==, WYRELOG_E_BUSY);
+    g_assert_null (committed.graphs);
+    g_auto (WylFactOfflineRestoreJournal) begun = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (f.fixture.policy, session_operation, &begun), ==, WYRELOG_E_OK);
+    /* Prepared at 2, then the decision and the begin. */
+    g_assert_cmpuint (begun.revision, ==, 4);
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (begun.graphs, 0);
+    g_assert_cmpint (graph->attempt, ==,
+        WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+    g_assert_cmpint (graph->pending_op, ==,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETIRE_STAGE);
+    g_assert_true (g_file_test (stage, G_FILE_TEST_EXISTS));
+  }
+  wyl_fact_artifact_transition_posix_set_entry_lens_bypass_for_test (FALSE);
+  remount_session_abort (&f, stage, 5);
+  session_fixture_clear (&f);
+#endif
+}
+
+/* #1407 across a remount: a stage finalized but never bound, admitted by
+ * abort in recorded space.  mixed starts from the journal that a binary
+ * without the lens leaves of that abort: the orphan admitted under the new
+ * device beside a main recorded under the old one, and the retire begun. */
+static void
+test_remount_graph_orphan (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  SessionFixture f = { 0 };
+  session_fixture_init_selected (&f, "coordinator", "zeta");
+  g_autofree gchar *stage = session_stage_path (&f, "zeta");
+  WylFactArtifactInventoryIdentity orphan = { 0 };
+  session_finalize_stage (&f, 1, &orphan);
+  remount_session (&f);
+  if (g_str_equal (data, "mixed")) {
+    const WylFactArtifactInventoryIdentity live = darwin_file_identity (stage);
+    g_assert_cmpuint (live.object, ==, orphan.object);
+    g_assert_cmpuint (live.domain, !=, orphan.domain);
+    g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (f.fixture.policy, session_operation, &journal), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_decide (&journal,
+        WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK), ==, WYRELOG_E_OK);
+    WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal.graphs, 0);
+    graph->staged_main_identity = live;
+    graph->transition_state = WYL_FACT_ARTIFACT_MAIN_TRANSITION_STATE_READY;
+    graph->transition_terminal = FALSE;
+    graph->next_op = WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETIRE_STAGE;
+    /* The store's own writer refuses this shape since the lens, so the row
+     * is written directly. */
+    g_autoptr (GBytes) mixed = NULL;
+    g_assert_cmpint (wyl_fact_offline_restore_journal_encode (&journal,
+        &mixed), ==, WYRELOG_E_OK);
+    gsize length = 0;
+    const guint8 *bytes = g_bytes_get_data (mixed, &length);
+    sqlite3 *db = wyl_policy_store_get_db (f.fixture.policy);
+    sqlite3_stmt *update = NULL;
+    g_assert_cmpint (sqlite3_prepare_v2 (db,
+        "UPDATE fact_offline_restore_journals SET revision=2,"
+        "journal_blob=?1 WHERE operation_uuid=?2 AND revision=1;", -1,
+        &update, NULL), ==, SQLITE_OK);
+    g_assert_cmpint (sqlite3_bind_blob (update, 1, bytes, (gint) length,
+        SQLITE_TRANSIENT), ==, SQLITE_OK);
+    g_assert_cmpint (sqlite3_bind_text (update, 2, session_operation, -1,
+        SQLITE_STATIC), ==, SQLITE_OK);
+    g_assert_cmpint (sqlite3_step (update), ==, SQLITE_DONE);
+    g_assert_cmpint (sqlite3_finalize (update), ==, SQLITE_OK);
+    g_assert_cmpint (sqlite3_changes (db), ==, 1);
+    g_assert_cmpint (wyl_fact_offline_restore_journal_begin_attempt (&journal,
+        "zeta", WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETIRE_STAGE), ==,
+        WYRELOG_E_OK);
+    remount_journal_cas (f.fixture.policy, 2, &journal);
+  }
+  remount_session_abort (&f, stage, 4);
+  session_fixture_clear (&f);
+#endif
+}
+#endif
+
+#if defined(WYL_HAS_DAEMON_HTTP) && !defined(G_OS_WIN32)
+#ifdef __APPLE__
+/* The restore aborted at revision by the request, with both graphs as they
+ * were before begin. */
+static void
+remount_expect_aborted (DaemonCommit *d, guint64 revision,
+    guint64 aborted_revision)
+{
+  daemon_commit_expect_state (d, "abort", revision, "aborted",
+      aborted_revision);
+  assert_restore_operation_aborted (d->policy, daemon_commit_operation,
+      d->tenant ? 2 : 1);
+  g_assert_false (g_file_test (d->stage, G_FILE_TEST_EXISTS));
+  g_autofree gchar *alpha_main = graph_file_path (&d->f.fixture, "alpha",
+          "facts.duckdb");
+  g_assert_cmpuint (darwin_file_identity (alpha_main).object, ==,
+      d->alpha_main_before.object);
+  assert_dry_run_graph_namespace_unchanged (&d->f.fixture, "zeta",
+      d->zeta_before);
+}
+
+static wyrelog_error_t
+remount_fail_after_begin (WylFactOfflineRestoreRollbackCheckpoint point,
+    gpointer data)
+{
+  guint *fired = data;
+  if (point != WYL_FACT_OFFLINE_RESTORE_ROLLBACK_AFTER_BEGIN)
+    return WYRELOG_E_OK;
+  (*fired)++;
+  return WYRELOG_E_IO;
+}
+
+static void
+remount_loosen_stage (gint directory_fd, const gchar *name,
+    G_GNUC_UNUSED gpointer data)
+{
+  g_assert_cmpint (fchmodat (directory_fd, name, 0644, 0), ==, 0);
+}
+#endif
+
+/* #1303: a restore undecided at the remount aborts after it.
+ *   graph   prepared (3): decided, begun, retired (6)
+ *   tenant  bound (7) with admission refused: decided, and each graph begun
+ *           and retired (12) */
+static void
+test_remount_undecided_abort (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { .tenant = g_str_equal (data, "tenant") };
+  daemon_commit_init (&d);
+  if (d.tenant) {
+    gboolean refused = FALSE;
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+      (tenant_commit_callback_failure, &refused);
+    daemon_commit_expect (&d, "commit", 5, 500, "restore_operation_failed");
+    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_true (refused);
+    g_autoptr (GBytes) bound = daemon_commit_journal_bytes (&d, 7);
+  }
+  remount_daemon_restart (&d);
+  remount_expect_aborted (&d, d.tenant ? 7 : 3, d.tenant ? 12 : 6);
+  daemon_commit_clear (&d);
+#endif
+}
+
+/* #1303: after the remount the prepared stage is replaced by a copy of
+ * itself, a new file ID on the proven volume.  Abort is refused before the
+ * decision, the journal byte for byte the prepared one; the genuine stage
+ * back at its name, it aborts. */
+static void
+test_remount_refuse_prepared_abort (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { 0 };
+  daemon_commit_init (&d);
+  remount_daemon_restart (&d);
+  g_autofree gchar *parked = g_build_filename (d.bundle_root, "parked", NULL);
+  substitute_with_copy (d.stage, parked);
+  daemon_commit_expect (&d, "abort", 3, 403, "restore_refused");
+  assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+      d.prepared_journal, 3);
+  g_assert_true (g_file_test (d.stage, G_FILE_TEST_EXISTS));
+  g_assert_cmpint (g_rename (parked, d.stage), ==, 0);
+  remount_expect_aborted (&d, 3, 6);
+  daemon_commit_clear (&d);
+#endif
+}
+
+/* #1303 (R-N1): a tenant restore whose first graph never got a stage and
+ * whose second is bound to one, substituted after the remount.  The first
+ * graph alone would decide the whole journal; the second is refused before
+ * that, with the journal byte for byte unchanged.  The genuine stage back,
+ * it aborts: the decision abandons alpha, and zeta is begun and retired. */
+static void
+test_remount_refuse_tenant_mixed_abort (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { .tenant = TRUE, .begun_only = TRUE };
+  daemon_commit_init (&d);
+  g_autofree gchar *name = g_path_get_basename (d.stage);
+  g_autofree gchar *zeta = graph_file_path (&d.f.fixture, "zeta", name);
+  gsize length = 0;
+  const gchar *bytes = g_bytes_get_data (g_ptr_array_index
+            (d.f.capture.artifact_bytes, 1), &length);
+  g_assert_true (g_file_set_contents (zeta, bytes, (gssize) length, NULL));
+  g_assert_cmpint (g_chmod (zeta, 0600), ==, 0);
+  const WylFactArtifactInventoryIdentity staged = darwin_file_identity (zeta);
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpint (wyl_fact_offline_restore_journal_bind_staged_identity
+        (&journal, "zeta", &staged), ==, WYRELOG_E_OK);
+  remount_journal_cas (d.policy, 1, &journal);
+  g_autoptr (GBytes) before = daemon_commit_journal_bytes (&d, 2);
+
+  remount_daemon_restart (&d);
+  g_autofree gchar *parked = g_build_filename (d.bundle_root, "parked", NULL);
+  substitute_with_copy (zeta, parked);
+  daemon_commit_expect (&d, "abort", 2, 403, "restore_refused");
+  assert_restore_journal_unchanged (d.policy, daemon_commit_operation, before,
+      2);
+  g_assert_cmpint (g_rename (parked, zeta), ==, 0);
+  remount_expect_aborted (&d, 2, 5);
+  daemon_commit_clear (&d);
+#endif
+}
+
+/* #1303: journals an interrupted abort left before the remount.
+ *   graph-aborting     decided and begun (5), the retire never executed:
+ *                      what a binary without the lens leaves when it aborts
+ *                      a remounted restore
+ *   graph-not-applied  the retire recorded NOT_APPLIED (6)
+ *   tenant-aborting    decided, and the first graph begun (7) */
+static void
+test_remount_recover_abort (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  const gchar *mode = data;
+  const gboolean not_applied = g_str_equal (mode, "graph-not-applied");
+  DaemonCommit d = { .tenant = g_str_equal (mode, "tenant-aborting") };
+  daemon_commit_init (&d);
+  const guint64 prepared = d.tenant ? 5 : 3;
+  guint fired = 0;
+  if (not_applied) {
+    wyl_fact_artifact_transition_posix_set_test_fault
+      (WYL_FACT_ARTIFACT_TRANSITION_POSIX_TEST_FAULT_EXECUTE_ENTRY_SUBSTITUTE);
+    wyl_fact_artifact_transition_posix_set_test_post_open_hook
+      (remount_loosen_stage, NULL);
+    daemon_commit_expect (&d, "abort", prepared, 403, "restore_refused");
+    wyl_fact_artifact_transition_posix_set_test_post_open_hook (NULL,
+        NULL);
+    g_assert_cmpint (g_chmod (d.stage, 0600), ==, 0);
+  } else {
+    wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test
+      (remount_fail_after_begin, &fired);
+    daemon_commit_expect (&d, "abort", prepared, 500,
+        "restore_operation_failed");
+    wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test (NULL,
+        NULL);
+    g_assert_cmpuint (fired, ==, 1);
+  }
+  const guint64 residue = prepared + (not_applied ? 3 : 2);
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.revision, ==, residue);
+  g_assert_cmpint (journal.decision, ==,
+      WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK);
+  const WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (journal.graphs, 0);
+  g_assert_cmpint (graph->attempt, ==, not_applied
+      ? WYL_FACT_OFFLINE_RESTORE_ATTEMPT_COMPLETED
+      : WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+  remount_daemon_restart (&d);
+  /* The begun retire completes (+1), a recorded one begins again (+2), and
+   * a tenant's second graph is begun and retired (+2). */
+  remount_expect_aborted (&d, residue,
+      residue + (not_applied ? 2 : 1) + (d.tenant ? 2 : 0));
+  daemon_commit_clear (&d);
+#endif
+}
+#endif
+
 int
 main (int argc, char **argv)
 {
@@ -37724,7 +38282,22 @@ main (int argc, char **argv)
     g_test_add_data_func (path, rollback_rejections[i],
         test_graph_rollback_rejects);
   }
+  g_test_add_data_func
+    ("/fact-offline-backup-source/rollback/refused-before-decision/graph",
+      "graph", test_rollback_refused_before_decision);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/rollback/refused-before-decision/tenant",
+      "tenant", test_rollback_refused_before_decision);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/rollback/orphan-stray-entry/graph",
+      "graph", test_rollback_orphan_stray_entry);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/rollback/orphan-stray-entry/tenant",
+      "tenant", test_rollback_orphan_stray_entry);
 #ifdef WYL_TEST_HANDLE_SEAMS
+  g_test_add_func
+    ("/fact-offline-backup-source/rollback/refused-after-decision",
+      test_rollback_refused_after_decision);
   const gchar *rollback_crashes[] = { "decision", "begin", "complete", "sync" };
   for (guint i = 0; i < G_N_ELEMENTS (rollback_crashes); i++) {
     g_autofree gchar *path = g_strconcat
@@ -39514,6 +40087,35 @@ main (int argc, char **argv)
       test_remount_graph_completed);
   g_test_add_func ("/fact-offline-backup-source/remount/lens/retire-stage",
       test_remount_lens_retire_stage);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/graph/prepared-abort", "graph",
+      test_remount_undecided_abort);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/graph/orphan-abort", "orphan",
+      test_remount_graph_orphan);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/tenant/bound-abort", "tenant",
+      test_remount_undecided_abort);
+  g_test_add_func ("/fact-offline-backup-source/remount/refuse/"
+      "prepared-abort-substituted-stage", test_remount_refuse_prepared_abort);
+  g_test_add_func
+    ("/fact-offline-backup-source/remount/refuse/tenant-mixed-abort",
+      test_remount_refuse_tenant_mixed_abort);
+  g_test_add_func
+    ("/fact-offline-backup-source/remount/refuse/entry-lens-bypass",
+      test_remount_entry_lens_bypass);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/recover/graph-aborting",
+      "graph-aborting", test_remount_recover_abort);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/recover/graph-not-applied",
+      "graph-not-applied", test_remount_recover_abort);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/recover/tenant-aborting",
+      "tenant-aborting", test_remount_recover_abort);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/remount/recover/graph-mixed-device",
+      "mixed", test_remount_graph_orphan);
   /* Its own meson test, as the main run has no time left
    * (tests/meson.build). */
   const gchar *daemon_macos_commit_modes[] = {
