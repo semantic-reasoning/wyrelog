@@ -529,13 +529,12 @@ if get_option('enable_fact_store').allowed() and \
     # tenant-commit-resume-v5 here on macOS too, about 14 seconds more.
     timeout : 1200,
   )
-  # The tenant bind to the old provisioning operations.  #1303 U6-12 runs
-  # its 19 cases on macOS too: 43.0 seconds alone and 107.2 inside the
-  # full run on one Apple M2 Max, past the former 90.
   # The macOS remount cases (#1303), on APFS disk images that
   # tests/darwin-remount-run.sh remounts under a new st_dev, one process per
   # case; registered everywhere, they skip without its hook.  Serial: the
-  # wrapper attaches and detaches images.  Two cases took about 16 seconds
+  # wrapper attaches and detaches images.  Last: a serial test makes the
+  # runner drain first and then start a dozen of the long restore suites
+  # below at once, which slowed them.  Two cases took about 16 seconds
   # with calibration on one Apple M2 Max.
   if host_machine.system() == 'darwin' and \
       get_option('enable_darwin_remount_tests').enabled()
@@ -544,14 +543,20 @@ if get_option('enable_fact_store').allowed() and \
               test_offline_backup_source.full_path()],
       depends : test_offline_backup_source,
       is_parallel : false,
+      priority : -10,
       timeout : 1800,
     )
   endif
+  # The tenant bind to the old provisioning operations.  #1303 U6-12 runs
+  # its 19 cases on macOS too: 43 seconds alone on one Apple M2 Max.  Inside
+  # the full run they took 107 seconds then and 143 to 153 later, and 173 to
+  # over 180 while the remount suite above ran just before them, so the
+  # timeout is about twice that.
   test('fact-offline-restore-tenant-old-binding', test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/tenant-provisioned-binding'],
     protocol : 'tap',
-    timeout : 180,
+    timeout : 360,
   )
   # Abort of a tenant journal bound to its old provisioning operations
   # (#1575).  Each case binds and then aborts a whole two-graph tenant
