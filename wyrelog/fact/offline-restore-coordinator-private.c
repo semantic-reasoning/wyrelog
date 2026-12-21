@@ -405,10 +405,49 @@ wyl_fact_offline_restore_import_set_checkpoint_for_test
 }
 #endif
 
+#ifdef __APPLE__
+/* #1303: GRAPH's recorded main as the live volume names it.  A backup source
+ * knows no journal and mints its main on the live device, so the import
+ * compares both sides there.  The anchor proves this is the graph's
+ * directory on its volume before the device is translated; a main on any
+ * other device stays as recorded and is refused by the compare. */
+static wyrelog_error_t
+import_darwin_live_main (wyl_policy_store_t *policy, const gchar *fact_root,
+    WylFactRootWriterLease *lease, const gchar *tenant_id,
+    const WylFactOfflineRestoreJournalGraph *graph,
+    WylFactArtifactInventoryIdentity *out_main)
+{
+  WylFactGraphResolver resolver = WYL_FACT_GRAPH_RESOLVER_INIT;
+  WylFactGraphDirectory directory = WYL_FACT_GRAPH_DIRECTORY_INIT;
+  WylFactGraphLocator locator = { 0 };
+  wyrelog_error_t rc = wyl_fact_graph_resolver_open (fact_root, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_root_writer_lease_authorizes_resolver (lease, &resolver);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_locator_init (&locator, tenant_id, graph->graph_id);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_resolver_open_directory (&resolver, &locator, FALSE,
+            &directory);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_active_graph (policy,
+            tenant_id, graph, &directory);
+  if (rc == WYRELOG_E_OK) {
+    *out_main = graph->expected_main_identity;
+    out_main->domain = wyl_fact_graph_darwin_lens_to_live
+          (&directory.darwin_lens, out_main->domain);
+  }
+  wyl_fact_graph_directory_clear (&directory);
+  wyl_fact_graph_locator_clear (&locator);
+  wyl_fact_graph_resolver_clear (&resolver);
+  return rc;
+}
+#endif
+
 static wyrelog_error_t
 import_check_destination (wyl_policy_store_t *policy,
     WylFactGraphRuntimeManager *runtime, const WylFactGraphKey *key,
     WylFactOfflineBackupSource *destination,
+    const WylFactArtifactInventoryIdentity *expected_main,
     const WylFactOfflineRestoreJournal *journal, GBytes *journal_bytes)
 {
   wyrelog_error_t rc = wyl_fact_offline_backup_source_revalidate (destination);
@@ -442,7 +481,8 @@ import_check_destination (wyl_policy_store_t *policy,
       || authority.tenant_reconciliation_generation != journal->destination_tenant_reconciliation_generation
       || authority.graph_lifecycle_generation != graph->destination_lifecycle_generation
       || authority.graph_reconciliation_generation != graph->destination_reconciliation_generation
-      || !wyl_fact_artifact_inventory_identity_equal (&authority.main_identity, &graph->expected_main_identity)))
+      || !wyl_fact_artifact_inventory_identity_equal
+        (&authority.main_identity, expected_main)))
     rc = WYRELOG_E_POLICY;
   g_auto (WylFactOfflineRestoreJournal) current = { 0 };
   g_autoptr (GBytes) current_bytes = NULL;
@@ -532,6 +572,14 @@ wyl_fact_offline_restore_graph_import_run
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_offline_backup_source_new_for_graph_with_lease (policy, fact_root,
             runtime_manager, tenant_id, graph_id, drain_timeout_us, lease, &destination);
+  WylFactArtifactInventoryIdentity expected_main = { 0 };
+  if (rc == WYRELOG_E_OK)
+    expected_main = graph->expected_main_identity;
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = import_darwin_live_main (policy, fact_root, lease, tenant_id, graph,
+            &expected_main);
+#endif
 #ifdef WYL_TEST_HANDLE_SEAMS
   if (rc == WYRELOG_E_OK && import_checkpoint != NULL)
     rc = import_checkpoint (import_checkpoint_data);
@@ -546,7 +594,7 @@ wyl_fact_offline_restore_graph_import_run
     rc = wyl_fact_root_writer_lease_verify (lease);
     if (rc == WYRELOG_E_OK)
       rc = import_check_destination (policy, NULL, NULL, destination,
-              &journal, journal_bytes);
+              &expected_main, &journal, journal_bytes);
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_graph_runtime_manager_quiesce_missing_closed
             (runtime_manager, &key, remaining, &quiescence);
@@ -554,18 +602,20 @@ wyl_fact_offline_restore_graph_import_run
       rc = wyl_fact_root_writer_lease_verify (lease);
     if (rc == WYRELOG_E_OK)
       rc = import_check_destination (policy, NULL, NULL, destination,
-              &journal, journal_bytes);
+              &expected_main, &journal, journal_bytes);
     if (rc != WYRELOG_E_OK)
       g_clear_pointer (&quiescence,
           wyl_fact_graph_quiescence_token_release);
   }
   if (rc == WYRELOG_E_OK)
-    rc = import_check_destination (policy, runtime_manager, &key, destination, &journal, journal_bytes);
+    rc = import_check_destination (policy, runtime_manager, &key,
+            destination, &expected_main, &journal, journal_bytes);
   if (rc == WYRELOG_E_OK)
     rc = input->revalidate (input_data);
   /* A source callback may have changed the destination's independent policy. */
   if (rc == WYRELOG_E_OK)
-    rc = import_check_destination (policy, runtime_manager, &key, destination, &journal, journal_bytes);
+    rc = import_check_destination (policy, runtime_manager, &key,
+            destination, &expected_main, &journal, journal_bytes);
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_offline_restore_journal_stage_new_with_lease (policy, fact_root,
             canonical_manifest, operation_uuid, graph_id, expected_revision, lease, &stage);
@@ -574,7 +624,8 @@ wyl_fact_offline_restore_graph_import_run
   if (rc == WYRELOG_E_OK)
     rc = input->revalidate (input_data);
   if (rc == WYRELOG_E_OK)
-    rc = import_check_destination (policy, runtime_manager, &key, destination, &journal, journal_bytes);
+    rc = import_check_destination (policy, runtime_manager, &key,
+            destination, &expected_main, &journal, journal_bytes);
   if (stage != NULL) {
     wyrelog_error_t finished = wyl_fact_offline_restore_journal_stage_finish (stage, rc, out_committed);
     if (rc == WYRELOG_E_OK)
@@ -625,6 +676,7 @@ tenant_import_journal_is_staging (const WylFactOfflineRestoreJournal *journal)
 static wyrelog_error_t
 tenant_import_check_destination (wyl_policy_store_t *policy,
     WylFactOfflineBackupSource *selected,
+    const WylFactArtifactInventoryIdentity *expected_main,
     const WylFactOfflineRestoreJournal *journal)
 {
   g_autoptr (WylPolicyFactBackupSnapshot) snapshot = NULL;
@@ -704,7 +756,7 @@ tenant_import_check_destination (wyl_policy_store_t *policy,
       || authority.graph_reconciliation_generation !=
       graph->destination_reconciliation_generation
       || !wyl_fact_artifact_inventory_identity_equal
-        (&authority.main_identity, &graph->expected_main_identity))
+        (&authority.main_identity, expected_main))
     return WYRELOG_E_POLICY;
   return WYRELOG_E_OK;
 }
@@ -775,6 +827,9 @@ tenant_import_verify_bound (wyl_policy_store_t *policy,
       rc = WYRELOG_E_POLICY;
     else
       rc = wyl_fact_graph_darwin_evidence_decode (bytes, length,
+              record->op_uuid, &evidence);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
               record->op_uuid, &evidence);
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
@@ -895,7 +950,7 @@ wyl_fact_offline_restore_tenant_import_run
     rc = wyl_fact_offline_restore_manifest_preflight (canonical_manifest,
             &journal);
   if (rc == WYRELOG_E_OK)
-    rc = tenant_import_check_destination (policy, NULL, &journal);
+    rc = tenant_import_check_destination (policy, NULL, NULL, &journal);
   for (guint i = 0; rc == WYRELOG_E_OK && i < journal.graphs->len; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
         g_ptr_array_index (journal.graphs, i);
@@ -926,7 +981,7 @@ wyl_fact_offline_restore_tenant_import_run
     if (rc == WYRELOG_E_NOT_FOUND) {
       rc = wyl_fact_root_writer_lease_verify (lease);
       if (rc == WYRELOG_E_OK)
-        rc = tenant_import_check_destination (policy, NULL, &journal);
+        rc = tenant_import_check_destination (policy, NULL, NULL, &journal);
       if (rc == WYRELOG_E_OK)
         rc = tenant_import_check_journal (policy, &journal);
       if (rc == WYRELOG_E_OK)
@@ -935,7 +990,7 @@ wyl_fact_offline_restore_tenant_import_run
       if (rc == WYRELOG_E_OK)
         rc = wyl_fact_root_writer_lease_verify (lease);
       if (rc == WYRELOG_E_OK)
-        rc = tenant_import_check_destination (policy, NULL, &journal);
+        rc = tenant_import_check_destination (policy, NULL, NULL, &journal);
       if (rc == WYRELOG_E_OK)
         rc = tenant_import_check_journal (policy, &journal);
       if (rc != WYRELOG_E_OK)
@@ -946,7 +1001,7 @@ wyl_fact_offline_restore_tenant_import_run
     wyl_fact_graph_key_clear (&key);
   }
   if (rc == WYRELOG_E_OK)
-    rc = tenant_import_check_destination (policy, NULL, &journal);
+    rc = tenant_import_check_destination (policy, NULL, NULL, &journal);
   if (rc == WYRELOG_E_OK)
     rc = tenant_import_check_journal (policy, &journal);
   if (rc == WYRELOG_E_OK)
@@ -960,11 +1015,19 @@ wyl_fact_offline_restore_tenant_import_run
       continue;
     WylFactOfflineBackupSource *selected =
         g_ptr_array_index (selected_sources, i);
+    WylFactArtifactInventoryIdentity expected_main =
+        graph->expected_main_identity;
     rc = wyl_fact_root_writer_lease_verify (lease);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = import_darwin_live_main (policy, fact_root, lease, tenant_id,
+              graph, &expected_main);
+#endif
     if (rc == WYRELOG_E_OK)
       rc = input->revalidate (input_data);
     if (rc == WYRELOG_E_OK)
-      rc = tenant_import_check_destination (policy, selected, &journal);
+      rc = tenant_import_check_destination (policy, selected, &expected_main,
+              &journal);
     if (rc == WYRELOG_E_OK)
       rc = tenant_import_check_journal (policy, &journal);
     if (rc == WYRELOG_E_OK)
@@ -985,7 +1048,8 @@ wyl_fact_offline_restore_tenant_import_run
     if (rc == WYRELOG_E_OK)
       rc = input->revalidate (input_data);
     if (rc == WYRELOG_E_OK)
-      rc = tenant_import_check_destination (policy, selected, &journal);
+      rc = tenant_import_check_destination (policy, selected, &expected_main,
+              &journal);
     if (rc == WYRELOG_E_OK)
       rc = tenant_import_check_journal (policy, &journal);
     if (rc == WYRELOG_E_OK)
@@ -1008,7 +1072,7 @@ wyl_fact_offline_restore_tenant_import_run
     wyl_fact_offline_restore_journal_stage_free (stage);
   }
   if (rc == WYRELOG_E_OK)
-    rc = tenant_import_check_destination (policy, NULL, &journal);
+    rc = tenant_import_check_destination (policy, NULL, NULL, &journal);
   if (rc == WYRELOG_E_OK)
     rc = tenant_import_check_journal (policy, &journal);
   if (rc == WYRELOG_E_OK)

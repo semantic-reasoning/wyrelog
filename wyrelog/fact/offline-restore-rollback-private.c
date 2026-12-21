@@ -48,7 +48,8 @@ typedef struct
   gchar *provisioning_uuid;
   WylFactArtifactTransition *provider;
   guint selected_index;
-  /* Set only for ROLLBACK_ADMIT_ORPHAN, after the orphan proof. */
+  /* Set once the orphan's content is verified; read by ROLLBACK_ADMIT_ORPHAN
+   * and, on macOS, by the proof of its retire. */
   WylFactArtifactInventoryIdentity orphan_identity;
 #ifdef __APPLE__
   /* Every step stops short of changing the journal or a restore file. */

@@ -50,8 +50,11 @@ each authority helper of the Linux prologue it copies (the lease
 acquisition, the policy bind, commit_snapshot_valid, check_policy, the lease
 authorization of the resolver, graph_commit_quiesce, check_persisted,
 check_runtime and the raw journal load) besides the provenance load and the
-shape.  Presence is what a route rule checks: it does not judge the order
-or the use of each result.
+shape.  Every graph step that opens the graph directory on macOS (the bind,
+the four v2 step runs and the six Darwin bodies) also calls
+wyl_fact_offline_restore_darwin_anchor_graph, without which a volume
+remounted under a new st_dev is refused (#1303 remount).  Presence is what a
+route rule checks: it does not judge the order or the use of each result.
 
 Companion rules (check_companion_rules), for the macOS companion step
 (#1303 U5-7b):
@@ -254,9 +257,9 @@ select resume dispatcher (#1303 U5-13), which shares its loop with Linux:
   CAS or restore_unseal_graph;
 - it tests ``shape != WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_DUAL`` and
   never names the TERMINAL shape;
-- each call of wyl_fact_graph_resolver_open_directory, the Darwin cleanup
-  shape and the compare is the immediate argument of
-  darwin_post_publish_refusal;
+- each call of wyl_fact_graph_resolver_open_directory, the directory
+  anchor, the Darwin cleanup shape and the compare is the immediate argument
+  of darwin_post_publish_refusal;
 - each graph_commit_quiesce call passes ``row, TRUE,`` (the v3 reacquire
   proof);
 - its ``row->darwin_operation_evidence == NULL`` test precedes its first
@@ -1441,21 +1444,26 @@ ROUTE_FORBIDDEN = (
     WINDOWS_EXECUTE_EVIDENCE_CALL,
 ) + EXECUTE_PLAIN_CALLS
 
+DARWIN_ANCHOR_CALL = "wyl_fact_offline_restore_darwin_anchor_graph"
+GRAPH_BIND_RUN = "wyl_fact_offline_restore_graph_bind_provisioned_old_run"
+
 ROUTE_RULES = (
+    RouteRule(GRAPH_BIND_RUN, (DARWIN_ANCHOR_CALL,)),
     RouteRule("wyl_fact_offline_restore_graph_commit_sync_staged_run",
-              ("sync_staged_capture_ready", "graph_execute_provisioned")),
+              ("sync_staged_capture_ready", "graph_execute_provisioned",
+               DARWIN_ANCHOR_CALL)),
     RouteRule("sync_staged_capture_ready", ("graph_capture_provisioned",)),
     RouteRule("wyl_fact_offline_restore_graph_commit_retain_run",
-              ("graph_provenance_load",)),
+              ("graph_provenance_load", DARWIN_ANCHOR_CALL)),
     RouteRule("retain_capture", ("graph_capture_provisioned",)),
     RouteRule("retain_effect", ("retain_capture",
                                 "graph_execute_provisioned")),
     RouteRule("wyl_fact_offline_restore_graph_commit_sync_retained_run",
-              ("graph_provenance_load",)),
+              ("graph_provenance_load", DARWIN_ANCHOR_CALL)),
     RouteRule("sync_retained_effect", ("retain_capture",
                                        "graph_execute_provisioned")),
     RouteRule("wyl_fact_offline_restore_graph_commit_publish_run",
-              ("graph_provenance_load",)),
+              ("graph_provenance_load", DARWIN_ANCHOR_CALL)),
     RouteRule("publish_capture", ("retain_capture",)),
     RouteRule("publish_effect", ("publish_capture",
                                  "graph_execute_provisioned")),
@@ -1469,14 +1477,16 @@ ROUTE_RULES = (
                "wyl_fact_root_writer_lease_authorizes_resolver",
                "graph_commit_quiesce", "check_persisted", "check_runtime",
                "wyl_policy_store_offline_restore_load",
-               "graph_provenance_load", "darwin_post_publish_shape")),
+               "graph_provenance_load", "darwin_post_publish_shape",
+               DARWIN_ANCHOR_CALL)),
     RouteRule("darwin_select_replacement",
               ("wyl_fact_root_writer_lease_acquire",
                "wyl_policy_store_bind_fact_root_authorized",
                "commit_snapshot_valid", "check_policy",
                "wyl_fact_root_writer_lease_authorizes_resolver",
                "graph_commit_quiesce", "check_persisted", "check_runtime",
-               "graph_provenance_load", "darwin_post_publish_shape")),
+               "graph_provenance_load", "darwin_post_publish_shape",
+               DARWIN_ANCHOR_CALL)),
     RouteRule("darwin_finalize_selected",
               ("wyl_fact_root_writer_lease_acquire",
                "wyl_policy_store_bind_fact_root_authorized",
@@ -1484,7 +1494,8 @@ ROUTE_RULES = (
                "wyl_policy_store_graph_restore_replacement_load",
                "wyl_fact_root_writer_lease_authorizes_resolver",
                "graph_commit_quiesce", "check_runtime",
-               "graph_selected_provenance_load")),
+               "graph_selected_provenance_load",
+               DARWIN_ANCHOR_CALL)),
     RouteRule("darwin_finalize_effect",
               ("wyl_fact_root_writer_lease_authorizes_resolver",
                "check_runtime",
@@ -1498,7 +1509,8 @@ ROUTE_RULES = (
                "wyl_fact_graph_runtime_manager_quiesce",
                "wyl_fact_graph_runtime_manager_quiesce_missing_closed",
                "check_finalized_persisted", "check_runtime",
-               "graph_selected_provenance_load")),
+               "graph_selected_provenance_load",
+               DARWIN_ANCHOR_CALL)),
     RouteRule("darwin_promote_selected",
               ("wyl_fact_root_writer_lease_acquire",
                "wyl_policy_store_bind_fact_root_authorized",
@@ -1508,7 +1520,8 @@ ROUTE_RULES = (
                "graph_commit_quiesce", "check_runtime",
                "graph_selected_provenance_load", "check_finalized_persisted",
                "wyl_policy_store_offline_restore_receipt_lookup",
-               "restore_unseal_graph")),
+               "restore_unseal_graph",
+               DARWIN_ANCHOR_CALL)),
     RouteRule("darwin_promote_effect",
               ("wyl_fact_root_writer_lease_authorizes_resolver",
                "check_runtime",
@@ -1525,7 +1538,7 @@ ROUTE_RULES = (
                "selected_replacement_snapshot_valid", "row_equal",
                "wyl_fact_root_writer_lease_authorizes_resolver",
                "graph_commit_quiesce", "check_runtime", SELECTED_PROVENANCE,
-               PERSISTED_FINALIZED)),
+               PERSISTED_FINALIZED, DARWIN_ANCHOR_CALL)),
 )
 
 
@@ -2562,7 +2575,8 @@ def check_select_resume_rules(source: str) -> None:
             f"E_SELECTED_PROVE_SHAPE: {DARWIN_SELECTED_PROVE} must refuse"
             " every shape but DUAL and never accept TERMINAL"
         )
-    for call in (OPEN_DIRECTORY_CALL, CLEANUP_SHAPE_CALL, COMPARE_CALL):
+    for call in (OPEN_DIRECTORY_CALL, DARWIN_ANCHOR_CALL, CLEANUP_SHAPE_CALL,
+                 COMPARE_CALL):
         mapped = re.findall(r"(?<![\w])darwin_post_publish_refusal\s*\(\s*"
                             r"\(?\s*" + re.escape(call) + r"\s*\(", body)
         calls = count_calls(body, call)
@@ -3692,7 +3706,6 @@ TENANT_BIND_ALL_FORBIDDEN = (
     "tenant_darwin_active_provenance_load_all",
     "tenant_darwin_capture_provisioned", "tenant_bind_prove_graph",
 )
-GRAPH_BIND_RUN = "wyl_fact_offline_restore_graph_bind_provisioned_old_run"
 GRAPH_ADMIT_RUN = "wyl_fact_offline_restore_graph_commit_admit_run"
 TENANT_ADMIT_RUN = "wyl_fact_offline_restore_tenant_commit_admit_run"
 HTTP_COMMIT_ANCHOR = re.compile(
@@ -6726,6 +6739,24 @@ graph_bind_prove_effect (GBytes *canonical_journal,
 }
 """
 
+GRAPH_BIND_RUN_FIXTURE = """\
+wyrelog_error_t
+wyl_fact_offline_restore_graph_bind_provisioned_old_run
+  (wyl_policy_store_t *policy, const gchar *fact_root)
+{
+  wyl_fact_graph_locator_clear (&locator);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            darwin_provisioning_uuid, &darwin_evidence);
+#endif
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_artifact_transition_open (&resolver, &directory,
+            lease, operation_uuid, &capability, &provider);
+  return rc;
+}
+"""
+
 CAPTURE_FIXTURE = """\
 static wyrelog_error_t
 graph_capture_provisioned (WylFactArtifactTransition *provider,
@@ -6810,6 +6841,12 @@ wyl_fact_offline_restore_graph_commit_sync_staged_run
 #if !defined(__linux__) && !defined(__APPLE__) && !defined(G_OS_WIN32)
   return WYRELOG_E_POLICY;
 #else
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_open (&resolver, &directory,
             &lease, &provider);
@@ -6849,6 +6886,12 @@ wyl_fact_offline_restore_graph_commit_retain_run
 #else
   if (rc == WYRELOG_E_OK)
     rc = graph_provenance_load (policy, &journal, row, &provenance);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_open (&resolver, &directory,
             &lease, &provider);
@@ -6911,6 +6954,12 @@ wyl_fact_offline_restore_graph_commit_sync_retained_run
 #else
   if (rc == WYRELOG_E_OK)
     rc = graph_provenance_load (policy, &journal, row, &provenance);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_open (&resolver, &directory,
             &lease, &provider);
@@ -6950,6 +6999,12 @@ wyl_fact_offline_restore_graph_commit_publish_run
 #else
   if (rc == WYRELOG_E_OK)
     rc = graph_provenance_load (policy, &journal, row, &provenance);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (&directory,
+            g_ptr_array_index (journal.graphs, 0), provenance.uuid,
+            &provenance.evidence);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_artifact_transition_open (&resolver, &directory,
             lease, operation_uuid, &capability, &provider);
@@ -7060,6 +7115,10 @@ darwin_companion_recover (wyl_policy_store_t *policy,
   if (rc == WYRELOG_E_OK)
     rc = graph_provenance_load (policy, &journal, row, &provenance);
   if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
+  if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_offline_restore_load (policy, operation_uuid,
             &raw_journal);
   if (rc == WYRELOG_E_OK)
@@ -7165,6 +7224,10 @@ darwin_select_replacement (wyl_policy_store_t *policy,
     rc = check_runtime (runtime, &key);
   if (rc == WYRELOG_E_OK)
     rc = graph_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   if (rc == WYRELOG_E_OK
       && (wyl_fact_graph_darwin_evidence_rebind (&expected,
       row->replacement_uuid, graph->old_provisioning_uuid,
@@ -7249,6 +7312,10 @@ darwin_finalize_selected (wyl_policy_store_t *policy,
     rc = check_runtime (runtime, &key);
   if (rc == WYRELOG_E_OK)
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   if (rc == WYRELOG_E_OK)
     rc = darwin_post_publish_refusal
           (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
@@ -7394,6 +7461,10 @@ darwin_finalized_prove_terminal (wyl_policy_store_t *policy,
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
   if (rc == WYRELOG_E_OK)
     rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
           (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
               (&resolver, &directory, lease, provenance.uuid,
             &provenance.evidence, journal.operation_uuid,
@@ -7490,6 +7561,10 @@ darwin_promote_selected (wyl_policy_store_t *policy, const gchar *fact_root,
     rc = check_runtime (runtime, &key);
   if (rc == WYRELOG_E_OK)
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   if (rc == WYRELOG_E_OK)
     rc = darwin_post_publish_refusal
           (wyl_fact_graph_restore_darwin_selected_cleanup_shape_open
@@ -8311,6 +8386,10 @@ darwin_selected_namespace_prove (wyl_policy_store_t *policy,
   GraphProvenance provenance = { 0 };
   if (rc == WYRELOG_E_OK)
     rc = graph_selected_provenance_load (policy, &journal, row, &provenance);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_post_publish_refusal
+          (wyl_fact_offline_restore_darwin_anchor_graph (&directory, graph,
+            provenance.uuid, &provenance.evidence));
   WylFactGraphRestoreSelectedCleanupShape shape =
       WYL_FACT_GRAPH_RESTORE_SELECTED_CLEANUP_INVALID;
   if (rc == WYRELOG_E_OK)
@@ -12468,6 +12547,7 @@ tenant_darwin_active_provenance_load_all (wyl_policy_store_t *policy,
 """
 
 POSITIVE = {
+    GRAPH_BIND_RUN: GRAPH_BIND_RUN_FIXTURE,
     "graph_bind_prove_effect": BIND_FIXTURE,
     "graph_capture_provisioned": CAPTURE_FIXTURE,
     "graph_execute_provisioned": EXECUTE_FIXTURE,
@@ -14731,6 +14811,22 @@ FINALIZE_MUTANTS = (
 )
 
 
+# The anchor, dropped from each step in turn.
+ANCHOR_MUTANTS = tuple(
+    (f"{name}: directory anchor removed", name,
+     replace(DARWIN_ANCHOR_CALL + " (", "keep_unanchored ("),
+     "E_ROUTE_HELPER")
+    for name in (GRAPH_BIND_RUN, R, T, U, V, Z, D, J, DT, DP, SP)
+) + (
+    ("darwin_selected_namespace_prove: anchor outside the refusal map", SP,
+     replace("darwin_post_publish_refusal\n          (" + DARWIN_ANCHOR_CALL
+             + " (&directory, graph,\n            provenance.uuid,"
+             " &provenance.evidence));",
+             DARWIN_ANCHOR_CALL + " (&directory, graph,\n"
+             "            provenance.uuid, &provenance.evidence);"),
+     "E_SELECTED_PROVE_REFUSAL"),
+)
+
 MUTANTS = (
     ("bind: swap to name-only", B, replace(
         "capture_provisioned_with_evidence\n          (provider, old_uuid,"
@@ -16987,7 +17083,7 @@ MUTANTS = (
              "    held = g_try_new0 (TenantBindGraph, journal.graphs->len);\n"
              "    graph_count = journal.graphs->len;\n", 1),
      "E_TENANT_HELD_ALLOC"),
-) + V7_MUTANTS + FINALIZE_MUTANTS
+) + V7_MUTANTS + FINALIZE_MUTANTS + ANCHOR_MUTANTS
 
 
 FR = FINALIZE_RESUME_RUN

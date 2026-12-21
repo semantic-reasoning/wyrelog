@@ -7,27 +7,44 @@
 #   darwin-remount-hook.sh changed   detach the main image, attach
 #                                    WYL_REMOUNT_FILLERS filler images, then
 #                                    the main image: a new st_dev
+#   darwin-remount-hook.sh again     as changed, with
+#                                    WYL_REMOUNT_FILLERS_AGAIN fillers: an
+#                                    st_dev other than orig's and changed's
+#   darwin-remount-hook.sh readonly  as changed, the main image read-only
+#   darwin-remount-hook.sh other     as changed, but the volume mounted is
+#                                    other.dmg, holding a copy of the main
+#                                    volume's tmp; once per run
 #   darwin-remount-hook.sh orig      detach every image, attach the main
 #                                    image alone
 #
 # WYL_REMOUNT_WORK is the run's work directory, made by the wrapper; it
-# holds main.dmg, fill<N>.dmg and their mount points mnt and fill<N>.  A
+# holds main.dmg, other.dmg, fill<N>.dmg and their mount points mnt, other
+# and fill<N>.  Only these images and mount points are ever touched.  A
 # detach is retried and never forced: a holder is a test bug, so the hook
 # prints the holders (lsof) and fails.  An attach is retried, as hosted
-# runners intermittently answer "Resource busy".  The main volume and every
-# filler get .metadata_never_index, so Spotlight holds nothing open on them.
+# runners intermittently answer "Resource busy".  The volume at mnt, unless
+# it is read-only, and every filler get .metadata_never_index, so Spotlight
+# holds nothing open on them.
 
 set -u
 
+mode=${1:-}
 work=${WYL_REMOUNT_WORK:-}
 fillers=${WYL_REMOUNT_FILLERS:-1}
+case $mode in
+  changed|readonly|other) ;;
+  again) fillers=${WYL_REMOUNT_FILLERS_AGAIN:-} ;;
+  orig) fillers=1 ;;
+  *) echo "usage: $0 changed|again|readonly|other|orig" >&2
+     exit 2 ;;
+esac
 if [ -z "$work" ] || [ ! -f "$work/main.dmg" ]; then
   echo "darwin-remount-hook: WYL_REMOUNT_WORK has no main.dmg" >&2
   exit 2
 fi
 case $fillers in
-  1|2|3) ;;
-  *) echo "darwin-remount-hook: WYL_REMOUNT_FILLERS must be 1-3" >&2
+  1|2|3|4) ;;
+  *) echo "darwin-remount-hook: filler count '$fillers' must be 1-4" >&2
      exit 2 ;;
 esac
 cd / || exit 1
@@ -95,8 +112,8 @@ release () {
 attach () {
   release "$1"
   tries=1
-  until hdiutil attach -nobrowse -owners on -mountpoint "$2" "$1" \
-      > /dev/null; do
+  until hdiutil attach -nobrowse -owners on ${3:+"$3"} -mountpoint "$2" \
+      "$1" > /dev/null; do
     if [ "$tries" -ge 5 ]; then
       echo "darwin-remount-hook: attach $1 at $2 failed" >&2
       exit 1
@@ -108,20 +125,33 @@ attach () {
 }
 
 detach "$work/mnt"
-for n in 1 2 3; do
+detach "$work/other"
+for n in 1 2 3 4; do
   detach "$work/fill$n"
 done
-case ${1:-} in
-  changed)
-    n=1
-    while [ "$n" -le "$fillers" ]; do
-      attach "$work/fill$n.dmg" "$work/fill$n"
-      : > "$work/fill$n/.metadata_never_index" || exit 1
-      n=$((n + 1))
-    done ;;
-  orig) ;;
-  *) echo "usage: $0 changed|orig" >&2
-     exit 2 ;;
+if [ "$mode" = other ]; then
+  attach "$work/main.dmg" "$work/mnt" -readonly
+  attach "$work/other.dmg" "$work/other"
+  if [ -e "$work/other/tmp" ]; then
+    echo "darwin-remount-hook: other.dmg already holds a copy" >&2
+    exit 1
+  fi
+  ditto "$work/mnt/tmp" "$work/other/tmp" || exit 1
+  detach "$work/mnt"
+  detach "$work/other"
+fi
+[ "$mode" = orig ] && fillers=0
+n=1
+while [ "$n" -le "$fillers" ]; do
+  attach "$work/fill$n.dmg" "$work/fill$n"
+  : > "$work/fill$n/.metadata_never_index" || exit 1
+  n=$((n + 1))
+done
+case $mode in
+  readonly)
+    attach "$work/main.dmg" "$work/mnt" -readonly
+    exit 0 ;;
+  other) attach "$work/other.dmg" "$work/mnt" ;;
+  *) attach "$work/main.dmg" "$work/mnt" ;;
 esac
-attach "$work/main.dmg" "$work/mnt"
 : > "$work/mnt/.metadata_never_index" || exit 1

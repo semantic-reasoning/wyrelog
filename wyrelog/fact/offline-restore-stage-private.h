@@ -5,6 +5,9 @@
 
 #include "fact/graph-artifact-inventory-private.h"
 #include "fact/graph-locator-private.h"
+#ifdef __APPLE__
+#include "fact/offline-restore-journal-private.h"
+#endif
 #include "fact/root-writer-lease-private.h"
 #include "wyrelog/error.h"
 
@@ -101,5 +104,19 @@ wyrelog_error_t wyl_fact_offline_restore_stage_finalize
 void wyl_fact_offline_restore_stage_free (WylFactOfflineRestoreStage *stage);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (WylFactOfflineRestoreStage,
     wyl_fact_offline_restore_stage_free)
+
+#ifdef __APPLE__
+/* #1303: anchors DIRECTORY, just opened, to the device GRAPH's journal
+ * identities were recorded on, proven by the EVIDENCE of PROVISIONING_UUID.
+ * Call before any pair, witness, provider, reader or stage is opened from
+ * DIRECTORY.  A graph with no recorded identity anchors nothing; identities
+ * on two devices are refused with POLICY.  Abort of such a journal has its
+ * own rule and does not use this. */
+wyrelog_error_t wyl_fact_offline_restore_darwin_anchor_graph
+  (WylFactGraphDirectory *directory,
+    const WylFactOfflineRestoreJournalGraph *graph,
+    const gchar *provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *evidence);
+#endif
 
 G_END_DECLS

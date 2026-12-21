@@ -161,6 +161,45 @@ constructor_fail (WylFactOfflineRestoreJournalStage *session,
   return rc;
 }
 
+#ifdef __APPLE__
+wyrelog_error_t
+wyl_fact_offline_restore_darwin_anchor_active_graph
+  (wyl_policy_store_t *policy, const gchar *tenant_id,
+    const WylFactOfflineRestoreJournalGraph *graph,
+    WylFactGraphDirectory *directory)
+{
+  guint64 recorded = 0;
+  wyrelog_error_t rc = wyl_fact_offline_restore_journal_graph_recorded_domain
+        (graph, &recorded);
+  if (rc != WYRELOG_E_OK || recorded == 0)
+    return rc;
+  g_autoptr (GPtrArray) records = NULL;
+  rc = wyl_policy_store_graph_provisioning_list_for_graph (policy, tenant_id,
+          graph->graph_id, &records);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  if (records->len != 1)
+    return WYRELOG_E_POLICY;
+  const WylPolicyGraphProvisioningRecord *record =
+      g_ptr_array_index (records, 0);
+  gsize length = 0;
+  const guint8 *bytes = record->darwin_operation_evidence == NULL ? NULL :
+      g_bytes_get_data (record->darwin_operation_evidence, &length);
+  if (record->phase != WYL_POLICY_GRAPH_PROVISIONING_ACTIVE
+      || g_strcmp0 (record->store_uuid, graph->store_uuid) != 0
+      || bytes == NULL
+      || length != WYL_FACT_GRAPH_DARWIN_OPERATION_EVIDENCE_SIZE)
+    return WYRELOG_E_POLICY;
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  rc = wyl_fact_graph_darwin_evidence_decode (bytes, length, record->op_uuid,
+          &evidence);
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_graph (directory, graph,
+            record->op_uuid, &evidence);
+  return rc;
+}
+#endif
+
 static wyrelog_error_t
 offline_restore_journal_stage_new (wyl_policy_store_t *policy,
     const gchar *fact_root, GBytes *canonical_manifest,
@@ -233,6 +272,11 @@ offline_restore_journal_stage_new (wyl_policy_store_t *policy,
     rc = wyl_fact_graph_resolver_open_directory (&session->resolver,
             &locator, FALSE, &session->directory);
   wyl_fact_graph_locator_clear (&locator);
+#ifdef __APPLE__
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_offline_restore_darwin_anchor_active_graph (policy,
+            session->journal.tenant_id, graph, &session->directory);
+#endif
   if (rc == WYRELOG_E_OK)
     rc = session_authority_revalidate (session);
   if (rc == WYRELOG_E_OK)
