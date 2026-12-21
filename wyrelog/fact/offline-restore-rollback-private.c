@@ -50,6 +50,12 @@ typedef struct
   guint selected_index;
   /* Set only for ROLLBACK_ADMIT_ORPHAN, after the orphan proof. */
   WylFactArtifactInventoryIdentity orphan_identity;
+#ifdef __APPLE__
+  /* Every step stops short of changing the journal or a restore file. */
+  gboolean darwin_proving;
+  /* The journal's stage carries a later device than its main. */
+  gboolean darwin_stage_rebased;
+#endif
 } GraphRollback;
 
 static WylFactOfflineRestoreJournalGraph *
@@ -153,6 +159,42 @@ check_runtime (GraphRollback *rollback)
   wyl_fact_graph_runtime_status_clear (&status);
   return rc;
 }
+#ifdef __APPLE__
+
+/* #1303: anchors the directory to the device the journal recorded, before
+ * anything is opened from it by a recorded identity.
+ *
+ * One journal carries two devices: decided ROLLBACK, with a main and a stage
+ * that was never preflighted.  Before the anchor existed, aborting an orphan
+ * stage (#1407) after a remount admitted it under the new device beside a
+ * main recorded under the old one, and then refused every retire.  Here the
+ * main's device is taken as the recorded one.  The evidence proves the
+ * volume and the directory's file ID, but nothing proves the device the
+ * stage was recorded under: it is assumed to be a later mount of this
+ * volume, and the stage is held to its operation name and its file ID. */
+static wyrelog_error_t
+darwin_anchor_directory (GraphRollback *rollback,
+    const gchar *provisioning_uuid,
+    const WylFactGraphDarwinOperationEvidence *evidence)
+{
+  const WylFactOfflineRestoreJournalGraph *graph = selected_graph (rollback);
+  guint64 recorded = 0;
+  wyrelog_error_t rc = wyl_fact_offline_restore_journal_graph_recorded_domain
+        (graph, &recorded);
+  if (rc == WYRELOG_E_POLICY && rollback->journal.decision
+      == WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK
+      && graph->expected_main_identity.domain != 0
+      && graph->staged_main_identity.domain != 0 && !graph->copied) {
+    recorded = graph->expected_main_identity.domain;
+    rollback->darwin_stage_rebased = TRUE;
+    rc = WYRELOG_E_OK;
+  }
+  if (rc == WYRELOG_E_OK && recorded != 0)
+    rc = wyl_fact_graph_directory_darwin_anchor (&rollback->directory,
+            provisioning_uuid, evidence, recorded);
+  return rc;
+}
+#endif
 
 static wyrelog_error_t
 open_active_pair (GraphRollback *rollback)
@@ -190,6 +232,8 @@ open_active_pair (GraphRollback *rollback)
   WylFactGraphDarwinOperationEvidence evidence = { 0 };
   rc = wyl_fact_graph_darwin_evidence_decode (evidence_bytes, evidence_size,
           selected->op_uuid, &evidence);
+  if (rc == WYRELOG_E_OK)
+    rc = darwin_anchor_directory (rollback, selected->op_uuid, &evidence);
   if (rc == WYRELOG_E_OK)
     rc = wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
           (&rollback->directory, selected->op_uuid, &evidence,
@@ -288,6 +332,10 @@ static wyrelog_error_t
 cas_change (GraphRollback *rollback, RollbackChange change)
 {
   wyrelog_error_t rc = check_current (rollback);
+#ifdef __APPLE__
+  if (rollback->darwin_proving)
+    return rc;
+#endif
   g_autoptr (GBytes) source = NULL;
   WylFactOfflineRestoreJournal desired = { 0 };
   WylFactOfflineRestoreJournal committed = { 0 };
@@ -372,6 +420,13 @@ request_for (GraphRollback *rollback,
     .staged_main_identity = graph->staged_main_identity,
     .resume_forbidden = TRUE,
   };
+#ifdef __APPLE__
+  /* An orphan is proven as the stage its admission is about to record. */
+  if (rollback->darwin_proving && identity_zero (&graph->staged_main_identity))
+    request.staged_main_identity = rollback->orphan_identity;
+  if (rollback->darwin_stage_rebased)
+    request.staged_main_identity.domain = graph->expected_main_identity.domain;
+#endif
   return request;
 }
 
@@ -379,6 +434,10 @@ static wyrelog_error_t
 recover_absent_callback (gpointer user_data)
 {
   GraphRollback *rollback = user_data;
+#ifdef __APPLE__
+  if (rollback->darwin_proving)
+    return check_current (rollback);
+#endif
   WylFactOfflineRestoreJournalGraph *graph = selected_graph (rollback);
   if (rollback->journal.decision != WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK
       || graph->pending_op != WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_RETIRE_STAGE
@@ -438,6 +497,10 @@ open_provider (GraphRollback *rollback)
             &rollback->provider);
   return rc;
 }
+#ifdef __APPLE__
+
+static wyrelog_error_t darwin_prove_retire (GraphRollback *rollback);
+#endif
 
 /* #1407: an import that finalized its stage and then failed before the bind
  * CAS leaves an operation-named stage the journal does not reference.  Admit
@@ -474,6 +537,11 @@ admit_orphan_stage (GraphRollback *rollback,
   if (rc != WYRELOG_E_OK)
     return rc;
   rollback->orphan_identity = stage->identity;
+#ifdef __APPLE__
+  rc = darwin_prove_retire (rollback);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+#endif
   return cas_change (rollback, ROLLBACK_ADMIT_ORPHAN);
 }
 
@@ -558,6 +626,10 @@ retire_stage (GraphRollback *rollback)
       != WYL_FACT_ARTIFACT_MAIN_TRANSITION_REFUSAL_NONE)
     return rc == WYRELOG_E_OK ? WYRELOG_E_POLICY : rc;
   rc = check_current (rollback);
+#ifdef __APPLE__
+  if (rollback->darwin_proving)
+    return rc;
+#endif
   WylFactArtifactMainTransitionEffect effect
     = WYL_FACT_ARTIFACT_MAIN_TRANSITION_EFFECT_UNKNOWN;
   WylFactArtifactMainTransitionDurabilityEvidence durability = { 0 };
@@ -623,6 +695,44 @@ verify_completed_stage_absent (GraphRollback *rollback)
   }
   return rc;
 }
+#ifdef __APPLE__
+
+/* The retire up to its execution: the inventory gate, the admission and the
+ * RETIRE_STAGE authorization, on the open provider. */
+static wyrelog_error_t
+darwin_prove_retire (GraphRollback *rollback)
+{
+  const gboolean proving = rollback->darwin_proving;
+  rollback->darwin_proving = TRUE;
+  wyrelog_error_t rc = retire_stage (rollback);
+  rollback->darwin_proving = proving;
+  return rc;
+}
+
+/* #1303: deciding ROLLBACK forbids the commit for good, so an abort whose
+ * retire would be refused must find that out first.  This runs the steps an
+ * undecided graph is about to take, each stopping short of its first change
+ * to the journal or to a restore file, so a refusal leaves both as they
+ * were.  Opening the provider still probes the directory: it creates and
+ * removes its two probe names and syncs the directory. */
+static wyrelog_error_t
+darwin_prove_undecided (GraphRollback *rollback)
+{
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  rollback->darwin_proving = TRUE;
+  if (identity_zero (&selected_graph (rollback)->staged_main_identity)) {
+    gboolean admitted = FALSE;
+    rc = recover_unbound (rollback, &admitted);
+  } else {
+    rc = open_provider (rollback);
+    if (rc == WYRELOG_E_OK)
+      rc = darwin_prove_retire (rollback);
+  }
+  rollback->darwin_proving = FALSE;
+  g_clear_pointer (&rollback->provider, wyl_fact_artifact_transition_free);
+  return rc;
+}
+#endif
 
 static wyrelog_error_t
 rollback_one_run
@@ -630,6 +740,10 @@ rollback_one_run
     WylFactGraphRuntimeManager *runtime_manager, const gchar *operation_uuid,
     guint64 expected_revision, guint selected_index, gboolean tenant_scope,
     gint64 drain_timeout_us,
+#ifdef __APPLE__
+    /* Stop an undecided graph after its proof; *out_committed stays empty. */
+    gboolean prove_only,
+#endif
     WylFactOfflineRestoreJournal *out_committed)
 {
   if (out_committed != NULL)
@@ -719,6 +833,17 @@ rollback_one_run
     rc = open_active_pair (&rollback);
   gboolean unbound = rc == WYRELOG_E_OK
       && identity_zero (&selected_graph (&rollback)->staged_main_identity);
+#ifdef __APPLE__
+  /* An unbound graph proves itself on the way to its only decision; in a
+   * tenant the other graphs' decision comes first, hence prove_only. */
+  if (rc == WYRELOG_E_OK && (prove_only || !unbound)
+      && rollback.journal.decision == WYL_FACT_OFFLINE_RESTORE_DECISION_NONE)
+    rc = darwin_prove_undecided (&rollback);
+  if (prove_only) {
+    rollback_clear (&rollback);
+    return rc;
+  }
+#endif
   if (rc == WYRELOG_E_OK && unbound) {
     gboolean admitted = FALSE;
     rc = recover_unbound (&rollback, &admitted);
@@ -774,9 +899,15 @@ wyl_fact_offline_restore_graph_rollback_run
     guint64 expected_revision, gint64 drain_timeout_us,
     WylFactOfflineRestoreJournal *out_committed)
 {
+#ifdef __APPLE__
+  return rollback_one_run (policy, fact_root, runtime_manager,
+             operation_uuid, expected_revision, 0, FALSE,
+             drain_timeout_us, FALSE, out_committed);
+#else
   return rollback_one_run (policy, fact_root, runtime_manager,
              operation_uuid, expected_revision, 0, FALSE,
              drain_timeout_us, out_committed);
+#endif
 }
 
 wyrelog_error_t
@@ -810,10 +941,25 @@ wyl_fact_offline_restore_tenant_rollback_run
       WYL_FACT_OFFLINE_RESTORE_JOURNAL_TENANT_BOUND_VERSION)
       || current.decision == WYL_FACT_OFFLINE_RESTORE_DECISION_COMMIT))
     rc = WYRELOG_E_POLICY;
+#ifdef __APPLE__
+  /* #1303: the first graph's decision is the whole journal's, so every
+   * graph is proven before it.  Decided, the journal only goes forward and
+   * a retry must not be held back by a graph it has yet to reach. */
+  for (guint i = 0; rc == WYRELOG_E_OK && i < current.graphs->len
+      && current.decision == WYL_FACT_OFFLINE_RESTORE_DECISION_NONE; i++) {
+    g_auto (WylFactOfflineRestoreJournal) proven = { 0 };
+    rc = rollback_one_run (policy, fact_root, runtime_manager,
+            operation_uuid, current.revision, i, TRUE, drain_timeout_us,
+            TRUE, &proven);
+  }
+#endif
   for (guint i = 0; rc == WYRELOG_E_OK && i < current.graphs->len; i++) {
     g_auto (WylFactOfflineRestoreJournal) step = { 0 };
     rc = rollback_one_run (policy, fact_root, runtime_manager,
             operation_uuid, current.revision, i, TRUE, drain_timeout_us,
+#ifdef __APPLE__
+            FALSE,
+#endif
             &step);
     if (rc == WYRELOG_E_OK) {
       wyl_fact_offline_restore_journal_clear (&current);
