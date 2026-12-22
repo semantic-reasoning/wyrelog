@@ -705,7 +705,8 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete (#1303 U6-5):
 - its gate passes check_refusing_gate and no wyl_policy_store_* or
   wyl_fact_offline_restore_journal_store_* call precedes it
   (E_TENANT_V5_PROVE_GATE);
-- the gate's ``#else`` has exactly three ``#ifdef __APPLE__`` arms, none
+- the gate's ``#else`` has exactly four ``#ifdef __APPLE__`` arms, the
+  evidence read, the directory anchor, the shape and the clear, none
   naming a provisioned capture or execute form, a name-only call or a
   TENANT_UNPORTED_CALLS member directly.  Exactly one calls
   wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open, once,
@@ -4817,11 +4818,12 @@ def check_tenant_v5_prove_rules(source: str) -> None:
         )
 
     arms = apple_arms(shared)
-    if len(arms) != 3:
+    if len(arms) != 4:
         raise ContractError(
             f"E_TENANT_V5_PROVE_ARM: the #else of the gate of"
             f" {TENANT_V5_PROVE} has {len(arms)} #ifdef __APPLE__ arms,"
-            " expected 3: the evidence read, the shape and the clear"
+            " expected 4: the evidence read, the anchor, the shape and the"
+            " clear"
         )
     banned = ROUTE_FORBIDDEN + FORBIDDEN_CALLS + TENANT_UNPORTED_CALLS
     for apple, _ in arms:
@@ -10531,6 +10533,11 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
   }
   for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =

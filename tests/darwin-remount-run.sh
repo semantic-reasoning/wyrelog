@@ -16,7 +16,9 @@
 # 3. Runs every /remount/ case the binary lists with --tap -p, each from
 #    the main image attached alone, with TMPDIR=<mnt>/tmp (GLib caches the
 #    temp directory, so it is set before exec) and WYL_REMOUNT_HOOK set.
-# 4. Fails on a failed case, a skipped case, or no case at all.
+# 4. Empties <mnt>/tmp before each case, so that what a failed case leaves
+#    behind cannot fill the image for the cases after it.
+# 5. Fails on a failed case, a skipped case, or no case at all.
 #
 # A trap on EXIT, INT, TERM (a meson timeout) and HUP detaches every image
 # and removes the work directory.  The work directory and this shell's PID
@@ -119,6 +121,19 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+# Makes <mnt>/tmp anew, only on the image mounted at this run's own work
+# directory: owned refuses an empty or foreign path, and the mount check a
+# mount point whose image is detached.
+empty_tmp () {
+  if ! owned "$work" \
+      || ! mount | grep -F " on $work/mnt (" > /dev/null \
+      || [ -L "$work/mnt/tmp" ]; then
+    echo "darwin-remount-run: $work/mnt/tmp is not this run's" >&2
+    return 1
+  fi
+  rm -rf -- "${work:?}/mnt/tmp" && mkdir -m 0700 "$work/mnt/tmp"
+}
+
 export WYL_REMOUNT_WORK="$work"
 mkdir "$work/mnt" "$work/other" "$work/fill1" "$work/fill2" \
   "$work/fill3" "$work/fill4" || exit 1
@@ -141,7 +156,6 @@ image fill1
 
 sh "$hook" orig || exit 1
 orig=$(stat -f %d "$work/mnt")
-mkdir -m 0700 "$work/mnt/tmp" || exit 1
 changed=$orig
 fillers=0
 for n in 1 2 3; do
@@ -188,6 +202,7 @@ count=0
 for name in $cases; do
   count=$((count + 1))
   sh "$hook" orig || exit 1
+  empty_tmp || exit 1
   log=$work/case.log
   TMPDIR=$work/mnt/tmp WYL_REMOUNT_HOOK=$hook \
     "$binary" --tap -p "$name" > "$log" 2>&1

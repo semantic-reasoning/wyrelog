@@ -543,8 +543,8 @@ wyl_fact_offline_restore_stage_free (WylFactOfflineRestoreStage *stage)
   g_checksum_free (stage->stream_checksum);
   g_free (stage);
 }
-#ifdef __APPLE__
 
+#ifdef __APPLE__
 wyrelog_error_t
 wyl_fact_offline_restore_darwin_anchor_graph
   (WylFactGraphDirectory *directory,
