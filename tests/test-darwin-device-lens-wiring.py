@@ -19,8 +19,8 @@ __linux__ undefined, keeps both arms of any other conditional, and blanks
 comments and literals (c_code_only from test-darwin-restore-bind-wiring.py,
 loaded by path).
 
-Rule 1, on the Apple view of the locator, transition-posix, namespace and
-restore-stage sources:
+Rule 1, on the Apple view of the locator, transition-posix, namespace,
+restore-stage and restore-rollback sources:
 
 - E_LENS_UNSPLIT_MINT: identity_from_stat( is gone; transition-posix mints
   through identity_from_stat_entry (entries, with the test bypass) or
@@ -64,6 +64,40 @@ Rule 3, the wiring the rules above rely on:
   whose lens or anchored device differs from the directory's, so a pair
   opened before the anchor cannot mint its main live.
 
+Rule 4, the entry translations of journal values, on every wyrelog/fact
+source:
+
+- E_LENS_TRANSLATION: an ``expected_device`` is assigned from lens_to_live,
+  or from the fstat the Darwin pair open names; a ``->domain`` or ``.domain``
+  passed as a call argument goes to lens_to_live, is the output of
+  lens_to_recorded, or is one of DOMAIN_ARGUMENTS.  darwin_replacement_main_
+  prove, the only caller of its two passes, compares the live copy it makes
+  of the journal's stage, and import_darwin_live_main returns the journal's
+  main translated.  Both import compares (IMPORT_COMPARES) read that main
+  through their expected_main parameter, which the two import runs fill by
+  import_darwin_live_main before they pass it on.
+- E_LENS_STAGE_REBASE: the one exception to translation.  Only request_for
+  replaces an identity's domain in the rollback source, the stage's by the
+  main's, under darwin_stage_rebased; and only darwin_anchor_directory sets
+  that flag, under a journal decided ROLLBACK whose two identities are both
+  present and whose stage was never preflighted.
+
+Rule 5, the anchor in every function of the offline-restore sources that
+opens a graph directory (#1303 remount):
+
+- E_LENS_ANCHOR_MISSING: such a function is in ANCHOR_SITES or ANCHOR_CALLERS
+  and calls its anchor exactly once, or is in ANCHOR_EXEMPT with a reason;
+  so an effect callback that opened a directory of its own fails here.
+- E_LENS_ANCHOR_FORM: the anchor is exactly the statement the table gives:
+  guarded by rc, its result kept, on that directory, with that operation and
+  that evidence.  In the tenant runs it directly follows the open, so it
+  runs for every graph of the loop.
+- E_LENS_ANCHOR_ORDER: open, decode or load of the evidence, anchor, first
+  use.  The evidence is read before the anchor; between the open and the
+  anchor nothing is passed the directory; and the first pair, reader,
+  witness, provider, capture, inventory, shape, compare, translation or
+  store effect (ANCHOR_USE) comes after it.
+
 ``--self-test`` checks the tree this file sits in, then reruns the check on
 mutants of it: each banned form must fail with its code, and each allowed
 form must pass.
@@ -99,7 +133,14 @@ TRANSITION = "wyrelog/fact/graph-artifact-transition-posix-private.c"
 NAMESPACE = "wyrelog/fact/graph-artifact-namespace-private.c"
 STAGE = "wyrelog/fact/offline-restore-stage-private.c"
 JOURNAL = "wyrelog/fact/offline-restore-journal-private.c"
-RULE1_SOURCES = (LOCATOR, TRANSITION, NAMESPACE, STAGE)
+ROLLBACK = "wyrelog/fact/offline-restore-rollback-private.c"
+AUTHORITY = "wyrelog/fact/offline-restore-commit-authority-private.c"
+COORDINATOR = "wyrelog/fact/offline-restore-coordinator-private.c"
+JOURNAL_STAGE = "wyrelog/fact/offline-restore-journal-stage-private.c"
+VALIDATION = "wyrelog/fact/offline-restore-validation-session-private.c"
+CODEC = "wyrelog/fact/graph-artifact-durability-journal-codec-private.c"
+INVENTORY = "wyrelog/fact/graph-artifact-inventory-private.c"
+RULE1_SOURCES = (LOCATOR, TRANSITION, NAMESPACE, STAGE, ROLLBACK)
 
 DEFINED = {"__APPLE__"}
 UNDEFINED = {"G_OS_WIN32", "_WIN32", "__linux__"}
@@ -451,27 +492,32 @@ LENS_WRITERS = {
 LENS_FIELD_WRITERS = {(DARWIN, "wyl_fact_graph_darwin_lens_classify")}
 
 
+@functools.lru_cache(maxsize=None)
+def _check_rule2_file(path: str, view: str) -> None:
+    for pattern in (LENS_LITERAL, LENS_INITIALIZER, LENS_MEMCPY):
+        if pattern.search(view):
+            raise ContractError(f"E_LENS_HAND_BUILT: {path}: a lens is"
+                                " built outside classify")
+    for name, text in functions(view).items():
+        for match in LENS_WRITE.finditer(text):
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            statement = flat(text[line_start:text.find(";",
+                                                      match.end())])
+            allowed = LENS_WRITERS.get((path, name), set())
+            if statement not in allowed:
+                raise ContractError(f"E_LENS_HAND_BUILT: {path}: {name}"
+                                    f" writes {statement}")
+        if (LENS_FIELD_WRITE.search(text)
+                and (path, name) not in LENS_FIELD_WRITERS):
+            raise ContractError(f"E_LENS_HAND_BUILT: {path}: {name}"
+                                " writes a lens field")
+
+
 def check_rule2(views: dict[str, str], bodies: dict[str, dict[str, str]]):
     for path, view in views.items():
         if path == JOURNAL and path not in bodies:
             continue
-        for pattern in (LENS_LITERAL, LENS_INITIALIZER, LENS_MEMCPY):
-            if pattern.search(view):
-                raise ContractError(f"E_LENS_HAND_BUILT: {path}: a lens is"
-                                    " built outside classify")
-        for name, text in bodies[path].items():
-            for match in LENS_WRITE.finditer(text):
-                line_start = text.rfind("\n", 0, match.start()) + 1
-                statement = flat(text[line_start:text.find(";",
-                                                          match.end())])
-                allowed = LENS_WRITERS.get((path, name), set())
-                if statement not in allowed:
-                    raise ContractError(f"E_LENS_HAND_BUILT: {path}: {name}"
-                                        f" writes {statement}")
-            if (LENS_FIELD_WRITE.search(text)
-                    and (path, name) not in LENS_FIELD_WRITERS):
-                raise ContractError(f"E_LENS_HAND_BUILT: {path}: {name}"
-                                    " writes a lens field")
+        _check_rule2_file(path, view)
 
 
 # ------------------------------------------------------------------ rule 3
@@ -510,6 +556,358 @@ def check_rule3(views: dict[str, str], bodies: dict[str, dict[str, str]]):
                                 " differs from the directory's")
 
 
+# ------------------------------------------------------------------ rule 4
+
+EXPECTED_DEVICE = re.compile(r"\bexpected_device\s*=(?!=)")
+PAIR_OPEN = ("wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_"
+             "with_evidence")
+IDENTITY_EQUAL = "wyl_fact_artifact_inventory_identity_equal"
+# (path, function, callee): the domain arguments that are neither a
+# translation nor its output: serialization, and the live copy
+# darwin_replacement_main_prove made.
+DOMAIN_ARGUMENTS = {
+    (CODEC, "append_identity", "append_u64"),
+    (CODEC, "read_identity", "read_u64"),
+    (INVENTORY, "append_identity", "g_string_append_printf"),
+    (JOURNAL, "append_identity", "g_string_append_printf"),
+    (LOCATOR, "darwin_replacement_main_pass", "darwin_final_name_revalidate"),
+}
+NOT_CALLS = {"if", "while", "for", "switch", "return", "sizeof"}
+REPLACEMENT_LIVE = (
+    "WylFactArtifactInventoryIdentitylive_main=*staged_main;"
+    "live_main.domain=" + LENS_TO_LIVE + "(&directory->darwin_lens,"
+    "live_main.domain);staged_main=&live_main;")
+IMPORT_LIVE = (
+    "if(rc==WYRELOG_E_OK){*out_main=graph->expected_main_identity;"
+    "out_main->domain=" + LENS_TO_LIVE + "(&directory.darwin_lens,"
+    "out_main->domain);}")
+IMPORT_COMPARES = ("import_check_destination",
+                   "tenant_import_check_destination")
+IMPORT_COMPARE = "!" + IDENTITY_EQUAL + "(&authority.main_identity,"\
+    "expected_main)"
+IMPORT_LOAD = ("rc=import_darwin_live_main(policy,fact_root,lease,tenant_id,"
+               "graph,&expected_main);")
+IMPORT_RUNS = ("wyl_fact_offline_restore_graph_import_run",
+               "wyl_fact_offline_restore_tenant_import_run")
+REBASE_WRITE = (
+    "if(rollback->darwin_stage_rebased)request.staged_main_identity.domain="
+    "graph->expected_main_identity.domain;")
+REBASE_CONDITION = (
+    "if(rc==WYRELOG_E_POLICY&&rollback->journal.decision"
+    "==WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK"
+    "&&graph->expected_main_identity.domain!=0"
+    "&&graph->staged_main_identity.domain!=0&&!graph->copied){"
+    "recorded=graph->expected_main_identity.domain;"
+    "rollback->darwin_stage_rebased=TRUE;rc=WYRELOG_E_OK;}")
+
+
+def _callee(text: str, at: int) -> str | None:
+    """The call whose argument list encloses AT, or None."""
+    depth = 0
+    for index in range(at - 1, -1, -1):
+        char = text[index]
+        if char == ")":
+            depth += 1
+        elif char == "(":
+            if depth:
+                depth -= 1
+                continue
+            name = re.search(r"(\w+)\s*$", text[:index])
+            if name is None:
+                continue
+            return None if name.group(1) in NOT_CALLS else name.group(1)
+        elif char in ";{}":
+            return None
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def _check_rule4_file(path: str, view: str) -> None:
+    code = "E_LENS_TRANSLATION"
+    for name, text in functions(view).items():
+        for match in EXPECTED_DEVICE.finditer(text):
+            value = flat(_value(text, match.end()))
+            if (not value.startswith(LENS_TO_LIVE + "(")
+                    and (path, name, value) !=
+                    (LOCATOR, PAIR_OPEN, "held.st_dev")):
+                raise ContractError(f"{code}: {path}: {name} sets"
+                                    f" expected_device to {value}")
+        for match in DOMAIN_READ.finditer(text):
+            callee = _callee(text, match.start())
+            if callee in (None, LENS_TO_LIVE):
+                continue
+            operand = re.search(r"&\s*[\w>.-]*$", text[:match.start()])
+            if callee == LENS_TO_RECORDED and operand:
+                continue
+            if (path, name, callee) not in DOMAIN_ARGUMENTS:
+                raise ContractError(f"{code}: {path}: {name} passes a"
+                                    f" domain to {callee}")
+    for name, text in functions(view).items():
+        if (calls(text, "darwin_replacement_main_pass")
+                and name != "darwin_replacement_main_prove"):
+            raise ContractError(f"{code}: {path}: {name} calls darwin_"
+                                "replacement_main_pass itself")
+
+
+def check_rule4(views: dict[str, str], bodies: dict[str, dict[str, str]]):
+    code = "E_LENS_TRANSLATION"
+    for path, view in views.items():
+        if path.startswith("wyrelog/fact/"):
+            _check_rule4_file(path, view)
+    prove = flat(body(bodies[LOCATOR], LOCATOR,
+                      "darwin_replacement_main_prove"))
+    live = prove.find(REPLACEMENT_LIVE)
+    if live < 0 or live > prove.find("darwin_replacement_main_pass("):
+        raise ContractError(f"{code}: darwin_replacement_main_prove must"
+                            " compare the live copy of the journal's stage")
+    coordinator = bodies[COORDINATOR]
+    if IMPORT_LIVE not in flat(body(coordinator, COORDINATOR,
+                                    "import_darwin_live_main")):
+        raise ContractError(f"{code}: import_darwin_live_main must return the"
+                            " journal's main through lens_to_live")
+    for name in IMPORT_COMPARES:
+        text = flat(body(coordinator, COORDINATOR, name))
+        if (text.count(IMPORT_COMPARE) != 1
+                or text.count(IDENTITY_EQUAL + "(&authority.") != 1
+                or "graph->expected_main_identity" in text):
+            raise ContractError(f"{code}: {name} must compare the live main"
+                                " with its expected_main")
+    for name in IMPORT_RUNS:
+        text = flat(body(coordinator, COORDINATOR, name))
+        load = text.find("if(rc==WYRELOG_E_OK)" + IMPORT_LOAD)
+        if (load < 0 or text.index("&expected_main") < load
+                or text.count("&expected_main,") < 2
+                or "&graph->expected_main_identity" in text):
+            raise ContractError(f"{code}: {name} must translate expected_main"
+                                " before it checks a destination")
+
+    code = "E_LENS_STAGE_REBASE"
+    for name, text in bodies[ROLLBACK].items():
+        writes = len(MINT.findall(text))
+        if name == "request_for":
+            if writes != 1 or REBASE_WRITE not in flat(text):
+                raise ContractError(f"{code}: request_for may replace only"
+                                    " the stage's domain, by the main's,"
+                                    " under darwin_stage_rebased")
+        elif writes:
+            raise ContractError(f"{code}: {name} replaces a domain")
+    for path in views:
+        if "darwin_stage_rebased" not in views[path]:
+            continue
+        for name, text in bodies[path].items():
+            flags = len(re.findall(r"\bdarwin_stage_rebased\s*=(?!=)", text))
+            if (path, name) == (ROLLBACK, "darwin_anchor_directory"):
+                if flags != 1 or REBASE_CONDITION not in flat(text):
+                    raise ContractError(f"{code}: darwin_anchor_directory may"
+                                        " rebase the stage only under a"
+                                        " decided ROLLBACK, both identities"
+                                        " and no preflighted copy")
+            elif flags:
+                raise ContractError(f"{code}: {path}: {name} sets"
+                                    " darwin_stage_rebased")
+
+
+# ------------------------------------------------------------------ rule 5
+
+OPEN_LOCATOR = "wyl_fact_graph_resolver_open_directory"
+OPEN_POLICY = "wyl_policy_store_open_fact_graph_directory"
+ANCHOR_GRAPH = "wyl_fact_offline_restore_darwin_anchor_graph"
+ANCHOR_ACTIVE = "wyl_fact_offline_restore_darwin_anchor_active_graph"
+ANCHOR_ROLLBACK = "darwin_anchor_directory"
+ANCHOR_CALL = re.compile(
+    r"\b(?:wyl_fact_graph_directory_darwin_anchor|" + ANCHOR_GRAPH + "|"
+    + ANCHOR_ACTIVE + "|" + ANCHOR_ROLLBACK + r")\s*\(")
+OPEN_CALL = re.compile(r"\b(?:" + OPEN_LOCATOR + "|" + OPEN_POLICY
+                       + r")\s*\(")
+ANCHOR_USE = re.compile(
+    r"\b(?:wyl_fact_artifact_transition(?:_posix)?_(?:open|probe_capability)"
+    r"|\w*stage_reader_open\w*|\w*witness_open\w*"
+    r"|\w*open_darwin_provisioned_pair\w*|\w*capture_provisioned\w*"
+    r"|wyl_fact_graph_directory_(?:capture|compare)_darwin_replacement\w*"
+    r"|darwin_replacement\w*|wyl_fact_graph_restore_darwin_\w+"
+    r"|wyl_fact_graph_directory_restore_inventory|" + LENS_TO_LIVE
+    + r"|darwin_post_publish_shape|tenant_finalize_shapes"
+    r"|tenant_darwin_(?:companion|select)_evidence|tenant_v8_absorb_wal"
+    r"|wyl_fact_offline_restore_stage_new|collect_inventory|recover_unbound"
+    r"|open_provider|darwin_prove_undecided|verify_completed_stage_absent"
+    r"|\w+_with_effect|\w+_finalize_(?:step|begin))\s*\(")
+DIRECTORY_PASSED = re.compile(r"&(?:\w+->|\w+\.)?directory\b(?!\.)")
+DECODE = "wyl_fact_graph_darwin_evidence_decode"
+GUARD = "if(rc==WYRELOG_E_OK)rc="
+
+
+def _tenant(loader, operation="item->darwin_provisioning_uuid",
+            evidence="&item->darwin_evidence"):
+    return (OPEN_POLICY, loader, GUARD + ANCHOR_GRAPH + "(&item->directory,"
+            f"graph,{operation},{evidence});", True)
+
+
+def _posted(loader):
+    return (OPEN_LOCATOR, loader, GUARD + "darwin_post_publish_refusal("
+            + ANCHOR_GRAPH + "(&directory,graph,provenance.uuid,"
+            "&provenance.evidence));", False)
+
+
+STEP = (OPEN_LOCATOR, "graph_provenance_load", GUARD + ANCHOR_GRAPH
+        + "(&directory,g_ptr_array_index(journal.graphs,0),provenance.uuid,"
+        "&provenance.evidence);", False)
+ACTIVE = "tenant_darwin_provenance_load_all"
+SELECTED = "tenant_darwin_selected_provenance_load_all"
+TENANT = "wyl_fact_offline_restore_tenant_"
+GRAPH_STEP = "wyl_fact_offline_restore_graph_commit_"
+
+# (path, function): (opener, evidence, anchor, adjacent).  The opener is None
+# where a caller opened the directory, the evidence None where the anchor
+# reads it; adjacent: the anchor directly follows the open.
+ANCHOR_SITES = {
+    (AUTHORITY, "tenant_bind_provisioned_old_run"): _tenant(ACTIVE),
+    (AUTHORITY, "tenant_commit_step_run"): _tenant(ACTIVE),
+    (AUTHORITY, TENANT + "commit_v5_prove_complete"): _tenant(ACTIVE),
+    (AUTHORITY, TENANT + "reserve_replacements_run"): _tenant(ACTIVE),
+    (AUTHORITY, TENANT + "companion_sync_run"): _tenant(ACTIVE),
+    (AUTHORITY, TENANT + "select_replacements_run"): _tenant(ACTIVE),
+    (AUTHORITY, TENANT + "commit_v7_prove_selected"): _tenant(SELECTED),
+    (AUTHORITY, TENANT + "finalize_graph_run"): _tenant(SELECTED),
+    (AUTHORITY, TENANT + "promote_run"): _tenant(SELECTED),
+    (AUTHORITY, TENANT + "commit_v8_prove_terminal"): _tenant(
+        "tenant_darwin_active_provenance_load_all",
+        "graph->replacement_provisioning_uuid",
+        "&item->darwin_replacement_evidence"),
+    (AUTHORITY, "wyl_fact_offline_restore_graph_bind_provisioned_old_run"): (
+        OPEN_LOCATOR, DECODE, GUARD + ANCHOR_GRAPH + "(&directory,graph,"
+        "darwin_provisioning_uuid,&darwin_evidence);", False),
+    (AUTHORITY, GRAPH_STEP + "sync_staged_run"): STEP,
+    (AUTHORITY, GRAPH_STEP + "retain_run"): STEP,
+    (AUTHORITY, GRAPH_STEP + "sync_retained_run"): STEP,
+    (AUTHORITY, GRAPH_STEP + "publish_run"): STEP,
+    (AUTHORITY, "darwin_companion_recover"): _posted("graph_provenance_load"),
+    (AUTHORITY, "darwin_select_replacement"): _posted(
+        "graph_provenance_load"),
+    (AUTHORITY, "darwin_finalize_selected"): _posted(
+        "graph_selected_provenance_load"),
+    (AUTHORITY, "darwin_finalized_prove_terminal"): _posted(
+        "graph_selected_provenance_load"),
+    (AUTHORITY, "darwin_selected_namespace_prove"): _posted(
+        "graph_selected_provenance_load"),
+    (AUTHORITY, "darwin_promote_selected"): _posted(
+        "graph_selected_provenance_load"),
+    (ROLLBACK, "open_active_pair"): (
+        None, DECODE, GUARD + ANCHOR_ROLLBACK + "(rollback,selected->op_uuid,"
+        "&evidence);", False),
+    (JOURNAL_STAGE, ANCHOR_ACTIVE): (
+        None, DECODE, GUARD + ANCHOR_GRAPH + "(directory,graph,"
+        "record->op_uuid,&evidence);", False),
+    (JOURNAL_STAGE, "offline_restore_journal_stage_new"): (
+        OPEN_LOCATOR, None, GUARD + ANCHOR_ACTIVE + "(policy,"
+        "session->journal.tenant_id,graph,&session->directory);", False),
+    (VALIDATION, "open_pair"): (
+        None, DECODE, GUARD + ANCHOR_GRAPH + "(&graph->directory,expected,"
+        "graph->provisioning_uuid,&evidence);", False),
+    (COORDINATOR, "import_darwin_live_main"): (
+        OPEN_LOCATOR, None, GUARD + ANCHOR_ACTIVE + "(policy,tenant_id,graph,"
+        "&directory);", False),
+    (COORDINATOR, "tenant_import_verify_bound"): (
+        OPEN_LOCATOR, DECODE, GUARD + ANCHOR_GRAPH + "(&directory,graph,"
+        "record->op_uuid,&evidence);", False),
+}
+# The two functions every site above reaches the locator's anchor through.
+ANCHOR_LEAVES = {
+    (STAGE, ANCHOR_GRAPH): GUARD + "wyl_fact_graph_directory_darwin_anchor("
+    "directory,provisioning_uuid,evidence,recorded);",
+    (ROLLBACK, ANCHOR_ROLLBACK): "if(rc==WYRELOG_E_OK&&recorded!=0)rc="
+    "wyl_fact_graph_directory_darwin_anchor(&rollback->directory,"
+    "provisioning_uuid,evidence,recorded);",
+}
+# (path, function): the site it opens the directory for.
+ANCHOR_CALLERS = {
+    (ROLLBACK, "rollback_one_run"): "open_active_pair(&rollback);",
+    (ROLLBACK, "wyl_fact_offline_restore_rollback_release_run"):
+        "open_active_pair(current);",
+    (VALIDATION, "session_new"): "open_pair(session,graph,expected);",
+}
+ANCHOR_EXEMPT = {
+    ("wyrelog/fact/offline-restore-begin-private.c", "observe"):
+        "begin records the device; no journal exists yet",
+    ("wyrelog/fact/offline-restore-dry-run-private.c", "observe_graph"):
+        "a dry run reads no journal",
+}
+
+
+def _statement_end(text: str, at: int) -> int:
+    return text.index(";", at) + 1
+
+
+def _check_site(path: str, name: str, text: str, site: tuple) -> None:
+    opener, evidence, statement, adjacent = site
+    anchors = list(ANCHOR_CALL.finditer(text))
+    opens = list(OPEN_CALL.finditer(text))
+    where = f"{path}: {name}"
+    if len(anchors) != 1 or len(opens) != (0 if opener is None else 1):
+        raise ContractError(f"E_LENS_ANCHOR_MISSING: {where} must open and"
+                            " anchor its directory exactly once")
+    whole = flat(text)
+    if whole.count(statement) != 1:
+        raise ContractError(f"E_LENS_ANCHOR_FORM: {where} must anchor by"
+                            f" {statement}")
+    anchor = anchors[0].start()
+    if evidence is not None:
+        read = re.search(r"\b" + evidence + r"\s*\(", text)
+        if read is None or read.start() > anchor:
+            raise ContractError(f"E_LENS_ANCHOR_ORDER: {where} must call"
+                                f" {evidence} before its anchor")
+    if opener is not None:
+        after = _statement_end(text, opens[0].start())
+        if not calls(text[opens[0].start():], opener) or after > anchor:
+            raise ContractError(f"E_LENS_ANCHOR_ORDER: {where} must anchor"
+                                " after it opens the directory")
+        between = flat(text[after:_statement_end(text, anchor)])
+        if (between != statement if adjacent
+                else DIRECTORY_PASSED.search(flat(text[after:anchor]))):
+            raise ContractError(f"E_LENS_ANCHOR_ORDER: {where} must anchor"
+                                " before anything uses the directory")
+    use = ANCHOR_USE.search(text)
+    if use is not None and use.start() < anchor:
+        raise ContractError(f"E_LENS_ANCHOR_ORDER: {where} calls"
+                            f" {flat(use.group(0))} before its anchor")
+
+
+def check_rule5(views: dict[str, str], bodies: dict[str, dict[str, str]]):
+    for (path, name), site in ANCHOR_SITES.items():
+        _check_site(path, name, body(bodies[path], path, name), site)
+    for (path, name), statement in ANCHOR_LEAVES.items():
+        text = body(bodies[path], path, name)
+        if (len(ANCHOR_CALL.findall(text)) != 1
+                or statement not in flat(text)):
+            raise ContractError(f"E_LENS_ANCHOR_FORM: {path}: {name} must"
+                                f" anchor by {statement}")
+    for (path, name), call in ANCHOR_CALLERS.items():
+        text = body(bodies[path], path, name)
+        helper = call[:call.index("(")]
+        opens = list(OPEN_CALL.finditer(text))
+        found = list(re.finditer(r"\b" + helper + r"\s*\(", text))
+        if (len(opens) != 1 or len(found) != 1
+                or GUARD + call not in flat(text)):
+            raise ContractError(f"E_LENS_ANCHOR_MISSING: {path}: {name} must"
+                                f" open one directory and {call} once")
+        after = _statement_end(text, opens[0].start())
+        use = ANCHOR_USE.search(text)
+        if (after > found[0].start() or DIRECTORY_PASSED.search(
+                flat(text[after:found[0].start()]))
+                or (use is not None and use.start() < found[0].start())):
+            raise ContractError(f"E_LENS_ANCHOR_ORDER: {path}: {name} must"
+                                f" call {helper} after the open and before"
+                                " anything uses the directory")
+    known = set(ANCHOR_SITES) | set(ANCHOR_CALLERS) | set(ANCHOR_EXEMPT)
+    for path in views:
+        if not path.startswith("wyrelog/fact/offline-restore-"):
+            continue
+        for name, text in bodies[path].items():
+            if OPEN_CALL.search(text) and (path, name) not in known:
+                raise ContractError(f"E_LENS_ANCHOR_MISSING: {path}: {name}"
+                                    " opens a graph directory no table"
+                                    " names")
+
+
 # ------------------------------------------------------------------ driver
 
 
@@ -518,7 +916,8 @@ def production_sources(root: Path) -> dict[str, str]:
     for path in sorted((root / "wyrelog").rglob("*.c")):
         sources[path.relative_to(root).as_posix()] = path.read_text(
             encoding="utf-8")
-    for path in RULE1_SOURCES + (DARWIN, JOURNAL):
+    for path in RULE1_SOURCES + (DARWIN, JOURNAL, AUTHORITY, COORDINATOR,
+                                 JOURNAL_STAGE, VALIDATION):
         if path not in sources:
             raise ContractError(f"E_LENS_NO_SOURCE: {path} is missing")
     return sources
@@ -530,6 +929,8 @@ def check_sources(sources: dict[str, str]) -> None:
     check_rule1(views, bodies)
     check_rule2(views, bodies)
     check_rule3(views, bodies)
+    check_rule4(views, bodies)
+    check_rule5(views, bodies)
 
 
 def _insert_after(anchor: str, addition: str):
@@ -541,6 +942,55 @@ def _insert_after(anchor: str, addition: str):
 def _replace(old: str, new: str):
     def transform(text: str) -> str:
         return text.replace(old, new, 1)
+    return transform
+
+
+def _within(name: str, transform):
+    """TRANSFORM on the body of NAME alone."""
+    def apply(text: str) -> str:
+        head = re.search(r"^" + name + r"\b(?:/\*.*?\*/|[^;{/])*\n\{",
+                         text, re.M | re.S)
+        if head is None:
+            return text
+        end = text.index("\n}\n", head.end())
+        start = head.end() - 1
+        return text[:start] + transform(text[start:end]) + text[end:]
+    return apply
+
+
+def _rename_call(old: str, new: str):
+    def transform(text: str) -> str:
+        return re.sub(r"\b" + old + r"(?=\s*\()", new, text)
+    return transform
+
+
+def _anchor_after(first_use: str):
+    """The anchor's call renamed away and made again after FIRST_USE."""
+    def transform(text: str) -> str:
+        moved = re.search(r"    if \(rc == WYRELOG_E_OK\)\n      rc = "
+                          + ANCHOR_GRAPH + r"[^;]*;\n", text)
+        if moved is None:
+            return text
+        rest = text[:moved.start()] + text[moved.end():]
+        use = re.search(r"\b" + first_use + r"\s*\([^;]*;\n", rest)
+        return rest[:use.end()] + moved.group(0) + rest[use.end():]
+    return transform
+
+
+def _use_before_anchor(text: str) -> str:
+    """A stage reader opened just before the anchor's guard."""
+    anchor = ANCHOR_CALL.search(text)
+    guard = text.rfind("if (rc == WYRELOG_E_OK)", 0, anchor.start())
+    return (text[:guard] + "wyl_fact_graph_directory_restore_stage_reader_"
+            "open_exact ();\n  " + text[guard:])
+
+
+def _decode_after_anchor(evidence: str):
+    """The evidence read renamed away and made again after the anchor."""
+    def transform(text: str) -> str:
+        text = _rename_call(evidence, "evidence_skipped")(text)
+        end = text.index(";", ANCHOR_CALL.search(text).start()) + 1
+        return text[:end] + f"\n  {evidence} ();" + text[end:]
     return transform
 
 
@@ -636,6 +1086,112 @@ BANNED = [
               " directory->darwin_lens.live)\n",
               "      || FALSE)\n"),
      "E_LENS_STALE_PAIR"),
+    ("the witness device left recorded", LOCATOR,
+     _within("wyl_fact_graph_provisioned_restore_witness_open_with_evidence",
+             lambda text: re.sub(
+                 r"witness->expected_device = [^;]*;",
+                 "witness->expected_device = expected_old_main->domain;",
+                 text)),
+     "E_LENS_TRANSLATION"),
+    ("the replacement main left recorded", LOCATOR,
+     _replace("  live_main.domain = wyl_fact_graph_darwin_lens_to_live\n"
+              "        (&directory->darwin_lens, live_main.domain);\n", ""),
+     "E_LENS_TRANSLATION"),
+    ("the replacement's live copy unused", LOCATOR,
+     _replace("  staged_main = &live_main;\n", ""), "E_LENS_TRANSLATION"),
+    ("a journal domain passed untranslated", LOCATOR,
+     _within("darwin_replacement_main_prove", _replace(
+         "  WylFactGraphDarwinOperationEvidence decoded = { 0 };\n",
+         "  (void) darwin_final_name_revalidate (directory, 0,"
+         " staged_main->domain,\n      0);\n")),
+     "E_LENS_TRANSLATION"),
+    ("the imported main left recorded", COORDINATOR,
+     _replace("    out_main->domain = wyl_fact_graph_darwin_lens_to_live\n"
+              "          (&directory.darwin_lens, out_main->domain);\n", ""),
+     "E_LENS_TRANSLATION"),
+    ("the stage rebased while undecided", ROLLBACK,
+     _replace("  if (rc == WYRELOG_E_POLICY && rollback->journal.decision\n"
+              "      == WYL_FACT_OFFLINE_RESTORE_DECISION_ROLLBACK\n",
+              "  if (rc == WYRELOG_E_POLICY\n"),
+     "E_LENS_STAGE_REBASE"),
+    ("a preflighted stage rebased", ROLLBACK,
+     _replace(" && !graph->copied) {", ") {"), "E_LENS_STAGE_REBASE"),
+    ("the stage's domain replaced without the flag", ROLLBACK,
+     _replace("  if (rollback->darwin_stage_rebased)\n", ""),
+     "E_LENS_STAGE_REBASE"),
+    ("the stage's domain replaced outside request_for", ROLLBACK,
+     _within("open_active_pair", _insert_after(
+         "  if (graph->expected_main_absent)\n    return WYRELOG_E_OK;\n",
+         "  rollback->orphan_identity.domain =\n"
+         "      graph->expected_main_identity.domain;\n")),
+     "E_LENS_STAGE_REBASE"),
+    ("the flag set outside the anchor", ROLLBACK,
+     _within("open_active_pair", _insert_after(
+         "  if (graph->expected_main_absent)\n    return WYRELOG_E_OK;\n",
+         "  rollback->darwin_stage_rebased = TRUE;\n")),
+     "E_LENS_STAGE_REBASE"),
+    ("the tenant step anchored after its provider", AUTHORITY,
+     _within("tenant_commit_step_run",
+             _anchor_after("wyl_fact_artifact_transition_posix_open")),
+     "E_LENS_ANCHOR_ORDER"),
+    ("the tenant v8 proof anchored after the WAL", AUTHORITY,
+     _within(TENANT + "commit_v8_prove_terminal",
+             _anchor_after("tenant_v8_absorb_wal")),
+     "E_LENS_ANCHOR_ORDER"),
+    ("the tenant v8 proof anchored by the old operation", AUTHORITY,
+     _within(TENANT + "commit_v8_prove_terminal", _replace(
+         "              graph, graph->replacement_provisioning_uuid,\n",
+         "              graph, graph->old_provisioning_uuid,\n")),
+     "E_LENS_ANCHOR_FORM"),
+    ("an anchor's result dropped", AUTHORITY,
+     _within("tenant_commit_step_run", _replace(
+         "      rc = " + ANCHOR_GRAPH + " (", "      (void) " + ANCHOR_GRAPH
+         + " (")),
+     "E_LENS_ANCHOR_FORM"),
+    ("an effect callback opening its own directory", AUTHORITY,
+     _within("tenant_bind_prove_graph", _replace(
+         "{\n", "{\n  (void) " + OPEN_POLICY + " ();\n")),
+     "E_LENS_ANCHOR_MISSING"),
+    ("the rollback's pair helper called twice", ROLLBACK,
+     _within("rollback_one_run", _replace(
+         "open_active_pair (&rollback);",
+         "open_active_pair (&rollback);\n"
+         "  (void) open_active_pair (&rollback);")),
+     "E_LENS_ANCHOR_MISSING"),
+    ("the shared anchor ignoring the recorded domain", STAGE,
+     _within(ANCHOR_GRAPH, _replace("evidence, recorded);",
+                                    "evidence, 0);")),
+     "E_LENS_ANCHOR_FORM"),
+] + [
+    (f"{name} comparing the journal's main", COORDINATOR,
+     _within(name, _replace("expected_main))",
+                            "&graph->expected_main_identity))")),
+     "E_LENS_TRANSLATION")
+    for name in IMPORT_COMPARES
+] + [
+    (f"{name} checking before it translates", COORDINATOR,
+     _within(name, _rename_call("import_darwin_live_main", "keep_recorded")),
+     "E_LENS_TRANSLATION")
+    for name in IMPORT_RUNS
+] + [
+    mutant
+    for (path, name), site in ANCHOR_SITES.items()
+    for mutant in (
+        (f"{name} not anchored", path,
+         _within(name, lambda text: ANCHOR_CALL.sub("keep_unanchored (",
+                                                    text)),
+         "E_LENS_ANCHOR_MISSING"),
+        (f"{name} anchored twice", path,
+         _within(name, lambda text: ANCHOR_CALL.sub(
+             lambda match: match.group(0) + ") || " + match.group(0), text)),
+         "E_LENS_ANCHOR_MISSING"),
+        (f"{name} reading a stage before its anchor", path,
+         _within(name, _use_before_anchor), "E_LENS_ANCHOR_ORDER"),
+    ) + (() if site[1] is None else (
+        (f"{name} anchored before its evidence", path,
+         _within(name, _decode_after_anchor(site[1])),
+         "E_LENS_ANCHOR_ORDER"),
+    ))
 ]
 
 

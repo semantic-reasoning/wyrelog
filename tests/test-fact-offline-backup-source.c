@@ -20965,7 +20965,7 @@ test_tenant_commit_publish_macos (gconstpointer data)
      * darwin_post_publish_refusal maps to POLICY; a same-bytes object on a
      * new inode at the rollback name by that witness's evidence check; a
      * substituted main by the inventory's device/inode check; evidence
-     * naming another volume by the witness again. */
+     * naming another volume by the directory's anchor, before BEGIN. */
     g_autofree gchar *parked = g_build_filename (fixture.root,
             "parked-rollback.duckdb", NULL);
     g_autoptr (GBytes) saved = NULL;
@@ -21265,8 +21265,8 @@ test_tenant_commit_v5_prove_macos (gconstpointer data)
     darwin_tenant_v5_prove (&fixture, operation, revision, 0, WYRELOG_E_OK);
   } else if (g_str_equal (mode, "evidence")) {
     /* zeta's record without evidence, refused by the read of every graph's
-     * record before any is quiesced; alpha's naming another volume, by the
-     * shape's witness. */
+     * record before any is quiesced; alpha's naming another volume, by its
+     * directory's anchor. */
     g_autoptr (GBytes) zeta_saved = NULL;
     darwin_tenant_damage (&fixture, operation, "zeta", "missing-evidence",
         FALSE, &zeta_saved);
@@ -21660,8 +21660,8 @@ test_tenant_reserve_macos (gconstpointer data)
     revision = 0;
   } else if (g_str_equal (mode, "evidence")) {
     /* zeta's record without evidence, refused by the read of every graph's
-     * record before any is quiesced; alpha's naming another volume, by the
-     * shape's witness. */
+     * record before any is quiesced; alpha's naming another volume, by its
+     * directory's anchor. */
     g_autoptr (GBytes) zeta_saved = NULL;
     darwin_tenant_damage (&fixture, operation, "zeta", "missing-evidence",
         FALSE, &zeta_saved);
@@ -24303,9 +24303,9 @@ test_tenant_v7_macos (gconstpointer data)
     darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
   } else if (g_str_equal (mode, "rebuild-mismatch")) {
     /* Bytes that decode against the replacement but carry another graph
-     * directory (alpha) or volume (zeta): the rebuilt old evidence names
-     * no object in the namespace, so the graph's shape refuses before its
-     * compare, alpha's first and then zeta's after alpha's compare. */
+     * directory (alpha) or volume (zeta): the rebuilt old evidence does
+     * not anchor the graph's directory (#1303 remount), and every graph is
+     * anchored before the first shape, so no compare runs. */
     g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
             alpha_replacement, 40);
     darwin_tenant_selected_force_both (&fixture, "alpha", alpha_bad);
@@ -24324,7 +24324,7 @@ test_tenant_v7_macos (gconstpointer data)
     g_assert_cmpuint (darwin_tenant_companion_count (&probe,
         TENANT_V7_LOADED), ==, 1);
     g_assert_cmpuint (darwin_tenant_companion_count (&probe,
-        TENANT_V7_BEFORE_COMPARE), ==, 1);
+        TENANT_V7_BEFORE_COMPARE), ==, 0);
     darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
   } else if (g_str_equal (mode, "sibling-artifact")) {
     /* Bytes that decode and rebuild but name another artifact: only that
@@ -24734,8 +24734,8 @@ test_tenant_finalize_macos (gconstpointer data)
     darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
   } else if (g_str_equal (mode, "rebuild-mismatch")) {
     /* Bytes that decode but carry another graph directory (alpha) or
-     * volume (zeta): the rebuilt evidence names no object, so the shapes
-     * refuse before the compare. */
+     * volume (zeta): the rebuilt evidence does not anchor the directory
+     * (#1303 remount), before the shapes and the compare. */
     g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
             alpha_replacement, 40);
     darwin_tenant_selected_force_both (&fixture, "alpha", alpha_bad);
@@ -25366,31 +25366,33 @@ test_tenant_promote_macos (gconstpointer data)
     darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
   } else if (g_str_equal (mode, "id-offsets")) {
     /* Bytes that decode but carry another graph directory (alpha) or
-     * volume (zeta): a TERMINAL shape does not read the rebuilt old
-     * evidence, so they pass the shapes and refuse at their own graph's
-     * compare inside the effect, before the main-read point. */
-    g_autoptr (GBytes) alpha_bad = darwin_flip_evidence (alpha,
-            alpha_replacement, 40);
-    darwin_tenant_selected_force_both (&fixture, "alpha", alpha_bad);
-    darwin_tenant_promote (&fixture, &probe, operation, f, 0, f,
-        WYRELOG_E_POLICY);
-    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
-        TENANT_PROMOTE_BEFORE_TRANSACTION), ==, 1);
-    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
-        TENANT_PROMOTE_BEFORE_COMPARE), ==, 1);
-    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
-        DARWIN_MAIN_READ), ==, 0);
-    darwin_tenant_selected_force_both (&fixture, "alpha", alpha);
-    g_autoptr (GBytes) zeta_bad = darwin_flip_evidence (zeta,
-            zeta_replacement, 24);
-    darwin_tenant_selected_force_both (&fixture, "zeta", zeta_bad);
-    darwin_tenant_promote (&fixture, &probe, operation, f, 0, f,
-        WYRELOG_E_POLICY);
-    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
-        TENANT_PROMOTE_BEFORE_COMPARE), ==, 2);
-    g_assert_cmpuint (darwin_tenant_companion_count (&probe,
-        DARWIN_MAIN_READ), ==, 1);
-    darwin_tenant_selected_force_both (&fixture, "zeta", zeta);
+     * volume (zeta) do not anchor the directory (#1303 remount), before
+     * any shape and before the transaction. */
+    const struct
+    {
+      const gchar *graph;
+      GBytes *good;
+      const gchar *replacement;
+      gsize offset;
+    } flips[] = {
+      { "alpha", alpha, alpha_replacement, 40 },
+      { "zeta", zeta, zeta_replacement, 24 },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (flips); i++) {
+      g_autoptr (GBytes) bad = darwin_flip_evidence (flips[i].good,
+              flips[i].replacement, flips[i].offset);
+      darwin_tenant_selected_force_both (&fixture, flips[i].graph, bad);
+      darwin_tenant_promote (&fixture, &probe, operation, f, 0, f,
+          WYRELOG_E_POLICY);
+      g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+          TENANT_PROMOTE_LOADED), ==, 1);
+      g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+          TENANT_PROMOTE_BEFORE_TRANSACTION), ==, 0);
+      g_assert_cmpuint (darwin_tenant_companion_count (&probe,
+          DARWIN_MAIN_READ), ==, 0);
+      darwin_tenant_selected_force_both (&fixture, flips[i].graph,
+          flips[i].good);
+    }
   } else if (g_str_equal (mode, "sibling-artifact")) {
     /* Bytes that rebuild but name another artifact refuse at their own
      * graph's compare, before the main-read point: zeta's after alpha's
@@ -37771,6 +37773,85 @@ remount_finalize_interrupted (DaemonCommit *d)
   g_assert_cmpuint (probe.hits, ==, 1);
   g_ptr_array_unref (probe.seen);
 }
+
+/* Remounts under changed's and again's st_dev in turn, never recorded's. */
+static void
+remount_tenant_again (DaemonCommit *d, guint64 recorded, guint *remounts)
+{
+  remount_daemon_restart_as (d, (*remounts)++ % 2 == 0 ? "changed" : "again");
+  g_assert_cmpuint (remount_device (d->f.fixture.root), !=, recorded);
+}
+
+/* commit at 5 binding both graphs (7) and failing in admission's callback. */
+static void
+remount_tenant_bind_only (DaemonCommit *d)
+{
+  gboolean refused = FALSE;
+  wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
+    (tenant_commit_callback_failure, &refused);
+  daemon_commit_expect (d, "commit", 5, 500, "restore_operation_failed");
+  wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL, NULL);
+  g_assert_true (refused);
+  g_autoptr (GBytes) bound = daemon_commit_journal_bytes (d, 7);
+}
+
+/* resume at 38 promoting (39), its v8 terminal proof answering BUSY. */
+static void
+remount_tenant_promote_only (DaemonCommit *d)
+{
+  guint busy = 0;
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (daemon_tenant_busy_at_v8, &busy);
+  daemon_commit_expect (d, "resume", 38, 409, "restore_conflict");
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (NULL, NULL);
+  g_assert_cmpuint (busy, ==, 1);
+  g_autoptr (GBytes) published = daemon_commit_journal_bytes (d, 39);
+}
+
+/* resume at revision failing at point of the graph's FINALIZE, begun. */
+static void
+remount_tenant_finalize_fail (DaemonCommit *d, guint64 revision,
+    const gchar *point)
+{
+  FinalizeProbe probe = {
+    .act_at = point, .action = FINALIZE_PROBE_FAIL,
+    .seen = g_ptr_array_new_with_free_func (g_free),
+  };
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (finalize_probe_checkpoint, &probe);
+  daemon_commit_expect (d, "resume", revision, 500,
+      "restore_operation_failed");
+  wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
+    (NULL, NULL);
+  g_assert_cmpuint (probe.hits, ==, 1);
+  g_ptr_array_unref (probe.seen);
+}
+
+/* The journal at revision with the graph's op begun and not recorded. */
+static void
+remount_tenant_pending (DaemonCommit *d, guint graph_index, guint64 revision,
+    WylFactArtifactMainTransitionOp op)
+{
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d->policy,
+      daemon_commit_operation, &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.revision, ==, revision);
+  const WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (journal.graphs, graph_index);
+  g_assert_cmpint (graph->attempt, ==,
+      WYL_FACT_OFFLINE_RESTORE_ATTEMPT_UNKNOWN);
+  g_assert_cmpint (graph->pending_op, ==, op);
+}
+
+static void
+remount_tenant_completed (DaemonCommit *d, gchar *old[2])
+{
+  daemon_tenant_assert_completed (d, old);
+  g_clear_pointer (&old[0], g_free);
+  g_clear_pointer (&old[1], g_free);
+  daemon_commit_clear (d);
+}
 #endif
 
 /* #1303: a graph restore that a remount interrupts, committed after it.
@@ -37872,8 +37953,7 @@ test_remount_begun_abort (void)
 /* #1303: a tenant restore prepared (5) after a remount, begun with nothing
  * staged (1) or with its second graph already bound (2).  Each graph's
  * import compares its live main with the recorded one, and each stage bound
- * earlier is reopened by its recorded identity.  The commit steps are not
- * anchored for a tenant yet, so it ends in an abort. */
+ * earlier is reopened by its recorded identity.  It then commits. */
 static void
 test_remount_tenant_prepare (gconstpointer data)
 {
@@ -37887,6 +37967,9 @@ test_remount_tenant_prepare (gconstpointer data)
   DaemonCommit d = { .tenant = TRUE, .begun_only = TRUE };
   daemon_commit_init (&d);
   const guint64 recorded = d.alpha_main_before.domain;
+  gchar *old[2] = {
+    daemon_tenant_active (&d, "alpha"), daemon_tenant_active (&d, "zeta"),
+  };
   if (bound) {
     g_autofree gchar *zeta = remount_bind_zeta (&d);
     g_assert_cmpuint (darwin_file_identity (zeta).domain, ==, recorded);
@@ -37894,8 +37977,239 @@ test_remount_tenant_prepare (gconstpointer data)
   remount_daemon_restart (&d);
   daemon_commit_expect_state (&d, "prepare", bound ? 2 : 1, "prepared", 5);
   remount_expect_recorded (&d, recorded);
-  remount_expect_aborted (&d, 5, 10);
-  daemon_commit_clear (&d);
+  daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+  daemon_tenant_resume (&d, 0, DAEMON_TENANT_COMMITTED);
+  remount_tenant_completed (&d, old);
+#endif
+}
+
+/* #1303: a tenant restore that a remount interrupts at one stage of its
+ * commit, committed after it.  Revisions are daemon_tenant_walk's.
+ *   prepared     prepared (5); bound and admitted after it
+ *   partly-bound alpha bound (6), zeta not
+ *   bound        both graphs bound (7), admission refused
+ *   decided      COMMIT decided (8); every step runs after it
+ *   published    both graphs published (32), no replacement reserved
+ *   reserved     both replacements reserved (33), no evidence captured
+ *   captured     both graphs' evidence captured (33), none selected
+ *   selected     both replacements selected (34)
+ *   finalized    both graphs finalized (38), not promoted
+ *   promoted     promoted (39), the v8 terminal proof still to run
+ *   every-step   remounted again before each request, from prepared to
+ *                promoted, so that each step runs on another device than the
+ *                step before it
+ * The journal keeps the first device throughout.  From the decision on,
+ * abort stays refused with the journal unchanged. */
+static void
+test_remount_tenant_commit (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  static const struct
+  {
+    const gchar *mode;
+    guint step;
+  } stages[] = {
+    { "decided", 0 }, { "published", 12 }, { "reserved", 13 },
+    { "captured", 15 }, { "selected", 16 },
+    { "finalized", DAEMON_TENANT_PROMOTE },
+    { "promoted", DAEMON_TENANT_COMMITTED },
+  };
+  const gchar *mode = data;
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  const guint64 recorded = d.alpha_main_before.domain;
+  gchar *old[2] = {
+    daemon_tenant_active (&d, "alpha"), daemon_tenant_active (&d, "zeta"),
+  };
+  if (g_str_equal (mode, "every-step")) {
+    guint remounts = 0;
+    remount_tenant_again (&d, recorded, &remounts);
+    daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+    for (guint k = 0; k < DAEMON_TENANT_PROMOTE; k++) {
+      remount_tenant_again (&d, recorded, &remounts);
+      daemon_tenant_resume (&d, k, k + 1);
+    }
+    remount_tenant_again (&d, recorded, &remounts);
+    remount_tenant_promote_only (&d);
+    remount_tenant_again (&d, recorded, &remounts);
+    g_assert_cmpuint (remounts, ==, DAEMON_TENANT_PROMOTE + 3);
+    daemon_tenant_expect_receipt (&d, 39);
+  } else if (g_str_equal (mode, "prepared")) {
+    remount_daemon_restart (&d);
+    daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+    remount_expect_recorded (&d, recorded);
+    daemon_tenant_resume (&d, 0, DAEMON_TENANT_COMMITTED);
+  } else if (g_str_equal (mode, "partly-bound")) {
+    /* alpha's bind commits and its response is lost, which leaves the
+     * daemon's store terminal: commit fails with the journal at 6 and zeta
+     * unbound, as the restart shows. */
+    wyl_policy_store_offline_restore_fail_once (d.policy,
+        WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+    guint status = 0;
+    g_autofree gchar *failed = daemon_commit_post (&d, "commit", 5, &status);
+    g_assert_cmpuint (status, !=, 200);
+    remount_daemon_restart (&d);
+    g_autoptr (GBytes) partly = daemon_commit_journal_bytes (&d, 6);
+    daemon_commit_expect_state (&d, "commit", 6, "committing", 8);
+    remount_expect_recorded (&d, recorded);
+    daemon_tenant_resume (&d, 0, DAEMON_TENANT_COMMITTED);
+  } else if (g_str_equal (mode, "bound")) {
+    remount_tenant_bind_only (&d);
+    remount_daemon_restart (&d);
+    daemon_commit_expect_state (&d, "commit", 7, "committing", 8);
+    remount_expect_recorded (&d, recorded);
+    daemon_tenant_resume (&d, 0, DAEMON_TENANT_COMMITTED);
+  } else {
+    guint step = G_MAXUINT;
+    for (guint i = 0; i < G_N_ELEMENTS (stages); i++) {
+      if (g_str_equal (mode, stages[i].mode))
+        step = stages[i].step;
+    }
+    g_assert_cmpuint (step, <=, DAEMON_TENANT_COMMITTED);
+    const guint64 revision = daemon_tenant_walk[step];
+    daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+    daemon_tenant_resume (&d, 0, MIN (step, DAEMON_TENANT_PROMOTE));
+    if (step == DAEMON_TENANT_COMMITTED)
+      remount_tenant_promote_only (&d);
+    g_autoptr (GBytes) before = daemon_commit_journal_bytes (&d, revision);
+    remount_expect_recorded (&d, recorded);
+    remount_daemon_restart (&d);
+    daemon_commit_expect (&d, "abort", revision, 403, "restore_refused");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        before, revision);
+    if (step == DAEMON_TENANT_COMMITTED)
+      daemon_tenant_expect_receipt (&d, 39);
+    else
+      daemon_tenant_resume (&d, step, DAEMON_TENANT_COMMITTED);
+  }
+  remount_tenant_completed (&d, old);
+#endif
+}
+
+/* #1303: only the second graph refused after the remount, three times at the
+ * decided journal (8): zeta's ACTIVE evidence naming another volume, which
+ * its own anchor refuses once alpha's has passed, and zeta's main and then
+ * its stage replaced by a copy of itself, a new file ID behind a good
+ * anchor.  Each leaves the journal byte for byte unchanged and alpha's files
+ * as they were; with all undone it commits. */
+static void
+test_remount_refuse_tenant_second_graph (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  gchar *old[2] = {
+    daemon_tenant_active (&d, "alpha"), daemon_tenant_active (&d, "zeta"),
+  };
+  daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+  g_autoptr (GBytes) decided = daemon_commit_journal_bytes (&d, 8);
+  remount_daemon_restart (&d);
+  g_autoptr (GHashTable) alpha = capture_dry_run_graph_namespace
+        (&d.f.fixture, "alpha");
+
+  /* The fixture's store is the daemon's while its evidence is rewritten. */
+  g_assert_null (d.f.fixture.policy);
+  d.f.fixture.policy = d.policy;
+  g_autoptr (GBytes) evidence = NULL;
+  darwin_tenant_damage (&d.f.fixture, daemon_commit_operation, "zeta",
+      "wrong-evidence", FALSE, &evidence);
+  daemon_commit_expect (&d, "resume", 8, 403, "restore_refused");
+  assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+      decided, 8);
+  darwin_tenant_damage (&d.f.fixture, daemon_commit_operation, "zeta",
+      "wrong-evidence", TRUE, &evidence);
+  d.f.fixture.policy = NULL;
+  assert_dry_run_graph_namespace_unchanged (&d.f.fixture, "alpha", alpha);
+
+  g_autofree gchar *stage_name = g_path_get_basename (d.stage);
+  const gchar *names[] = { "facts.duckdb", stage_name };
+  g_autofree gchar *parked = g_build_filename (d.bundle_root, "parked", NULL);
+  for (guint i = 0; i < G_N_ELEMENTS (names); i++) {
+    g_autofree gchar *path = graph_file_path (&d.f.fixture, "zeta", names[i]);
+    substitute_with_copy (path, parked);
+    daemon_commit_expect (&d, "resume", 8, 403, "restore_refused");
+    assert_restore_journal_unchanged (d.policy, daemon_commit_operation,
+        decided, 8);
+    assert_dry_run_graph_namespace_unchanged (&d.f.fixture, "alpha", alpha);
+    g_assert_cmpint (g_rename (parked, path), ==, 0);
+  }
+
+  daemon_tenant_resume (&d, 0, DAEMON_TENANT_COMMITTED);
+  remount_tenant_completed (&d, old);
+#endif
+}
+
+/* #1303: tenant journals an interrupted commit left before the remount, as a
+ * binary without the lens leaves them.
+ *   tenant-publish-residue   alpha's PUBLISH begun (25) and its stage
+ *                            renamed to the main name, not recorded
+ *   tenant-finalize-residue  alpha's FINALIZE begun (35) and its old main
+ *                            unlinked, not recorded; then, remounted again,
+ *                            zeta's begun (37) with nothing unlinked
+ * Each resumes to committed. */
+static void
+test_remount_recover_tenant_commit (gconstpointer data)
+{
+#ifndef __APPLE__
+  (void) data;
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { .tenant = TRUE };
+  daemon_commit_init (&d);
+  const guint64 recorded = d.alpha_main_before.domain;
+  gchar *old[2] = {
+    daemon_tenant_active (&d, "alpha"), daemon_tenant_active (&d, "zeta"),
+  };
+  daemon_commit_expect_state (&d, "commit", 5, "committing", 8);
+  if (g_str_equal (data, "publish")) {
+    /* The ninth step: the first four operations on both graphs are done. */
+    daemon_tenant_resume (&d, 0, 8);
+    const gchar *failure = "restore-publish-after-rename";
+    wyl_fact_offline_restore_tenant_commit_publish_set_checkpoint_for_test
+      (fail_retain_once, &failure);
+    daemon_commit_expect (&d, "resume", 24, 500, "restore_operation_failed");
+    wyl_fact_offline_restore_tenant_commit_publish_set_checkpoint_for_test
+      (NULL, NULL);
+    g_assert_null (failure);
+    g_assert_false (g_file_test (d.stage, G_FILE_TEST_EXISTS));
+    remount_tenant_pending (&d, 0, 25,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_PUBLISH);
+    remount_daemon_restart (&d);
+    daemon_commit_expect_state (&d, "resume", 25, "committing", 26);
+    daemon_tenant_resume (&d, 9, DAEMON_TENANT_COMMITTED);
+  } else {
+    daemon_tenant_resume (&d, 0, 16);
+    remount_tenant_finalize_fail (&d, 34, TENANT_FINALIZE_AFTER_UNLINK);
+    g_assert_false (darwin_tenant_rollback_present (&d.f.fixture,
+        daemon_commit_operation, "alpha"));
+    remount_tenant_pending (&d, 0, 35,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE);
+    remount_daemon_restart (&d);
+    daemon_commit_expect_state (&d, "resume", 35, "committing", 36);
+
+    remount_tenant_finalize_fail (&d, 36, TENANT_FINALIZE_BEFORE_COMPLETE);
+    g_assert_true (darwin_tenant_rollback_present (&d.f.fixture,
+        daemon_commit_operation, "zeta"));
+    remount_tenant_pending (&d, 1, 37,
+        WYL_FACT_ARTIFACT_MAIN_TRANSITION_OP_FINALIZE);
+    remount_daemon_restart_as (&d, "again");
+    g_assert_cmpuint (remount_device (d.f.fixture.root), !=, recorded);
+    daemon_commit_expect_state (&d, "resume", 37, "committing", 38);
+    daemon_tenant_resume (&d, DAEMON_TENANT_PROMOTE,
+        DAEMON_TENANT_COMMITTED);
+  }
+  remount_tenant_completed (&d, old);
 #endif
 }
 
@@ -37980,16 +38294,8 @@ test_remount_undecided_abort (gconstpointer data)
     return;
   DaemonCommit d = { .tenant = g_str_equal (data, "tenant") };
   daemon_commit_init (&d);
-  if (d.tenant) {
-    gboolean refused = FALSE;
-    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test
-      (tenant_commit_callback_failure, &refused);
-    daemon_commit_expect (&d, "commit", 5, 500, "restore_operation_failed");
-    wyl_fact_offline_restore_tenant_commit_set_checkpoint_for_test (NULL,
-        NULL);
-    g_assert_true (refused);
-    g_autoptr (GBytes) bound = daemon_commit_journal_bytes (&d, 7);
-  }
+  if (d.tenant)
+    remount_tenant_bind_only (&d);
   remount_daemon_restart (&d);
   remount_expect_aborted (&d, d.tenant ? 7 : 3, d.tenant ? 12 : 6);
   daemon_commit_clear (&d);
@@ -40449,6 +40755,28 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/remount/tenant/one-bound-prepare",
       "one-bound", test_remount_tenant_prepare);
+  {
+    const gchar *remount_tenant_modes[] = {
+      "prepared", "partly-bound", "bound", "decided", "published",
+      "reserved", "captured", "selected", "finalized", "promoted",
+      "every-step",
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (remount_tenant_modes); i++) {
+      g_autofree gchar *path = g_strconcat
+            ("/fact-offline-backup-source/remount/tenant/",
+              remount_tenant_modes[i], NULL);
+      g_test_add_data_func (path, remount_tenant_modes[i],
+          test_remount_tenant_commit);
+    }
+  }
+  g_test_add_func ("/fact-offline-backup-source/remount/refuse/"
+      "tenant-second-graph", test_remount_refuse_tenant_second_graph);
+  g_test_add_data_func ("/fact-offline-backup-source/remount/recover/"
+      "tenant-publish-residue", "publish",
+      test_remount_recover_tenant_commit);
+  g_test_add_data_func ("/fact-offline-backup-source/remount/recover/"
+      "tenant-finalize-residue", "finalize",
+      test_remount_recover_tenant_commit);
   g_test_add_func ("/fact-offline-backup-source/remount/refuse/"
       "decided-substituted-stage", test_remount_refuse_decided_resume);
   g_test_add_func ("/fact-offline-backup-source/remount/refuse/other-volume",

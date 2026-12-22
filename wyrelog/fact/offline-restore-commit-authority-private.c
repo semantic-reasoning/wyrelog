@@ -787,10 +787,12 @@ tenant_darwin_selected_provenance_load_all (wyl_policy_store_t *policy,
  * journal's replacement operation and carries the evidence it was selected
  * with: promotion changes only its phase, and the immutable trigger keeps
  * the evidence it was written with.  That evidence, decoded against the
- * replacement, names the live main by its volume UUID and file ID, which a
- * remount or a reboot does not change.  Any other record, missing or short
- * evidence, or bytes that do not decode against the replacement, are
- * refused with no graph I/O. */
+ * replacement, names the live main by its volume UUID and file ID.  Both
+ * survive a remount and a reboot; the device number the journal recorded
+ * does not, and the lens of the anchored directory bridges it
+ * (wyl_fact_offline_restore_darwin_anchor_graph).  Any other record,
+ * missing or short evidence, or bytes that do not decode against the
+ * replacement, are refused with no graph I/O. */
 static wyrelog_error_t
 tenant_darwin_active_provenance_load (wyl_policy_store_t *policy,
     const gchar *tenant_id, const WylFactOfflineRestoreJournalGraph *graph,
@@ -2683,6 +2685,11 @@ tenant_bind_provisioned_old_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
     WylFactArtifactTransitionPosixCapability capability = { 0 };
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_artifact_transition_posix_probe_capability
@@ -3045,6 +3052,11 @@ wyl_fact_offline_restore_tenant_reserve_replacements_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
   }
   WylPolicyOfflineRestoreStoreResult result =
       WYL_POLICY_OFFLINE_RESTORE_STORE_CONFLICT;
@@ -3516,6 +3528,11 @@ wyl_fact_offline_restore_tenant_companion_sync_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
 #ifdef WYL_TEST_HANDLE_SEAMS
     if (rc == WYRELOG_E_OK) {
       item->directory.checkpoint = tenant_companion_checkpoint;
@@ -3867,6 +3884,11 @@ wyl_fact_offline_restore_tenant_select_replacements_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
   }
 #ifdef __APPLE__
   /* Every row checked and every row's replacement evidence compared under
@@ -4206,6 +4228,11 @@ wyl_fact_offline_restore_tenant_finalize_graph_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
 #ifdef WYL_TEST_HANDLE_SEAMS
     if (rc == WYRELOG_E_OK) {
       item->directory.checkpoint = finalize_checkpoint;
@@ -4410,6 +4437,9 @@ wyl_fact_offline_restore_tenant_promote_run
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
 #ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
 #ifdef WYL_TEST_HANDLE_SEAMS
     if (rc == WYRELOG_E_OK) {
       item->directory.checkpoint = finalize_checkpoint;
@@ -4582,6 +4612,11 @@ tenant_commit_step_run
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
     WylFactArtifactTransitionPosixCapability capability = { 0 };
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_artifact_transition_posix_probe_capability
@@ -4942,6 +4977,11 @@ wyl_fact_offline_restore_tenant_commit_v5_prove_complete
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
   }
   for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
@@ -5100,6 +5140,11 @@ wyl_fact_offline_restore_tenant_commit_v7_prove_selected
     if (rc == WYRELOG_E_OK)
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
+#ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, item->darwin_provisioning_uuid, &item->darwin_evidence);
+#endif
   }
   for (guint i = 0; rc == WYRELOG_E_OK && i < graph_count; i++) {
     const WylFactOfflineRestoreJournalGraph *graph =
@@ -5395,6 +5440,10 @@ wyl_fact_offline_restore_tenant_commit_v8_prove_terminal
       rc = wyl_policy_store_open_fact_graph_directory (policy, fact_root,
               journal.tenant_id, graph->graph_id, FALSE, &item->directory);
 #ifdef __APPLE__
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_fact_offline_restore_darwin_anchor_graph (&item->directory,
+              graph, graph->replacement_provisioning_uuid,
+              &item->darwin_replacement_evidence);
 #ifdef WYL_TEST_HANDLE_SEAMS
     if (rc == WYRELOG_E_OK) {
       item->directory.checkpoint = finalize_checkpoint;
