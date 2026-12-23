@@ -1054,6 +1054,7 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
     guint64 expected_revision, gint64 drain_timeout_us,
+    const WylPolicyTenantForceAudit *audit,
     gboolean *out_forced, WylFactOfflineRestoreJournal *out_committed)
 {
   if (out_forced != NULL)
@@ -1063,7 +1064,8 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
   if (policy == NULL || fact_root == NULL || *fact_root == '\0'
       || runtime == NULL || operation_uuid == NULL
       || *operation_uuid == '\0' || expected_revision == 0
-      || expected_revision >= G_MAXINT64 || out_forced == NULL
+      || expected_revision >= G_MAXINT64
+      || !wyl_policy_tenant_force_audit_valid (audit) || out_forced == NULL
       || out_committed == NULL)
     return WYRELOG_E_INVALID;
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -1174,7 +1176,7 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
   gboolean stored = rc == WYRELOG_E_OK;
   if (stored)
     rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,
-            expected);
+            expected, audit);
   gboolean committed = rc == WYRELOG_E_OK;
   if (committed)
     *out_forced = TRUE;

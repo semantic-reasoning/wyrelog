@@ -3672,9 +3672,45 @@ static const PublishedForceCase force_missing_row = {
   .prove_rc = WYRELOG_E_POLICY, .force_rc = WYRELOG_E_POLICY,
 };
 
+#define FORCE_REQUEST "0ujtsYcgvSTl8PAuAdqWYSMnLOv"
+static const WylPolicyTenantForceAudit force_audit = {
+  .actor_subject_id = "force-admin", .request_id = FORCE_REQUEST,
+};
+
+/* The store's restore_force_clear audit rows: none, or with forced TRUE one
+ * pending intention and one event under the same id for each graph, naming
+ * the actor, the request and the operation (#1622). */
+static void
+assert_force_audits (wyl_policy_store_t *store, gboolean forced)
+{
+  const gint want = forced ? 2 : 0;
+  g_assert_cmpint (row_count (store, "audit_intentions WHERE "
+      "action='restore_force_clear'"), ==, want);
+  g_assert_cmpint (row_count (store, "audit_events WHERE "
+      "action='restore_force_clear'"), ==, want);
+  if (!forced)
+    return;
+  const gchar *graphs[] = { "alpha", "zeta" };
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    g_autofree gchar *row = g_strdup_printf ("audit_intentions i JOIN "
+            "audit_events e ON e.id=i.audit_id AND "
+            "e.created_at_us=i.created_at_us AND e.subject_id=i.subject_id "
+            "AND e.action=i.action AND e.resource_id=i.resource_id AND "
+            "e.deny_reason=i.deny_reason AND e.deny_origin=i.deny_origin AND "
+            "e.request_id=i.request_id AND e.decision=i.decision WHERE "
+            "i.subject_id='force-admin' AND i.action='restore_force_clear' "
+            "AND i.resource_id='tenant-a/%s' AND i.deny_reason='" OP_A
+            "' AND i.deny_origin='forced' AND i.request_id='" FORCE_REQUEST
+            "' AND i.decision=%d AND i.state='pending'", graphs[i],
+            (int) WYL_DECISION_ALLOW);
+    g_assert_cmpint (row_count (store, row), ==, 1);
+  }
+}
+
 static void
 assert_forced_receipt (wyl_policy_store_t *store)
 {
+  assert_force_audits (store, TRUE);
   g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==,
       1);
   g_assert_cmpint (row_count (store, "fact_offline_restore_receipts WHERE "
@@ -3708,7 +3744,7 @@ tenant_published_force (gconstpointer data)
   g_assert_cmpint (wyl_policy_store_tenant_restore_reacquire_v8_prove
         (store, record), ==, test_case->prove_rc);
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, test_case->force_rc);
+        (store, record, &force_audit), ==, test_case->force_rc);
   g_autofree gchar *alpha = published_graph_authority (store, "alpha");
   g_autofree gchar *zeta = published_graph_authority (store, "zeta");
   if (test_case->force_rc == WYRELOG_E_OK) {
@@ -3729,10 +3765,11 @@ tenant_published_force (gconstpointer data)
         "fact_offline_restore_terminal_history"), ==, 0);
     g_assert_cmpint (row_count (store, "fact_offline_restore_journals "
         "WHERE operation_uuid='" OP_A "'"), ==, 1);
+    assert_force_audits (store, FALSE);
     if (test_case->control != NULL) {
       exec_unguarded (wyl_policy_store_get_db (store), test_case->control);
       g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-            (store, record), ==, WYRELOG_E_OK);
+            (store, record, &force_audit), ==, WYRELOG_E_OK);
       assert_forced_receipt (store);
     }
   }
@@ -3765,11 +3802,12 @@ tenant_published_force_other_journal (void)
   exec_unguarded (wyl_policy_store_get_db (store), plant);
   sqlite3_free (plant);
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_POLICY);
+        (store, record, &force_audit), ==, WYRELOG_E_POLICY);
   g_autofree gchar *alpha = published_graph_authority (store, "alpha");
   g_assert_cmpstr (alpha, ==, "active/12/12");
   g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==, 0);
   g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==, 2);
+  assert_force_audits (store, FALSE);
   wyl_policy_offline_restore_record_free (record);
 }
 
@@ -3782,12 +3820,13 @@ tenant_published_force_stale (void)
   published_tenant_fixture (&store, &record);
   record->revision++;
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_BUSY);
+        (store, record, &force_audit), ==, WYRELOG_E_BUSY);
   record->revision--;
   g_autofree gchar *alpha = published_graph_authority (store, "alpha");
   g_assert_cmpstr (alpha, ==, "active/12/12");
   g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==, 0);
   g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==, 1);
+  assert_force_audits (store, FALSE);
   wyl_policy_offline_restore_record_free (record);
 }
 
@@ -3803,10 +3842,11 @@ tenant_published_force_not_v8 (void)
   exec_unguarded (wyl_policy_store_get_db (store),
       "DELETE FROM fact_offline_restore_tenant_claims;");
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_POLICY);
+        (store, record, &force_audit), ==, WYRELOG_E_POLICY);
   g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==, 0);
   g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==, 1);
   g_assert_cmpint (row_count (store, "fact_graphs WHERE sealed=1"), ==, 2);
+  assert_force_audits (store, FALSE);
   wyl_policy_offline_restore_record_free (record);
 }
 
@@ -3819,13 +3859,119 @@ tenant_published_force_replay (void)
   WylPolicyOfflineRestoreRecord *record = NULL;
   published_tenant_fixture (&store, &record);
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_OK);
+        (store, record, &force_audit), ==, WYRELOG_E_OK);
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_NOT_FOUND);
+        (store, record, &force_audit), ==, WYRELOG_E_NOT_FOUND);
   g_autofree gchar *alpha = published_graph_authority (store, "alpha");
   g_assert_cmpstr (alpha, ==, "sealed/13/12");
   assert_forced_receipt (store);
   wyl_policy_offline_restore_record_free (record);
+}
+
+/* A force must name who made it: without an actor or a canonical request id
+ * it is INVALID and changes nothing (#1622). */
+static void
+tenant_published_force_audit_identity (void)
+{
+  static const WylPolicyTenantForceAudit invalid[] = {
+    { .request_id = FORCE_REQUEST },
+    { .actor_subject_id = "", .request_id = FORCE_REQUEST },
+    { .actor_subject_id = "force-admin" },
+    { .actor_subject_id = "force-admin", .request_id = "not-a-request" },
+  };
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  for (guint i = 0; i <= G_N_ELEMENTS (invalid); i++)
+    g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
+          (store, record, i < G_N_ELEMENTS (invalid) ? &invalid[i] : NULL),
+        ==, WYRELOG_E_INVALID);
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_assert_cmpstr (alpha, ==, "active/12/12");
+  g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==, 0);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==, 1);
+  assert_force_audits (store, FALSE);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+/* The audit rows commit with the force or not at all: the second graph's
+ * event refused leaves the restore at P with neither graph sealed and no
+ * row of the first, and the retry then records both (#1622). */
+static void
+tenant_published_force_audit_rollback (void)
+{
+  g_autoptr (wyl_policy_store_t) store = NULL;
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  published_tenant_fixture (&store, &record);
+  sqlite3 *db = wyl_policy_store_get_db (store);
+  g_assert_cmpint (sqlite3_exec (db, "CREATE TEMP TRIGGER refuse_force_audit "
+      "BEFORE INSERT ON main.audit_events WHEN "
+      "NEW.resource_id='tenant-a/zeta' BEGIN "
+      "SELECT RAISE(ABORT,'audit refused'); END;", NULL, NULL, NULL), ==,
+      SQLITE_OK);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
+        (store, record, &force_audit), ==, WYRELOG_E_IO);
+  assert_force_audits (store, FALSE);
+  g_autofree gchar *alpha = published_graph_authority (store, "alpha");
+  g_autofree gchar *zeta = published_graph_authority (store, "zeta");
+  g_assert_cmpstr (alpha, ==, "active/12/12");
+  g_assert_cmpstr (zeta, ==, "active/22/22");
+  g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"), ==, 0);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_terminal_history"),
+      ==, 0);
+  g_assert_cmpint (row_count (store, "fact_offline_restore_journals"), ==, 1);
+  g_assert_cmpint (sqlite3_exec (db, "DROP TRIGGER temp.refuse_force_audit;",
+      NULL, NULL, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
+        (store, record, &force_audit), ==, WYRELOG_E_OK);
+  assert_forced_receipt (store);
+  wyl_policy_offline_restore_record_free (record);
+}
+
+/* The force's answer lost at its commit: the caller sees an error and the
+ * store is terminal, and the reopened store holds the forced receipt with
+ * its audit rows or neither, never one without the other (#1622).  A plain
+ * file holds both, the commit being its last step; an encrypted store,
+ * whose image is published only after a commit that answered, still has the
+ * restore at P. */
+static void
+tenant_published_force_audit_commit_response_lost (gconstpointer data)
+{
+  const gboolean encrypted = GPOINTER_TO_INT (data);
+  g_autoptr (GError) error = NULL;
+  g_autofree gchar *directory =
+      g_dir_make_tmp ("wyl-restore-force-XXXXXX", &error);
+  g_assert_no_error (error);
+  g_autofree gchar *store_path =
+      g_build_filename (directory, "policy.store", NULL);
+  g_autofree gchar *key_path = g_build_filename (directory, "policy.key", NULL);
+  g_assert_true (write_policy_key (key_path));
+  WylPolicyOfflineRestoreRecord *record = NULL;
+  for (guint reopened = 0; reopened < 2; reopened++) {
+    g_autoptr (wyl_policy_store_t) store = NULL;
+    g_assert_cmpint (encrypted
+        ? open_encrypted_store (store_path, key_path, &store)
+        : wyl_policy_store_open (store_path, &store), ==, WYRELOG_E_OK);
+    g_assert_cmpint (wyl_policy_store_create_schema (store), ==,
+        WYRELOG_E_OK);
+    if (reopened == 0) {
+      published_tenant_plant (store, &record);
+      wyl_policy_store_offline_restore_fail_once (store,
+          WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
+      g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
+            (store, record, &force_audit), ==, WYRELOG_E_IO);
+      g_assert_cmpint (wyl_policy_store_terminal_result (store), ==,
+          WYRELOG_E_IO);
+    } else if (encrypted) {
+      assert_force_audits (store, FALSE);
+      g_assert_cmpint (row_count (store, "fact_offline_restore_receipts"),
+          ==, 0);
+    } else {
+      assert_forced_receipt (store);
+    }
+  }
+  wyl_policy_offline_restore_record_free (record);
+  remove_test_directory (directory);
 }
 
 /* A replacement row whose phase moved off 'verified' makes the proof refuse
@@ -3854,7 +4000,7 @@ tenant_published_force_row_diverged (void)
   g_assert_cmpint (wyl_policy_store_tenant_restore_reacquire_v8_prove
         (store, record), ==, WYRELOG_E_POLICY);
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_OK);
+        (store, record, &force_audit), ==, WYRELOG_E_OK);
   assert_forced_receipt (store);
   g_assert_cmpint (row_count (store, "fact_offline_restore_terminal_history "
       "WHERE graph_id='alpha' AND phase='companion_synced' AND "
@@ -3891,7 +4037,7 @@ tenant_published_force_provisioning_phase_unreachable (void)
   for (guint forced = 0; forced < 2; forced++) {
     if (forced == 1)
       g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-            (store, record), ==, WYRELOG_E_OK);
+            (store, record, &force_audit), ==, WYRELOG_E_OK);
     for (guint i = 0; i < G_N_ELEMENTS (phases); i++) {
       for (guint bump = 0; bump < 2; bump++) {
         gchar *sql = sqlite3_mprintf ("UPDATE fact_graph_provisioning SET "
@@ -3963,7 +4109,7 @@ forced_alpha_graph_restore_reserve (wyl_policy_store_t *store,
       &record), ==, WYRELOG_E_OK);
   g_autofree gchar *digest = published_schema_digest (store, "alpha");
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_OK);
+        (store, record, &force_audit), ==, WYRELOG_E_OK);
   wyl_policy_offline_restore_record_free (record);
   gint64 tenant_generation = 33;
   if (reseal) {
@@ -4176,7 +4322,7 @@ reconcile_sealed_fixture (wyl_policy_store_t **out_store)
   WylPolicyOfflineRestoreRecord *record = NULL;
   published_tenant_fixture (out_store, &record);
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (*out_store, record), ==, WYRELOG_E_OK);
+        (*out_store, record, &force_audit), ==, WYRELOG_E_OK);
   wyl_policy_offline_restore_record_free (record);
   reconcile_sealed_transition (*out_store, WYL_POLICY_GRAPH_LIFECYCLE_SEALED,
       WYL_POLICY_GRAPH_LIFECYCLE_DEGRADED, 13, 12);
@@ -4276,7 +4422,7 @@ reconcile_sealed_not_degraded (void)
   WylPolicyOfflineRestoreRecord *record = NULL;
   published_tenant_fixture (&store, &record);
   g_assert_cmpint (wyl_policy_store_tenant_restore_v8_force_terminalize
-        (store, record), ==, WYRELOG_E_OK);
+        (store, record, &force_audit), ==, WYRELOG_E_OK);
   wyl_policy_offline_restore_record_free (record);
   WylPolicyAuthorityMutationResult result =
       WYL_POLICY_AUTHORITY_MUTATION_APPLIED;
@@ -4536,6 +4682,16 @@ main (int argc, char **argv)
       tenant_published_force_not_v8);
   g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/replay",
       tenant_published_force_replay);
+  g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/audit-identity",
+      tenant_published_force_audit_identity);
+  g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/audit-rollback",
+      tenant_published_force_audit_rollback);
+  g_test_add_data_func ("/fact/offline-restore-journal-store/tenant-published-force/audit-commit-response-lost/plain",
+      GINT_TO_POINTER (FALSE),
+      tenant_published_force_audit_commit_response_lost);
+  g_test_add_data_func ("/fact/offline-restore-journal-store/tenant-published-force/audit-commit-response-lost/encrypted",
+      GINT_TO_POINTER (TRUE),
+      tenant_published_force_audit_commit_response_lost);
   g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/row-diverged",
       tenant_published_force_row_diverged);
   g_test_add_func ("/fact/offline-restore-journal-store/tenant-published-force/graph-restore",

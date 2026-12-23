@@ -48637,12 +48637,58 @@ tenant_force_count_matches (sqlite3 *db, const gchar *sql,
          (matches ? WYRELOG_E_OK : WYRELOG_E_POLICY) : WYRELOG_E_IO;
 }
 
+gboolean
+wyl_policy_tenant_force_audit_valid (const WylPolicyTenantForceAudit *audit)
+{
+  return audit != NULL && audit->actor_subject_id != NULL
+         && *audit->actor_subject_id != '\0'
+         && wyl_request_id_is_canonical (audit->request_id);
+}
+
+/* One restore_force_clear event per journal graph, in the caller's
+ * transaction.  audit_intentions is the outbox: wyl_audit_emit writes the
+ * same two rows before it delivers an event, and the audit replay delivers
+ * every row still pending by its id. */
+static wyrelog_error_t
+tenant_force_audit_append_locked (wyl_policy_store_t *store,
+    const WylFactOfflineRestoreJournal *journal,
+    const WylPolicyTenantForceAudit *audit)
+{
+  const gint64 created_at_us = g_get_real_time ();
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  for (guint i = 0; rc == WYRELOG_E_OK && i < journal->graphs->len; i++) {
+    const WylFactOfflineRestoreJournalGraph *graph =
+        g_ptr_array_index (journal->graphs, i);
+    g_autofree gchar *resource = g_strdup_printf ("%s/%s",
+            journal->tenant_id, graph->graph_id);
+    wyl_id_t id;
+    gchar audit_id[WYL_ID_STRING_BUF];
+    gboolean inserted = FALSE;
+    rc = wyl_id_new (&id);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_id_format (&id, audit_id, sizeof audit_id);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_record_audit_intention_full (store, audit_id,
+              created_at_us, audit->actor_subject_id, "restore_force_clear",
+              resource, journal->operation_uuid, "forced", audit->request_id,
+              WYL_DECISION_ALLOW, &inserted);
+    if (rc == WYRELOG_E_OK)
+      rc = wyl_policy_store_append_audit_event_full (store, audit_id,
+              created_at_us, audit->actor_subject_id, "restore_force_clear",
+              resource, journal->operation_uuid, "forced", audit->request_id,
+              WYL_DECISION_ALLOW, &inserted);
+  }
+  return rc;
+}
+
 wyrelog_error_t
 wyl_policy_store_tenant_restore_v8_force_terminalize (wyl_policy_store_t *store,
-    const WylPolicyOfflineRestoreRecord *expected)
+    const WylPolicyOfflineRestoreRecord *expected,
+    const WylPolicyTenantForceAudit *audit)
 {
   if (store == NULL || !offline_restore_record_valid (expected)
-      || expected->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT)
+      || expected->scope != WYL_POLICY_OFFLINE_RESTORE_SCOPE_TENANT
+      || !wyl_policy_tenant_force_audit_valid (audit))
     return WYRELOG_E_INVALID;
   WylPolicyStoreCoordinatorFence fence = WYL_POLICY_STORE_COORDINATOR_FENCE_INIT;
   wyrelog_error_t rc = wyl_policy_store_coordinator_fence_acquire (store,
@@ -48767,6 +48813,8 @@ wyl_policy_store_tenant_restore_v8_force_terminalize (wyl_policy_store_t *store,
   sqlite3_finalize (history);
   if (rc == WYRELOG_E_OK)
     rc = offline_restore_terminal_release_locked (store, expected, TRUE);
+  if (rc == WYRELOG_E_OK)
+    rc = tenant_force_audit_append_locked (store, &journal, audit);
   return offline_restore_finish_mutation (store, &fence, rc,
              rc == WYRELOG_E_OK);
 }

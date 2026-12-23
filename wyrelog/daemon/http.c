@@ -18195,14 +18195,22 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
     }
     /* force-clear answers from the receipt, which alone says whether the
      * terminal proof was forced; a force the store committed before its
-     * eviction or decode failed is committed too, so it answers 200. */
+     * eviction or decode failed is committed too, so it answers 200.  The
+     * force records its own audit events, with this actor and request id,
+     * in the transaction that commits it (#1622), so nothing is emitted
+     * here; the audit replay, before every audit query and at every open,
+     * delivers them. */
     WylPolicyOfflineRestoreReceipt *cleared = NULL;
     gboolean forced = FALSE;
     if (rc == WYRELOG_E_OK && force_clear) {
       WylFactOfflineRestoreJournal finished = { 0 };
+      const WylPolicyTenantForceAudit audit = {
+        .actor_subject_id = actor,
+        .request_id = ensure_request_id_header (msg),
+      };
       rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear (write.store,
               ctx->fact_root, runtime, values[5], expected_revision,
-              30 * G_USEC_PER_SEC, &forced, &finished);
+              30 * G_USEC_PER_SEC, &audit, &forced, &finished);
       wyl_fact_offline_restore_journal_clear (&finished);
       if (rc == WYRELOG_E_OK || forced) {
         rc = wyl_policy_store_offline_restore_receipt_lookup (write.store,
@@ -18237,20 +18245,6 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg,
     }
     if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)
       rc = wyl_daemon_policy_write_finish_result (&write, rc);
-    /* A forced clear the store committed is audited once per journal graph
-     * whatever this request answers, discarded as the graph seal's is: it
-     * is durable by now.  The receipt, when it was read, says whether it
-     * was forced; otherwise the library's report of its own commit does. */
-    if (cleared != NULL ? cleared->terminal_proof_forced : forced) {
-      for (guint i = 0; journal.graphs != NULL && i < journal.graphs->len;
-          i++) {
-        const WylFactOfflineRestoreJournalGraph *graph =
-            g_ptr_array_index (journal.graphs, i);
-        (void) emit_fact_lifecycle_audit (ctx, actor != NULL ? actor : "",
-            values[1], graph->graph_id, "restore_force_clear", values[5],
-            "forced", ensure_request_id_header (msg));
-      }
-    }
     if (rc != WYRELOG_E_OK) {
       set_json_error (msg, rc == WYRELOG_E_CONFLICT ? 409
           : rc == WYRELOG_E_AUTH || rc == WYRELOG_E_POLICY ? 403

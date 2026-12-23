@@ -94,8 +94,11 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_commit_resume_one
  * bytes of the first load (else BUSY) before it closes any graph; close
  * and drain every graph's runtime against one deadline (BUSY on timeout);
  * require the same record again; and force-terminalize it in one policy
- * transaction, which seals the graphs and writes a receipt whose terminal
- * proof is forced.  It then reopens the admission of each graph the store
+ * transaction, which seals the graphs, writes a receipt whose terminal
+ * proof is forced and records audit, who asked, in one restore_force_clear
+ * audit event per graph (#1622).  An invalid audit is INVALID before the
+ * proof runs, and a clear that forces nothing records none.  It then
+ * reopens the admission of each graph the store
  * left ACTIVE because another operation owns it and evicts the runtime of
  * every other graph.  A refusal after it closed graphs reopens the ACTIVE
  * ones only when the journal is gone or changed, and with it gone evicts
@@ -121,6 +124,7 @@ wyrelog_error_t wyl_fact_offline_restore_tenant_commit_v8_force_clear
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
     guint64 expected_revision, gint64 drain_timeout_us,
+    const WylPolicyTenantForceAudit *audit,
     gboolean *out_forced, WylFactOfflineRestoreJournal *out_committed);
 
 #ifdef WYL_TEST_HANDLE_SEAMS

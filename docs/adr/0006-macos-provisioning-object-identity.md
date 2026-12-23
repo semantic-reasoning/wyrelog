@@ -2721,20 +2721,59 @@ checked at `__wr_default`, not by `wr.tenant.manage`: the force waives the
 terminal proof. It takes tenant scope, `expected_revision`, `confirmed`
 `"true"` and no bundle; anything else answers 400 before authorization. It
 runs under the same `FACT_RESTORE` policy write as `resume` and `abort`,
-with a 30-second drain. In a daemon built with `WYL_HAS_AUDIT`, a force the
-store committed emits one `restore_force_clear` lifecycle audit event per
-journal graph, with outcome `forced`, even when the request then answers
-with an error; a replay never emits one. The events are emitted after the
-policy write finishes, so they are not durable across a crash. Since
-#1619 C3 the emission call, its arguments and a failed emission are
-tested, through a recorder in `emit_fact_lifecycle_audit` behind
-`WYL_TEST_DAEMON_HTTP`. The audit event and its sink are not: the test
-binary builds `wyrelog/daemon/http.c` without `WYL_HAS_AUDIT`, so the real
-body has never run for `restore_force_clear`. The forced receipt and the
-terminal history are the durable record of the force, and `status` replays
-them, but neither stores the actor or the request id, so a failed or lost
-emission loses both. Making these events durable through an outbox is
-#1622.
+with a 30-second drain.
+
+Since #1622 the force records its own audit. In the transaction that writes
+the forced receipt, `wyl_policy_store_tenant_restore_v8_force_terminalize`
+writes one `restore_force_clear` event per journal graph, with the actor,
+the request id, the operation UUID and the outcome `forced`, as a pending
+`audit_intentions` row and an `audit_events` row under one id. So a forced
+receipt always has its events, whatever the request then answers, and a
+refused or rolled-back force, or a replay, adds none. Without an actor or a
+canonical request id the clear answers `WYRELOG_E_INVALID` before the proof
+runs and before any graph is closed.
+
+- No schema changed, so there is no migration: the rows go into tables
+  every store already has, and an older binary opens the store.
+- No outbox table was added. #1622 proposed one, but `audit_intentions`
+  already is the outbox of every audit event: `wyl_audit_emit` writes the
+  same two rows first, and `wyl_handle_load_policy_store_audit_events`
+  delivers each `pending` or `failed` row to the engine and the DuckDB sink.
+  A second table drained through `wyl_audit_emit` would only have queued
+  rows into the first. The physical quota recompute records its event the
+  same way.
+- Delivery. The policy store holds the authoritative copy, written exactly
+  once. Delivery is tried again until it succeeds and is keyed by the event
+  id, so a repeated one, as after a crash before the row was marked
+  `committed`, adds no event. It runs when the daemon opens its handle,
+  before it serves, before every audit query, and wherever else the daemon
+  replays its audit rows, such as after an MFA enrollment. This departs
+  from #1622, which asked for a drain right after the policy write: until
+  the next of these the DuckDB log lacks the events. A delivery that fails
+  marks its row `failed` and stops; the rest stay `pending`, and the next
+  one takes both. If the failure was in the engine, deliveries are refused
+  until the engine pair is reloaded or the daemon restarts. At start a
+  failed delivery stops the daemon from starting, as for every audit event.
+  Nothing but the single-threaded
+  dispatch of the daemon's handlers keeps the delivery from reading a force
+  in progress, as for every other policy write.
+- A daemon built without audit writes the rows too and delivers nothing;
+  they wait for a daemon built with it.
+- Cost. Delivery walks the audit history for each pending row, so a force
+  of many graphs over a long history slows the next audit query or start.
+  It has not been measured at the 1024-graph limit.
+- The actor is kept in the two tables as for every other audited action,
+  and is not removed after delivery.
+- `graph_seal` and `graph_reconcile` stay non-durable: neither waives a
+  proof. Their events are still emitted after the change, so a crash or a
+  failed emission before the event is stored loses the actor and the
+  request id for that graph. The seal's result remains in the graph's
+  lifecycle state; a reconcile that only folded a WAL changes no lifecycle
+  state, so then nothing records it. The authorization decision is audited
+  separately, `wr.graph.manage` in the graph's tenant for the seal and
+  `wr.sys.admin` in the default tenant for the reconcile, but does not name
+  the graph. This loss is accepted. Should that change, the same
+  in-transaction rows are the way.
 
 Receipts. C1 adds the receipts column `terminal_proof`, `'proved'` or
 `'forced'`, `NOT NULL DEFAULT 'proved'`, whose `CHECK` and the open-time
@@ -2775,7 +2814,8 @@ one transaction, so the force has no partial durable state.
 | Store committed, answer lost | Journal gone, receipt committed and forced, graphs sealed | A retried `force-clear`, `status` or `resume` answers 200 `committed` from the receipt with the header. The library reload answers `WYRELOG_E_NOT_FOUND`. |
 | Store committed, then the eviction or the decode fails | As above; `*out_forced` TRUE with an error | The daemon answers 200 from the receipt (`daemon-tenant-force/force-clear-lost-answer`, through the tenant-v8-force-after-terminalize checkpoint). |
 | A concurrent `resume` terminalized first | Receipt committed and proved | The `force-clear` retry answers 200 from the receipt with no header. In the daemon the policy write serializes the two; in the library the force's reload answers `WYRELOG_E_NOT_FOUND` with nothing forced (`force-refusals`). |
-| Crash between the store commit and the audit | Receipt forced, graphs sealed | The audit events are lost; a replay does not emit them (#1622). |
+| Crash after the store commit, before the audit is delivered | Receipt forced, graphs sealed, one pending audit row per graph | The next start or audit query delivers the events; a replay adds none (#1622). |
+| An audit row cannot be written | Policy unchanged, journal at P, no audit row | The force fails as a whole; retry. |
 
 Tests:
 
@@ -2794,7 +2834,13 @@ Tests:
   time; `row-diverged` (the replacement row's phase moved off `verified`)
   forces in the same connection, and the encrypted store reopens after
   the force with the graph sealed and the receipt forced; `graph-restore`
-  as above.
+  as above. Every forcing case also checks the force's audit rows, and
+  every refusal that none was written (#1622); `audit-identity` refuses a
+  missing actor or a non-canonical request id with `WYRELOG_E_INVALID`,
+  `audit-rollback` refuses the second graph's audit row and leaves the
+  restore at P with no row, and `audit-commit-response-lost/plain` and
+  `/encrypted` reopen the store with the receipt and its rows both present
+  or both absent.
 - `tests/test-fact-offline-backup-source.c`, macOS
   (`macos/tenant/v8/recovery/force-*`, suite
   `fact-offline-restore-macos-tenant-v8-recovery`): `force-substituted`
@@ -2815,7 +2861,11 @@ Tests:
   both graphs `SEALED` with history `sealed`, status through the real
   client `COMMITTED_FORCED`, and after a daemon restart status still
   replays and snapshots are refused), `force-clear-proved` and
-  `force-clear-lost-answer`.
+  `force-clear-lost-answer`; with audit, the last also delivers the
+  events to the DuckDB sink after one failed insert, and `force-clear`
+  delivers them when the daemon restarts (#1622). The busy-then-raced case
+  also checks that the library refuses an unnamed force with
+  `WYRELOG_E_INVALID` before it reads the journal.
 - `tests/test-wyctl-basic.c`: `/wyctl/fact-restore-force-clear-forced`,
   `-proved`, `-usage` and `-refused`, and
   `/wyctl/fact-restore-status-forced` and `/wyctl/fact-restore-resume-forced`.
@@ -2872,14 +2922,22 @@ and where #1619 left each:
   finds it gone, and the clear answers `WYRELOG_E_NOT_FOUND` with
   `*out_forced` TRUE. The `stored` conjunct of the branch is not
   mutation-pinned: weakening `gone && stored` to `gone`
-  (`offline-restore-resume-private.c:1207`) is not caught. Its consequence
-  would be a `restore_force_clear` audit and a `200` forced answer for a
-  force this request did not make, after another caller's terminalize. It
+  (`offline-restore-resume-private.c:1209`) is not caught. Its consequence
+  would be a `200` forced answer for a force this request did not make,
+  after another caller's terminalize; the audit would still name that
+  caller, whose transaction recorded it (#1622, `busy-then-raced`). It
   is unreachable in production: the daemon's policy write serializes
   `force-clear` against `resume`, and the root writer lease refuses a
   direct library caller.
-- The audit emission is tested since #1619 C3; the event, its sink and its
-  durability are not (above, #1622).
+- The forced clear's audit is durable and tested to the sink since #1622.
+  (a) The actor and request id commit with the receipt
+  (`tenant-published-force/*`, with `audit-identity`, `audit-rollback` and
+  `audit-commit-response-lost`) and survive a failed delivery
+  (`force-clear-lost-answer`). (b) The emission body that had never run for
+  this action no longer carries it; the suite's binary is now built with
+  the build's audit setting, and the delivery that replaced it is tested to
+  the DuckDB sink. (c) `force-clear` restarts the daemon with the events
+  undelivered, and its start delivers them.
 - When the policy write's finish failed on the receipt replay exit, the
   handler returned without setting a response. Since #1619 C2 it answers
   `500 policy_write_cleanup_failed`, not the `restore_operation_failed`
@@ -3090,14 +3148,11 @@ to NULL, or a macro that hides a return. Two mutants survive, both
 fail-safe: `write.lease = NULL`, and the handle call moved out of its
 `if (rc == WYRELOG_E_OK)`.
 
-D4, audit durability. The coordinator chose to defer (variant A). The
-forced receipt and the terminal history are the durable record. #1622
-tracks the outbox, and records that (a) the actor and the request id
-cannot be recovered when the emission fails, (b) the real `WYL_HAS_AUDIT`
-body has never run for `restore_force_clear`, and (c) the events are lost
-on a crash after the policy write. `graph_reconcile` runs through the real
-body in `daemon-http-facts-graph-reconcile`, built with audit; it and
-`graph_seal` stay non-durable.
+D4, audit durability. #1619 deferred it (variant A); #1622 then closed it
+for `restore_force_clear` by recording the events in the force's own
+transaction (see "Authorization and audit"). `graph_reconcile` runs through
+the real emission body in `daemon-http-facts-graph-reconcile`, built with
+audit; it and `graph_seal` stay non-durable.
 
 D5, suites. The plan named them `fact-offline-restore-tenant-force-*`;
 they are `fact-offline-restore-daemon-tenant-force-busy-raced`,

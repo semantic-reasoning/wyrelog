@@ -467,6 +467,16 @@ endif
 
 if get_option('enable_fact_store').allowed() and \
     get_option('enable_secure_duckdb_bridge').enabled()
+  # http.c is compiled into this binary with the audit body the build has.
+  # WYL_TEST_EXPECT_AUDIT says so independently of WYL_HAS_AUDIT, so that
+  # losing the define is a compile error rather than fewer assertions.
+  test_offline_backup_source_audit_c_args = []
+  test_offline_backup_source_audit_deps = []
+  if get_option('enable_audit').allowed()
+    test_offline_backup_source_audit_c_args += ['-DWYL_HAS_AUDIT',
+      '-DWYL_TEST_EXPECT_AUDIT']
+    test_offline_backup_source_audit_deps += service_exchange_private_dep
+  endif
   test_offline_backup_source = executable('test-fact-offline-backup-source',
     'test-fact-offline-backup-source.c',
     'fact-test-support.c',
@@ -481,14 +491,14 @@ if get_option('enable_fact_store').allowed() and \
       '-DWYL_HAS_FACT_STORE',
       '-DWYL_HAS_SECURE_DUCKDB_BRIDGE',
       '-DWYL_TEST_WYCTL_PATH="' + wyctl_exe.full_path() + '"',
-    ],
+    ] + test_offline_backup_source_audit_c_args,
     include_directories : include_directories('../wyrelog'),
     # wirelog_dep: the test includes wyl-engine-private.h, whose wirelog
     # headers are found only by accident when wirelog is system-installed.
     dependencies : [wyrelog_handle_test_seams_dep, wyrelog_client_dep,
       libsoup_dep, daemon_http_private_dep, service_session_private_dep,
       sodium_dep, sqlite_dep, duckdb_dep, wirelog_dep]
-      + fact_test_support_deps,
+      + fact_test_support_deps + test_offline_backup_source_audit_deps,
   )
   # Offline restore runs only on Linux, so elsewhere much of this binary
   # skips.  Under the exit-code protocol a run whose cases all skip, or that

@@ -4154,6 +4154,18 @@ wyrelog_error_t wyl_policy_store_tenant_restore_reacquire_v8_prove
   (wyl_policy_store_t *store,
     const WylPolicyOfflineRestoreRecord *expected_journal);
 
+/* Who forced a tenant restore clear.  Both are required: a force nobody can
+ * be named for is refused (#1622). */
+typedef struct
+{
+  const gchar *actor_subject_id;
+  const gchar *request_id;
+} WylPolicyTenantForceAudit;
+
+/* A non-empty actor and a canonical request id. */
+gboolean wyl_policy_tenant_force_audit_valid
+  (const WylPolicyTenantForceAudit *audit);
+
 /* Forced terminal of a published v8 tenant COMMIT whose proof refused
  * (#1594).  In one publication transaction it requires the record to be
  * current (else BUSY), the published journal shape, no restore claim, no
@@ -4165,10 +4177,15 @@ wyrelog_error_t wyl_policy_store_tenant_restore_reacquire_v8_prove
  * sole provisioning row still belongs to its replacement, whatever that
  * row's phase, leaves a graph another operation has taken over as it is,
  * records each graph's lifecycle in the terminal history, and writes a
- * committed receipt whose terminal_proof is 'forced'.  It does no file
- * I/O. */
+ * committed receipt whose terminal_proof is 'forced'.  In the same
+ * transaction it records one restore_force_clear audit event per journal
+ * graph, naming audit's actor and request, as a pending audit intention and
+ * its audit event: the rows wyl_audit_emit writes first, which the handle's
+ * audit replay delivers (#1622).  An invalid audit is INVALID before
+ * anything is read.  It does no file I/O. */
 wyrelog_error_t wyl_policy_store_tenant_restore_v8_force_terminalize
-  (wyl_policy_store_t *store, const WylPolicyOfflineRestoreRecord *expected);
+  (wyl_policy_store_t *store, const WylPolicyOfflineRestoreRecord *expected,
+    const WylPolicyTenantForceAudit *audit);
 
 /* One v6 tenant replacement row as the store holds it. */
 typedef struct
