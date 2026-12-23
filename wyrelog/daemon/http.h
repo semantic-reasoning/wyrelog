@@ -543,7 +543,8 @@ void wyl_daemon_http_fail_next_fact_op_audit_for_test (SoupServer * server);
  * batch_id outcome", ending " failed" when the fault above failed it; NULL
  * stops.  It observes the call whether or not the daemon is built with
  * WYL_HAS_AUDIT, and says nothing about the event the audit sink would
- * receive. */
+ * receive.  A forced clear makes no such call: its events are recorded by
+ * the force itself (#1622). */
 void wyl_daemon_http_record_fact_lifecycle_audit_for_test (SoupServer * server,
     GPtrArray * records);
 #if defined(WYL_HAS_FACT_STORE) && defined(WYL_TEST_HANDLE_SEAMS)

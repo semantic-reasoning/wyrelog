@@ -25,6 +25,12 @@
 
 #include "fact-restore-predecessor-test.h"
 #include "fact-test-support.h"
+#if defined (WYL_TEST_EXPECT_AUDIT) && !defined (WYL_HAS_AUDIT)
+#error "an audit build must compile this binary's daemon with WYL_HAS_AUDIT"
+#endif
+#ifdef WYL_HAS_AUDIT
+#include "wyrelog/audit/conn-private.h"
+#endif
 #include "wyrelog/fact/graph-locator-private.h"
 #include "wyrelog/fact/graph-seal-private.h"
 #include "wyrelog/fact/graph-artifact-transition-names-private.h"
@@ -61,6 +67,12 @@
 #include "wyrelog/daemon/http.h"
 #include "wyrelog/wyl-common-private.h"
 #include "wyrelog/wyl-handle-private.h"
+
+/* Who the direct library clears name as having forced them. */
+static const WylPolicyTenantForceAudit force_test_audit = {
+  .actor_subject_id = "force-library-admin",
+  .request_id = "0ujtsYcgvSTl8PAuAdqWYSMnLOv",
+};
 
 #ifndef WYL_TEST_WYCTL_PATH
 #error "WYL_TEST_WYCTL_PATH must be defined by the build."
@@ -3811,6 +3823,10 @@ test_restore_daemon_http_lifecycle (void)
           handle, &daemon_runtime, &error);
   g_assert_no_error (error);
   g_assert_nonnull (http.server);
+  /* With audit, its retirement tick waits for the write lease on the loop
+   * thread.  It could be counted as the waiting writer below, or stall the
+   * loop, while this test holds a read lease. */
+  wyl_daemon_http_suspend_service_auth_maintenance_for_test (http.server);
   GThread *thread = g_thread_new ("restore-http-lifecycle",
           restore_http_server_thread, &http);
   GSList *uris = soup_server_get_uris (http.server);
@@ -4625,6 +4641,10 @@ test_restore_daemon_http_stateful_refusal (void)
           handle, &daemon_runtime, &error);
   g_assert_no_error (error);
   g_assert_nonnull (http.server);
+  /* With audit, the service-auth retirement tick takes the write lease on
+   * the loop thread once a second; nothing here exercises it, and it could
+   * stall the loop while the test holds a lease. */
+  wyl_daemon_http_suspend_service_auth_maintenance_for_test (http.server);
   GThread *thread = g_thread_new ("restore-http-stateful-refusal",
           restore_http_server_thread, &http);
   GSList *uris = soup_server_get_uris (http.server);
@@ -4989,6 +5009,10 @@ test_restore_daemon_http_graph_lifecycle (void)
           handle, &daemon_runtime, &error);
   g_assert_no_error (error);
   g_assert_nonnull (http.server);
+  /* With audit, the service-auth retirement tick takes the write lease on
+   * the loop thread once a second; nothing here exercises it, and it could
+   * stall the loop while the test holds a lease. */
+  wyl_daemon_http_suspend_service_auth_maintenance_for_test (http.server);
   GThread *thread = g_thread_new ("restore-http-graph-lifecycle",
           restore_http_server_thread, &http);
   RestoreHttpServer retry_http = { 0 };
@@ -5000,6 +5024,11 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_main_context_pop_thread_default (retry_http.context);
   g_assert_no_error (error);
   g_assert_nonnull (retry_http.server);
+  /* With audit, its retirement tick waits for the write lease the first
+   * daemon holds through the checkpoint below, and so would stall this loop
+   * before the retry logs in. */
+  wyl_daemon_http_suspend_service_auth_maintenance_for_test
+    (retry_http.server);
   GThread *retry_http_thread = g_thread_new ("restore-http-prepare-retry",
           restore_http_server_thread, &retry_http);
   GSList *uris = soup_server_get_uris (http.server);
@@ -8492,6 +8521,10 @@ test_restore_daemon_http_tenant_bound_abort (void)
           handle, &daemon_runtime, &error);
   g_assert_no_error (error);
   g_assert_nonnull (http.server);
+  /* With audit, the service-auth retirement tick takes the write lease on
+   * the loop thread once a second; nothing here exercises it, and it could
+   * stall the loop while the test holds a lease. */
+  wyl_daemon_http_suspend_service_auth_maintenance_for_test (http.server);
   GThread *thread = g_thread_new ("restore-http-bound-abort",
           restore_http_server_thread, &http);
   GSList *uris = soup_server_get_uris (http.server);
@@ -10054,7 +10087,8 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
     gboolean forced = FALSE;
     g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
           (f.fixture.policy, f.fixture.root, f.fixture.runtime,
-        session_operation, revision, 0, &forced, &f.committed), ==,
+        session_operation, revision, 0, &force_test_audit, &forced,
+        &f.committed), ==,
         WYRELOG_E_OK);
     g_assert_true (forced);
     g_assert_cmpuint (f.committed.revision, ==, revision);
@@ -22970,7 +23004,7 @@ darwin_tenant_force (BackupFixture *fixture,
   gboolean out_forced = !forced;
   wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
         (fixture->policy, fixture->root, fixture->runtime, operation,
-          revision, 0, &out_forced, &journal);
+          revision, 0, &force_test_audit, &out_forced, &journal);
   if (probe != NULL)
     wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
       (NULL, NULL);
@@ -25965,7 +25999,7 @@ test_tenant_v8_macos (gconstpointer data)
     gboolean forced = TRUE;
     g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
           (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
-        &forced, &journal), ==, WYRELOG_E_NOT_FOUND);
+        &force_test_audit, &forced, &journal), ==, WYRELOG_E_NOT_FOUND);
     g_assert_false (forced);
     g_assert_null (journal.operation_uuid);
     if (substituted) {
@@ -26015,7 +26049,7 @@ test_tenant_v8_macos (gconstpointer data)
     gboolean forced = TRUE;
     g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
           (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
-        &forced, &journal), ==, WYRELOG_E_POLICY);
+        &force_test_audit, &forced, &journal), ==, WYRELOG_E_POLICY);
     g_assert_false (forced);
     g_assert_null (journal.operation_uuid);
     g_assert_cmpint (darwin_runtime_admission (fixture.runtime, "alpha"), ==,
@@ -26124,7 +26158,7 @@ test_tenant_v8_macos (gconstpointer data)
     gboolean forced = TRUE;
     g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
           (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
-        &forced, &journal), ==, WYRELOG_E_NOT_FOUND);
+        &force_test_audit, &forced, &journal), ==, WYRELOG_E_NOT_FOUND);
     wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
         NULL);
     g_assert_cmpuint (finished.fired, ==, 1);
@@ -26172,7 +26206,7 @@ test_tenant_v8_macos (gconstpointer data)
     gboolean forced = FALSE;
     wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
           (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
-            &forced, &journal);
+            &force_test_audit, &forced, &journal);
     wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
         NULL);
     g_assert_cmpint (rc, ==, WYRELOG_E_IO);
@@ -26215,7 +26249,7 @@ test_tenant_v8_macos (gconstpointer data)
     gboolean forced = TRUE;
     wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
           (fixture.policy, fixture.root, fixture.runtime, operation, p, 0,
-            &forced, &journal);
+            &force_test_audit, &forced, &journal);
     wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL,
         NULL);
     g_assert_cmpint (rc, ==, WYRELOG_E_NOT_FOUND);
@@ -34390,6 +34424,10 @@ daemon_commit_serve (DaemonCommit *d)
           d->handle, &d->daemon_runtime, &error);
   g_assert_no_error (error);
   g_assert_nonnull (d->http.server);
+  /* With audit, the service-auth retirement tick takes the write lease on
+   * the loop thread once a second; nothing here exercises it, and it could
+   * stall the loop while the test holds a lease. */
+  wyl_daemon_http_suspend_service_auth_maintenance_for_test (d->http.server);
   d->thread = g_thread_new ("restore-http-macos-commit",
           restore_http_server_thread, &d->http);
   GSList *uris = soup_server_get_uris (d->http.server);
@@ -35465,22 +35503,25 @@ daemon_tenant_expect_cleared (DaemonCommit *d, const gchar *operation,
  *     restore_not_found; no journal, a committed forced receipt at P, both
  *     graphs SEALED, recorded sealed, their runtimes closed; after a daemon
  *     restart over the same root and policy, status as before, both graphs
- *     still SEALED and a snapshot of each refused; one restore_force_clear
- *     audit call per graph from the forcing request, the first failed,
- *     and none from the replays
+ *     still SEALED and a snapshot of each refused; no lifecycle audit call,
+ *     but one pending restore_force_clear row per graph naming the forcing
+ *     request, none from the refusals or the replays, which the restarted
+ *     daemon's boot delivers to its audit sink
  *   force-clear-proved
  *     the proof refusing once and then not: force-clear at P | 200
  *     committed at P, not eligible, no proof header, as status then
  *     replays it, which the client reads as COMMITTED; a proved receipt,
- *     both graphs ACTIVE, READY and OPEN; no lifecycle audit call
+ *     both graphs ACTIVE, READY and OPEN; no restore_force_clear row
  *   force-clear-lost-answer
  *     the proof refusing every time, and the force failing with IO once
  *     the store committed it, *out_forced TRUE: force-clear at P | 200
  *     committed at P, not eligible, forced, from the receipt; its retry,
  *     resume and status | the same body and header; the store as in
  *     force-clear, and each graph's runtime entry an EVICTED tombstone
- *     with admission closed; one restore_force_clear audit call per
- *     graph, none from the replays */
+ *     with admission closed; the audit rows as in force-clear; with audit,
+ *     a delivery whose first sink insert fails keeps that row as failed
+ *     and delivers neither, the next delivers both, and a delivery repeated
+ *     as after a crash before it was recorded adds no event */
 static wyrelog_error_t
 daemon_tenant_force_lost (const gchar *point, gpointer data)
 {
@@ -35489,6 +35530,75 @@ daemon_tenant_force_lost (const gchar *point, gpointer data)
   (*(guint *) data)++;
   return WYRELOG_E_IO;
 }
+
+/* How many restore_force_clear events naming subject the policy store holds
+ * for the operation, each with an intention in state and a request id. */
+static gint
+daemon_force_audit_rows (DaemonCommit *d, const gchar *subject,
+    const gchar *state)
+{
+  sqlite3_stmt *rows = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (d->policy),
+      "SELECT count(*) FROM audit_intentions i JOIN audit_events e "
+      "ON e.id=i.audit_id AND e.request_id=i.request_id AND "
+      "e.subject_id=i.subject_id AND e.resource_id=i.resource_id "
+      "WHERE i.action='restore_force_clear' AND "
+      "e.action='restore_force_clear' AND i.deny_reason=?1 AND "
+      "i.deny_origin='forced' AND i.subject_id=?2 AND i.state=?3 AND "
+      "i.resource_id IN ('tenant-a/alpha','tenant-a/zeta');", -1, &rows,
+      NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (rows, 1, daemon_commit_operation, -1,
+      SQLITE_TRANSIENT), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (rows, 2, subject, -1,
+      SQLITE_TRANSIENT), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (rows, 3, state, -1,
+      SQLITE_TRANSIENT), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (rows), ==, SQLITE_ROW);
+  gint count = sqlite3_column_int (rows, 0);
+  g_assert_cmpint (sqlite3_finalize (rows), ==, SQLITE_OK);
+  return count;
+}
+
+/* One number from the policy store. */
+static gint
+daemon_force_audit_count (DaemonCommit *d, const gchar *sql)
+{
+  sqlite3_stmt *stmt = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (wyl_policy_store_get_db (d->policy),
+      sql, -1, &stmt, NULL), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (stmt), ==, SQLITE_ROW);
+  gint count = sqlite3_column_int (stmt, 0);
+  g_assert_cmpint (sqlite3_finalize (stmt), ==, SQLITE_OK);
+  return count;
+}
+
+#ifdef WYL_HAS_AUDIT
+/* How many restore_force_clear events of subject the daemon's audit sink
+ * holds for the operation. */
+static guint
+daemon_force_sink_events (DaemonCommit *d, const gchar *subject)
+{
+  wyl_audit_conn_t *conn = wyl_handle_get_audit_conn (d->handle);
+  g_assert_nonnull (conn);
+  g_autofree gchar *json = NULL;
+  g_assert_cmpint (wyl_audit_conn_query_events_json (conn,
+      "action(\"restore_force_clear\")", &json), ==, WYRELOG_E_OK);
+  const gchar *graphs[] = { "alpha", "zeta" };
+  guint found = 0;
+  for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
+    g_autofree gchar *needle = g_strdup_printf ("\"subject_id\":\"%s\","
+            "\"action\":\"restore_force_clear\","
+            "\"resource_id\":\"tenant-a/%s\",\"deny_reason\":\"%s\","
+            "\"deny_origin\":\"forced\"", subject, graphs[i],
+            daemon_commit_operation);
+    for (const gchar *at = json; (at = strstr (at, needle)) != NULL; at++)
+      found++;
+  }
+  if (found != G_N_ELEMENTS (graphs))
+    g_test_message ("restore_force_clear events in the sink: %s", json);
+  return found;
+}
+#endif
 
 static void
 test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
@@ -35499,9 +35609,8 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
   g_assert_true (proved || lost || g_str_equal (mode, "force-clear"));
   DaemonCommit d = { .tenant = TRUE };
   daemon_commit_init (&d);
-  /* Every lifecycle audit call this daemon makes.  The test binary builds
-   * the daemon without WYL_HAS_AUDIT, so this observes the call and its
-   * arguments only; the audit event and the sink are not exercised here. */
+  /* Every lifecycle audit call this daemon makes, whether or not it is
+   * built with WYL_HAS_AUDIT. */
   g_autoptr (GPtrArray) audits = g_ptr_array_new_with_free_func (g_free);
   wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
       audits);
@@ -35587,27 +35696,30 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
     wyl_fact_offline_restore_force_clear_set_checkpoint_for_test
       (daemon_tenant_force_lost, &lost_fired);
   /* No request so far forced anything, so none was audited. */
-  g_assert_cmpuint (audits->len, ==, 0);
-  /* Fail the first audit emission of the forced clear.  The answer does
-   * not depend on it, and the forced receipt and each graph's terminal
-   * history, asserted below, still record the force: they, not the audit
-   * event, are its durable record. */
-  if (!proved && !lost)
-    wyl_daemon_http_fail_next_fact_op_audit_for_test (d.http.server);
+  g_assert_cmpint (daemon_force_audit_count (&d, "SELECT count(*) FROM "
+      "audit_intentions WHERE action='restore_force_clear';"), ==, 0);
   g_autofree gchar *cleared = daemon_tenant_expect_cleared (&d,
           "force-clear", promoted, promoted, proof);
   wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL, NULL);
   g_assert_cmpuint (lost_fired, ==, lost ? 1 : 0);
-  /* One restore_force_clear event per journal graph from the request that
-   * forced the clear, even when it then answers from the receipt; none
-   * for a clear the proof allowed. */
-  g_assert_cmpuint (audits->len, ==, proved ? 0 : G_N_ELEMENTS (graphs));
-  for (guint i = 0; i < audits->len; i++) {
-    g_autofree gchar *expected = g_strdup_printf
-          ("restore-http-admin restore_force_clear tenant-a/%s %s forced%s",
-            graphs[i],
-            daemon_commit_operation, i == 0 && !lost ? " failed" : "");
-    g_assert_cmpstr (g_ptr_array_index (audits, i), ==, expected);
+  /* One event per journal graph, committed with the force and still to be
+   * delivered, even when the library then failed; none for a clear the
+   * proof allowed. */
+  const gint audited = proved ? 0 : (gint) G_N_ELEMENTS (graphs);
+  g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+      "pending"), ==, audited);
+  if (!proved) {
+    g_assert_cmpint (daemon_force_audit_count (&d, "SELECT count(DISTINCT "
+        "request_id) FROM audit_events WHERE action='restore_force_clear';"),
+        ==, 1);
+#ifdef WYL_HAS_AUDIT
+    /* It is the request whose wr.sys.admin was decided. */
+    g_assert_cmpint (daemon_force_audit_count (&d, "SELECT count(*) FROM "
+        "audit_events WHERE action='wr.sys.admin' AND "
+        "subject_id='restore-http-admin' AND request_id=(SELECT request_id "
+        "FROM audit_events WHERE action='restore_force_clear' LIMIT 1);"),
+        ==, 1);
+#endif
   }
   if (!proved) {
     wyl_fact_offline_restore_graph_commit_finalize_set_checkpoint_for_test
@@ -35628,7 +35740,43 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
           0, promoted, proof);
   g_assert_cmpstr (replayed, ==, cleared);
   /* Replays answer from the receipt and audit nothing. */
-  g_assert_cmpuint (audits->len, ==, proved ? 0 : G_N_ELEMENTS (graphs));
+  g_assert_cmpint (daemon_force_audit_count (&d, "SELECT count(*) FROM "
+      "audit_intentions WHERE action='restore_force_clear';"), ==, audited);
+  g_assert_cmpuint (audits->len, ==, 0);
+#ifdef WYL_HAS_AUDIT
+  if (lost) {
+    /* Delivered by the audit replay, called here directly; an audit query
+     * and the handle's open run the same replay first, and the restart in
+     * force-clear covers the open.  A sink failure loses nothing: the row
+     * it hit is failed, with its identity. */
+    g_assert_cmpuint (daemon_force_sink_events (&d, "restore-http-admin"),
+        ==, 0);
+    wyl_audit_conn_fail_insert_once (wyl_handle_get_audit_conn (d.handle));
+    g_assert_cmpint (wyl_handle_load_policy_store_audit_events (d.handle),
+        !=, WYRELOG_E_OK);
+    g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+        "failed"), ==, 1);
+    g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+        "pending"), ==, 1);
+    g_assert_cmpuint (daemon_force_sink_events (&d, "restore-http-admin"),
+        ==, 0);
+    /* The second round repeats a delivery the sink already has, as after a
+     * crash before the intentions were marked. */
+    for (guint round = 0; round < 2; round++) {
+      g_assert_cmpint (wyl_handle_load_policy_store_audit_events (d.handle),
+          ==, WYRELOG_E_OK);
+      g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+          "committed"), ==, audited);
+      g_assert_cmpuint (daemon_force_sink_events (&d, "restore-http-admin"),
+          ==, G_N_ELEMENTS (graphs));
+      if (round == 0)
+        g_assert_cmpint (sqlite3_exec (wyl_policy_store_get_db (d.policy),
+            "UPDATE audit_intentions SET state='pending' WHERE "
+            "action='restore_force_clear';", NULL, NULL, NULL), ==,
+            SQLITE_OK);
+    }
+  }
+#endif
   /* The client reads the header: COMMITTED_FORCED if forced, else
    * COMMITTED. */
   WylClientFactRestoreRequest status_request = {
@@ -35661,6 +35809,9 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
     if (restarted) {
       /* The seal is durable: a restarted daemon's boot replay keeps both
        * graphs closed, and still answers from the forced receipt. */
+      /* Still undelivered, so only the restart can commit them below. */
+      g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+          "pending"), ==, audited);
       daemon_commit_restart (&d);
       wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
           audits);
@@ -35668,7 +35819,19 @@ test_restore_daemon_http_tenant_v8_force_clear (gconstpointer data)
               "status", 0, promoted, proof);
       g_assert_cmpstr (rebooted, ==, cleared);
       /* Nor does the restarted daemon's replay. */
-      g_assert_cmpuint (audits->len, ==, G_N_ELEMENTS (graphs));
+      g_assert_cmpuint (audits->len, ==, 0);
+      /* Nothing had delivered the force's events, as when the daemon dies
+       * right after the force; the boot did.  Without audit there is no
+       * sink, and they wait. */
+#ifdef WYL_HAS_AUDIT
+      g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+          "committed"), ==, audited);
+      g_assert_cmpuint (daemon_force_sink_events (&d, "restore-http-admin"),
+          ==, G_N_ELEMENTS (graphs));
+#else
+      g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+          "pending"), ==, audited);
+#endif
     }
     for (guint i = 0; i < G_N_ELEMENTS (graphs); i++) {
       WylPolicyGraphAuthorityRecord *authority = tenant_v8_authority
@@ -35748,11 +35911,15 @@ daemon_tenant_force_race (const gchar *point, gpointer data)
   race->fired++;
   if (race->policy == NULL)
     return WYRELOG_E_BUSY;
+  const WylPolicyTenantForceAudit race_audit = {
+    .actor_subject_id = "force-racing-admin",
+    .request_id = force_test_audit.request_id,
+  };
   WylPolicyOfflineRestoreRecord *record = NULL;
   g_assert_cmpint (wyl_policy_store_offline_restore_load (race->policy,
       daemon_commit_operation, &record), ==, WYRELOG_E_OK);
   wyrelog_error_t rc = wyl_policy_store_tenant_restore_v8_force_terminalize
-        (race->policy, record);
+        (race->policy, record, &race_audit);
   wyl_policy_offline_restore_record_free (record);
   return rc;
 }
@@ -35779,8 +35946,8 @@ daemon_tenant_force_race (const gchar *point, gpointer data)
  *     NOT_FOUND with *out_forced TRUE and no journal out, a forced
  *     committed receipt at P, both graphs SEALED and recorded sealed, each
  *     runtime entry an EVICTED tombstone with admission closed and its
- *     snapshot refused; status | 200 committed at P, forced, with still no
- *     lifecycle audit, the force having bypassed the daemon */
+ *     snapshot refused; status | 200 committed at P, forced, its
+ *     restore_force_clear rows naming only the racing caller */
 static void
 test_restore_daemon_http_tenant_v8_force_raced (gconstpointer data)
 {
@@ -35869,7 +36036,7 @@ test_restore_daemon_http_tenant_v8_force_raced (gconstpointer data)
   gboolean forced = FALSE;
   wyrelog_error_t rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear
         (d.policy, d.f.fixture.root, d.runtime, daemon_commit_operation,
-          promoted, 0, &forced, &journal);
+          promoted, 0, &force_test_audit, &forced, &journal);
   g_assert_cmpint (wyl_handle_fact_root_writer_lease_borrow_scope_end
         (&scope), ==, WYRELOG_E_OK);
   wyl_fact_offline_restore_force_clear_set_checkpoint_for_test (NULL, NULL);
@@ -35884,6 +36051,23 @@ test_restore_daemon_http_tenant_v8_force_raced (gconstpointer data)
   g_assert_null (journal.operation_uuid);
   g_assert_cmpint (wyl_fact_offline_restore_journal_store_load (d.policy,
       daemon_commit_operation, &journal), ==, WYRELOG_E_NOT_FOUND);
+  /* The library refuses a force nobody can be named for before it reads
+   * anything: with the journal gone, a clear that got as far as the reload
+   * would answer NOT_FOUND instead (#1622). */
+  static const WylPolicyTenantForceAudit unnamed[] = {
+    { .request_id = "0ujtsYcgvSTl8PAuAdqWYSMnLOv" },
+    { .actor_subject_id = "", .request_id = "0ujtsYcgvSTl8PAuAdqWYSMnLOv" },
+    { .actor_subject_id = "force-library-admin" },
+  };
+  for (guint i = 0; i <= G_N_ELEMENTS (unnamed); i++) {
+    gboolean unnamed_forced = TRUE;
+    g_assert_cmpint (wyl_fact_offline_restore_tenant_commit_v8_force_clear
+          (d.policy, d.f.fixture.root, d.runtime, daemon_commit_operation,
+        promoted, 0, i < G_N_ELEMENTS (unnamed) ? &unnamed[i] : NULL,
+        &unnamed_forced, &journal), ==, WYRELOG_E_INVALID);
+    g_assert_false (unnamed_forced);
+    g_assert_null (journal.operation_uuid);
+  }
   g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup (d.policy,
       daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
   g_assert_cmpstr (receipt->terminal_state, ==, "committed");
@@ -35918,7 +36102,13 @@ test_restore_daemon_http_tenant_v8_force_raced (gconstpointer data)
 
   g_autofree gchar *cleared = daemon_tenant_expect_cleared (&d, "status", 0,
           promoted, "forced");
-  /* The daemon audits only a force it made; this one bypassed it. */
+  /* The events name the caller whose force committed, not the clear that
+   * lost to it and reported it. */
+  g_assert_cmpint (daemon_force_audit_rows (&d, "force-racing-admin",
+      "pending"), ==, G_N_ELEMENTS (graphs));
+  g_assert_cmpint (daemon_force_audit_count (&d, "SELECT count(*) FROM "
+      "audit_events WHERE action='restore_force_clear';"), ==,
+      G_N_ELEMENTS (graphs));
   g_assert_cmpuint (audits->len, ==, 0);
   wyl_daemon_http_record_fact_lifecycle_audit_for_test (d.http.server,
       NULL);
@@ -36402,9 +36592,10 @@ test_restore_daemon_http_tenant_force_tenant_restore (gconstpointer data)
   daemon_graph_assert_state (&d, "zeta", daemon_commit_operation,
       WYL_POLICY_GRAPH_LIFECYCLE_SEALED, "sealed");
   daemon_graph_assert_tenant_active (&d);
-  /* The force's own restore_force_clear calls, one per graph. */
-  g_assert_cmpuint (audits->len, ==, 2);
-  g_ptr_array_set_size (audits, 0);
+  /* The force records its own events and makes no lifecycle audit call. */
+  g_assert_cmpuint (audits->len, ==, 0);
+  g_assert_cmpint (daemon_force_audit_rows (&d, "restore-http-admin",
+      "pending"), ==, 2);
 
   const gchar operation[] = "01890c10-2e3f-7000-8000-000000000044";
   daemon_graph_expect_begin_refused (&d, NULL, operation);

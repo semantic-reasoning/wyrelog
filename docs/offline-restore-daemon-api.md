@@ -131,10 +131,12 @@ replays its proved receipt, with no header.
 | `500 restore_operation_failed` | Outcome unknown: read `status` |
 | `500 policy_write_cleanup_failed` | The policy write could not be released, including on a receipt replay, which changes nothing. A clear may have committed: read `status` after a daemon restart, since this daemon now refuses policy writes |
 
-In a daemon built with audit, a forced clear the store committed also emits
-one `restore_force_clear` audit event per graph, with the operation UUID and
-the outcome `forced`, even if the request then answers with an error. It is
-emitted only by the request that forced the clear, not by a replay.
+A forced clear also records one `restore_force_clear` audit event per graph,
+with the actor, the request id, the operation UUID and the outcome `forced`,
+in the same policy-store transaction. The events therefore exist exactly when
+the forced receipt does, even if the request then answers with an error, and a
+replay adds none. `GET /audit/events` shows them from the next query on, in a
+daemon built with audit.
 `wyctl fact restore force-clear` sends this request and reports a forced
 receipt's state as `COMMITTED_FORCED`.
 

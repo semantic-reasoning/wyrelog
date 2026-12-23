@@ -423,6 +423,22 @@ forced receipt carries the header `X-Wyrelog-Restore-Terminal-Proof: forced`.
 A `500` or a lost response is exit `9`: read `status` with the same UUID
 before anything else.
 
+Who forced a clear is recorded with it: one `restore_force_clear` audit event
+per graph, with the actor, the request id, the operation UUID in
+`deny_reason` and `forced` in `deny_origin`. It is there whenever `status`
+reports `COMMITTED_FORCED`, also after a `500`, a lost response or a crash.
+Read it with `wyctl audit query` and the filter
+`deny_reason("<operation-uuid>")`; a query returns at most 100 events, so for
+a larger tenant ask for one graph with
+`resource_id("<tenant>/<graph>")`. The query needs `wr.audit.read`, which the
+operator who forced the clear need not hold; use the separate auditor's
+token. A daemon built without audit answers an empty list, though the events
+are in its policy store. The policy store holds the authoritative copy. The
+daemon's DuckDB audit log receives it at the next audit query or daemon start
+at the latest, so query once before copying that file. If the delivery keeps
+failing, the audit query fails and the daemon does not start; the events stay
+in the policy store until the audit log accepts them (#1622).
+
 The restores below do not need the `wr.sys.admin` grant, but `wyctl graph
 reconcile` does. Revoke the grant once every reconcile the leftovers need
 has run. Setting the permission's state to dormant does not withdraw it:

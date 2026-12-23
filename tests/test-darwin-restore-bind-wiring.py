@@ -9145,6 +9145,7 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
   (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *operation_uuid,
     guint64 expected_revision, gint64 drain_timeout_us,
+    const WylPolicyTenantForceAudit *audit,
     gboolean *out_forced, WylFactOfflineRestoreJournal *out_committed)
 {
   if (policy == NULL || out_forced == NULL || out_committed == NULL)
@@ -9183,7 +9184,7 @@ wyl_fact_offline_restore_tenant_commit_v8_force_clear
             &expected);
   if (rc == WYRELOG_E_OK)
     rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,
-            expected);
+            expected, audit);
   if (live)
     (void) wyl_fact_graph_runtime_manager_open_admission (runtime, &key);
   else
@@ -9272,7 +9273,7 @@ facts_route_handler (SoupServer *server, SoupServerMessage *msg)
       WylFactOfflineRestoreJournal finished = { 0 };
       rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear (write.store,
               ctx->fact_root, runtime, values[5], expected_revision,
-              30 * G_USEC_PER_SEC, &forced, &finished);
+              30 * G_USEC_PER_SEC, &audit, &forced, &finished);
       wyl_fact_offline_restore_journal_clear (&finished);
     }
     if (write.state == WYL_DAEMON_POLICY_WRITE_ACTIVE)
@@ -17238,7 +17239,7 @@ def tenant_force_reload_dropped(which: int):
 TENANT_FORCE_CALL_LINES = (
     "  if (rc == WYRELOG_E_OK)\n"
     "    rc = wyl_policy_store_tenant_restore_v8_force_terminalize (policy,\n"
-    "            expected);\n"
+    "            expected, audit);\n"
 )
 TENANT_FORCE_SETTLE_LINES = (
     "  if (live)\n"
@@ -18311,7 +18312,7 @@ HTTP_FORCE_LINES = (
     "      rc = wyl_fact_offline_restore_tenant_commit_v8_force_clear"
     " (write.store,\n"
     "              ctx->fact_root, runtime, values[5], expected_revision,\n"
-    "              30 * G_USEC_PER_SEC, &forced, &finished);\n"
+    "              30 * G_USEC_PER_SEC, &audit, &forced, &finished);\n"
     "      wyl_fact_offline_restore_journal_clear (&finished);\n"
     "    }\n"
 )
