@@ -159,8 +159,9 @@ decided. Status then reports `PREPARED_RESERVED`. Use the reported revision
 to retry commit or abort. A successful abort releases the reservation and
 records an aborted receipt. If the destination was remounted or its files
 changed, recovery still requires the recorded identity of the active graph
-and stage to match. Investigate any evidence refusal before attempting
-further file changes.
+and stage to match. On macOS a new device number alone does not break that
+match; see [macOS after a remount or reboot](#macos-after-a-remount-or-reboot).
+Investigate any evidence refusal before attempting further file changes.
 
 ```sh
 wyctl --daemon-url "$DAEMON_URL" fact restore abort \
@@ -219,6 +220,62 @@ exits `4`: do not loop on it. Rule out the retryable causes below first;
 only a refusal that persists without them calls for a
 [forced clear](#forced-clear). A `resume` of an operation that has already
 finished answers `200` and replays its terminal receipt.
+
+### macOS after a remount or reboot
+
+A remount or a reboot can give the volume another device number. A restore in
+progress continues all the same: the daemon proves that the volume and the
+graph directory are the recorded ones, by the volume UUID and the directory's
+file ID, and then accepts the new number (ADR 0006, "Device-number rebase
+after a remount"). This also holds for a restore that an older daemon refused
+after a remount.
+
+Stop the daemon before you unmount the volume. Mount the same volume writable
+at the same path, start the daemon, read `status` with the original UUID, and
+go on from the state it reports:
+
+- `PREPARING`: run `prepare`, or abort.
+- `PREPARED` or `PREPARED_RESERVED`: run `commit`, or abort.
+- `COMMITTING`, or a tenant's `COMMITTED` with `publication_eligible: true`:
+  run `resume`. After COMMIT, abort stays refused, remount or not.
+- `ABORTING`: run `abort` again with the revision status reports.
+
+The daemon does not start while the volume that holds its policy store is
+mounted read-only. Its log then names the step, for example `handle open
+failed at policy store`. Mount the volume writable and start it again.
+
+These cases are refused:
+
+| Case | HTTP | `failure_code` | Journal after it | Next action |
+| --- | --- | --- | --- | --- |
+| `begin` repeated under the same UUID after the remount | `409` | `restore_in_progress` | Unchanged | Do not repeat it and do not use a new UUID. Read `status` with the same UUID, then continue or abort from there. |
+| Another volume at the fact root's path that holds a file-level copy of the fact root | `403` | `restore_refused` | Unchanged | Stop the daemon, mount the original volume at that path, start it, and repeat the request with the revision status reports. |
+| A read-only or snapshot mount that a restore step reaches | `403` | `restore_refused` | Unchanged | Mount the original volume itself, writable, and repeat the request. |
+| `abort` before COMMIT, with a stage or main that was replaced | `403` | `restore_refused` | Unchanged | Follow the [foreign artifact walkthrough](#foreign-artifact-walkthrough). |
+| `resume` of a graph restore, with a stage that was replaced | `403` | `restore_refused` | The first refusal can leave a begun attempt, one revision later and still `COMMITTING`. A repeated `resume` is refused with no further change | Follow the [foreign artifact walkthrough](#foreign-artifact-walkthrough). Abort stays refused. |
+
+Before it decides, an abort on macOS checks every graph of the restore, so a
+refusal that this check can detect leaves the journal unchanged, and `commit`
+stays possible. The check creates and removes two files in each graph
+directory, `restore-<uuid>.duckdb.probe` and
+`restore-<uuid>.duckdb.probe.moved`. It cannot detect a change made after it,
+or a failure that only the retire itself meets. After such a refusal status
+reports `ABORTING`: the decision is recorded, `commit` and `resume` cannot
+move it forward, and only another `abort` goes forward. Read `status` after
+every refused abort; do not assume that nothing changed.
+
+From publication on, a tenant step can answer such a refusal with `409
+restore_in_progress` or `404 restore_not_found` where a graph restore answers
+`403 restore_refused`. The journal is unchanged either way. Retry a `409`
+after a remount a few times at most. If it repeats while no other request
+runs, check that the original volume is mounted writable at the fact root's
+path, that the daemon was started after the mount, and that no graph
+directory was replaced; then record the UUID, the revision and the
+`failure_code`, and escalate.
+
+Check the mount before you consider a [forced clear](#forced-clear). A wrong
+or read-only volume is a cause you can remove; a forced clear seals graphs
+for good.
 
 ### macOS tenant restores after COMMIT
 

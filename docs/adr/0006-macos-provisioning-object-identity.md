@@ -3483,11 +3483,14 @@ full read of the main.
 
 The device number is not durable identity: it only has to match within the
 restore that recorded it. A remount or reboot after the restore binds its
-journal can change it. Every later step compares the journal's device and
-inode, both the restore witness on each revalidation and this capture, so each
-refuses rather than weakening the comparison, and the restore is an operator
-wedge, not a retry. Once captured, the volume UUID and `ATTR_CMN_FILEID` pair
-is the durable identity, under the same capability gate as provisioning.
+journal can change it. Every later step still compares the journal's device
+and inode, both the restore witness on each revalidation and this capture.
+Each such step first proves the graph directory by its provisioning evidence
+and maps the recorded device to the live one (see "Device-number rebase after
+a remount"), so the comparison is not weakened, and a directory the evidence
+does not prove is refused. Once captured, the volume UUID and
+`ATTR_CMN_FILEID` pair is the durable identity, under the same capability gate
+as provisioning.
 
 The evidence commits write-once to the `reserved` replacement row and is
 re-read before the row advances. The schema cannot require evidence, because
@@ -3592,8 +3595,9 @@ only, so the replay compares the stored replacement evidence through a fresh
 descriptor, and a journal or row changed during that compare gives `BUSY`.
 Every locator refusal is a policy refusal. A stale revision is `BUSY`;
 `FINALIZE` pending or `FINALIZED` is `POLICY`, as on Linux. A remount or
-reboot after selection changes the device number the witness compares, so
-the replay then refuses as an operator wedge (`POLICY`). The loop is shared,
+reboot after selection can change the device number the witness compares; the
+replay anchors the graph directory first and still proves `DUAL` (see
+"Device-number rebase after a remount"). The loop is shared,
 so a call from a `reserved` row reads the main four times: the companion
 step's capture and compare, selection's compare and the replay's compare,
 which right after a selection in the same call proves again what selection
@@ -3643,11 +3647,11 @@ finalizes from it if its `TERMINAL` proof holds. So after an interfered call
 the retry can finalize with the old main surviving outside the graph
 directory; a second name inside the directory fails that proof instead and
 is an operator wedge. Every other locator refusal is a policy refusal. A
-remount or reboot between selection and `FINALIZE` changes the device number
-the witness and the `TERMINAL` inventory compare, so `FINALIZE` then refuses
-as an operator wedge, the liveness every step after `RETAIN` already has;
-after the unlink and before the CAS it makes the `TERMINAL` retry such a
-wedge.
+remount or reboot between selection and `FINALIZE` can change the device number
+the witness and the `TERMINAL` inventory compare. `FINALIZE` anchors the graph
+directory before either proof (see "Device-number rebase after a remount"), so
+it goes on, and so does the `TERMINAL` retry after the unlink and before the
+CAS.
 
 The macOS terminal proof
 (`wyl_fact_offline_restore_graph_commit_finalized_prove_terminal`) is
@@ -3665,8 +3669,9 @@ the stored replacement evidence through a fresh descriptor, the only proof
 of the new main's bytes. Every locator refusal is a policy refusal. A change
 of the journal or the row between the reads
 (`check_finalized_persisted`) gives `BUSY`. A remount or reboot after
-`FINALIZE` changes the device number the `TERMINAL` inventory compares, so
-the proof then refuses as an operator wedge (`POLICY`). For a `HANDOFF` graph
+`FINALIZE` can change the device number the `TERMINAL` inventory compares; the
+proof anchors the graph directory first (see "Device-number rebase after a
+remount"). For a `HANDOFF` graph
 journal with a `COMMIT` decision, from commit admission or a direct call,
 the daemon's resume handler on macOS takes the restore through the
 remaining commit steps, the companion step and selection, deleting the old
@@ -3815,8 +3820,9 @@ are legitimate. Store errors pass through, so before a reopen the proof
 returns `IO`. An unseal that refuses a substituted main returns `POLICY` and
 leaves the runtime entry evicted and closed.
 A remount or reboot after `FINALIZE`
-changes the device number the `TERMINAL` inventory compares, so promotion
-then refuses as an operator wedge (`POLICY`).
+can change the device number the `TERMINAL` inventory compares; promotion
+anchors the graph directory first (see "Device-number rebase after a
+remount").
 
 The macOS promote resume dispatcher
 (`wyl_fact_offline_restore_graph_selected_promote_resume_run`, #1303 U5-15c)
@@ -4004,7 +4010,7 @@ graph seal bit, so it cannot produce this state.
 | Durable observation | Required recovery result |
 | --- | --- |
 | `HANDOFF`, bound, commit refused after the bind (macOS) | The journal stays at the bound revision (4 in the daemon), byte-identical; the handler answers 403 (`POLICY`), 409 `restore_conflict` (`BUSY` with the revision moved) or 500 (`IO`). The forward action is `commit` at the bound revision: the bind replays and admission proceeds. Abort remains available before the COMMIT decision. |
-| `HANDOFF`, bound, row `reserved`, no decision | Status exposes the reservation. Retry commit at the bound revision or abort. Once rollback proves the stage is absent, release removes the untouched reservation and records the aborted receipt in the same transaction (#1570). A remount or changed active pair can still prevent proof. |
+| `HANDOFF`, bound, row `reserved`, no decision | Status exposes the reservation. Retry commit at the bound revision or abort. Once rollback proves the stage is absent, release removes the untouched reservation and records the aborted receipt in the same transaction (#1570). A changed active pair can still prevent proof, and on Linux so can a remount (#1628); on macOS see "Device-number rebase after a remount". |
 | `TENANT_BOUND`, no decision (bind-all interrupted or tenant admission refused) | Abort decides ROLLBACK through the bound-rollback writer, retires each stage and releases; the bindings are deleted with the journal and the `ACTIVE` provisioning rows are untouched (#1575). Commit at the bound revision remains the forward action until then, on Linux and, since #1303 U6-12, on macOS through the daemon: bind-all binds any graph still unbound, then proves every graph, writing nothing for a fully bound journal, and admission decides COMMIT (`daemon-macos-tenant-commit/admit-refused-retry`, `macos/tenant/bind-all/bound`); a commit at a stale revision answers 409 `restore_conflict`. |
 | `TENANT_BOUND`, tenant admission response lost at B (macOS) | The call answered `IO` with COMMIT durable at B+1, the journal still `TENANT_BOUND`: after a reload admission at B answers `BUSY` and at B+1 `POLICY`, and `resume_one` at B+1 takes the first step (`macos/tenant/admit/lost-response`). The daemon maps that `IO` to 500; status after a reopen reports `committing`. |
 | `TENANT_BOUND`, `COMMIT` decided (macOS) | Abort is barred (403 at the handler, `POLICY` at rollback) with the journal byte-identical; `resume_one`, through the daemon's tenant resume, is the only forward action (`macos/tenant/admit/decided`, `daemon-macos-tenant-commit/fresh`). |
@@ -4025,7 +4031,7 @@ graph seal bit, so it cannot produce this state.
 | Tenant journal at v8 (`TENANT_PUBLISHED`) at P (macOS) | The v8 proof, directly or as the selected-cleanup dispatcher's step, reacquires the store's v8 claim, loads every `ACTIVE` record with no graph I/O, absorbs any WAL and proves every live main by its `ACTIVE` evidence through the held directory, any size and device number, with only the lock beside it, then reacquires again, unseals and replays every graph and terminalizes. A stray, a file at a rollback name, a second link, a substituted main, damaged evidence and a proof `BUSY` are `POLICY` with P unchanged and no graph unsealed; a stale revision, a held lease and a spent drain `BUSY`. An `IO` during or after the unseal and before terminalize leaves P with none, some or all graphs reopened, which a retry finishes. A WAL-family name the absorb leaves is refused before the proof (`POLICY`, or the opener's own error such as `BUSY` or `IO`); it is not a stray to delete (see "macOS tenant terminal proof"). Promotion answers `POLICY`; since #1303 U6-12 `resume_one` runs the v8 proof. Through the daemon a refused v8 proof answers 403, status answers `committed` from the journal with `publication_eligible` true, and the retry that finishes answers 200 `committed` with `publication_eligible` false, as the receipt does (see "macOS tenant terminal proof"). |
 | Tenant terminalize response lost (macOS) | The call answered `IO` with the terminalize durable: after a reload the journal is gone and the receipt committed. The v8 proof and the dispatcher answer `NOT_FOUND`. A `NOT_FOUND` from the v8 proof means finished only if a journal reload also answers `NOT_FOUND` and the receipt is committed, since a missing graph directory, a WAL without a main and the runtime check can answer it with the journal still at P (see "macOS tenant terminal proof"). |
 | `selected_pending_cleanup`, `FINALIZE` not begun, replayed by the select resume dispatcher (macOS) | Read-only: `DUAL` and the replacement compare, then the stored journal returned byte for byte; `TERMINAL`, a mismatch or a row without evidence is `POLICY`, and a journal or row changed during the proof is `BUSY`. |
-| `selected_pending_cleanup`, `FINALIZE` not begun (macOS) | `FINALIZE` requires `DUAL`, the old main proved at the rollback name by the old evidence rebuilt from the `restore_selected` evidence and the journal; a mismatch, an absent rollback name or a changed device is an operator wedge. |
+| `selected_pending_cleanup`, `FINALIZE` not begun (macOS) | `FINALIZE` requires `DUAL`, the old main proved at the rollback name by the old evidence rebuilt from the `restore_selected` evidence and the journal; a mismatch, an absent rollback name or a graph directory the anchor refuses is an operator wedge. |
 | `selected_pending_cleanup`, `FINALIZE` pending (macOS) | `FINALIZE` accepts `DUAL` or `TERMINAL`, compares the replacement evidence on both and finishes; any other shape is an operator wedge. |
 | `selected_pending_cleanup`, resumed by the `FINALIZE` resume dispatcher (macOS) | The anchor equal to the stored journal runs `FINALIZE` and the terminal proof; a lost begin runs `FINALIZE` from the begun revision; a lost completion runs the proof only; any other stored journal is `BUSY` and any other anchor `POLICY`; nothing is unsealed. |
 | `FINALIZED` (macOS) | The terminal proof requires `TERMINAL` and the replacement compare, mutates nothing, and returns the journal. Promotion requires `TERMINAL` before and inside its transaction and the replacement compare inside it, then commits; a diverged `restore_selected` or row evidence, a reappeared rollback name or a changed main is an operator wedge, and a journal or row changed since it was loaded is `BUSY`. |
@@ -4169,3 +4175,202 @@ and the insert-guard steps from `pre_darwin_replacement` and
 `pre_darwin_tenant_replacement`, including a file-backed reopen;
 `tenant-selected-guard-migration` in the journal-store test covers the step
 from `pre_tenant_selected`.
+
+## Device-number rebase after a remount
+
+A restore journal names each graph's main and stage by `{st_dev, st_ino}`.
+macOS can give a volume another `st_dev` when it is mounted again, so a
+remount or a reboot could leave an in-progress restore whose recorded device
+no longer exists. Every step that compared it with a live `st_dev` then
+refused, and no retry could succeed (#1303). The journal keeps its format and
+its recorded values. Instead, each step proves that the live graph directory
+is the recorded one and, in memory only, maps the one device number to the
+other.
+
+### Anchor and lens
+
+`wyl_fact_graph_directory_darwin_anchor`
+(`wyrelog/fact/graph-locator-private.c`) is the proof. It decodes the graph's
+write-once provisioning evidence against its operation, revalidates the held
+directory and observes it through its descriptor. It then requires all of:
+
+- the capability gate of provisioning: local APFS with the volume capabilities
+  listed above;
+- the volume UUID and the graph directory's `ATTR_CMN_FILEID` of the evidence;
+- that file ID equal to the directory's `st_ino`, and the observed device and
+  inode equal to the ones the directory was opened with;
+- a mount that is neither read-only (`MNT_RDONLY`) nor a snapshot
+  (`MNT_SNAPSHOT`), whether or not the device changed;
+- a recorded and a live device that are not zero.
+
+Anything else is `WYRELOG_E_POLICY`; a failed system call is `WYRELOG_E_IO`,
+and the directory's revalidation passes its own error through.
+If the recorded device R is the live device N, the lens stays inactive and
+nothing is translated. Otherwise the directory carries an active lens between
+R and N. Only the classifier (`wyl_fact_graph_darwin_lens_classify`) produces
+a lens, and a second anchor of the same directory must reproduce it or is
+refused.
+
+The evidence proves the directory, not the files in it. A stage or main is
+still proved by its own recorded inode, and a restore file must have one link.
+The inode stands for the file ID because the anchor requires the two to be
+equal for the directory on that volume. A substituted file has another inode
+and is refused as without a remount.
+
+The mapping is one-to-one. `wyl_fact_graph_darwin_lens_to_live` turns R into
+N, and `wyl_fact_graph_darwin_lens_to_recorded` turns N into R. After a
+remount another volume can hold the number R. Passing its device through would
+make a foreign object look recorded, so the second function refuses a live
+device equal to R; it does not map it to some other value.
+
+### One space per comparison
+
+Journal values stay in recorded space, on every write and across any number of
+remounts. Each locator entry that takes a recorded identity and compares it
+with a live stat translates it once, on entry, and every comparison below
+reads that copy: the stage reader, the restore inventory, the restore witness,
+the replacement main proof and the post-publish inventory. The negative
+comparisons need this as much as the positive ones: "this name is not the old
+main" is always true when the two devices come from different mounts. The
+import of `prepare` compares the journal's main with a backup source that
+knows no journal, so there too the recorded main becomes a live copy
+(`import_darwin_live_main`).
+
+Identities that the journal will bind, or that the transition model compares
+with journal values, go the other way and are minted in recorded space: the
+finalized stage, the provisioned main and every entry the transition provider
+and the namespace scanner observe. The directory and lock identities are
+minted there too. The plan for #1303 kept those two live, on the ground that
+they only meet other live values. That does not hold: the main transition
+model refuses, as `CROSS_DEVICE`, any entry whose domain differs from its
+directory's (`graph-artifact-main-transition-private.c:381-383`), so recorded
+entries beside a live directory would refuse every capture after a remount.
+Capture and execute mint both through the same one-to-one lens, so a
+substituted directory or lock still cannot match.
+
+If execute finds the authorized inode under another device on an anchored
+directory, that is a fault of the lens and not another file. It reports the
+effect as `UNKNOWN`, never `NOT_APPLIED`, and the caller answers
+`WYRELOG_E_BUSY` without a journal write.
+
+### One device per graph
+
+One lens translates one device, so all identities of a graph in a journal must
+share it. `wyl_fact_offline_restore_journal_graph_recorded_domain` reads that
+device and refuses a graph with two. On macOS the journal refuses to bind or
+admit a stage whose device is zero or differs from the recorded main's. This
+is a dependency, not a convenience: a journal value already on N would pass
+`lens_to_live` unchanged and compare equal, and nothing later could tell it
+from a translated one. `tests/test-darwin-device-lens-wiring.py` checks that
+those refusals stay, that the sources it reads neither mint nor compare a raw
+device outside the lens and that no lens is built by hand.
+
+A graph that records no main is not anchored. Its rollback and its validation
+open no provisioned pair and so load no evidence to anchor by. It therefore
+also skips the read-only and snapshot refusal, gets no translation and behaves
+as it did before the lens. `BEGIN` requires a main in every graph, so the
+daemon does not write such a journal.
+
+### Where the anchor runs
+
+Each step that opens a graph directory for a restore anchors it after the open
+and the evidence decode, and before a pair, witness, provider or reader is
+opened from it, since those copy the lens. This covers `prepare`, commit
+admission, every graph and tenant step after `COMMIT`, abort and the release
+that ends an abort. A restore inventory refuses a pair opened before the
+anchor. A refusal by the anchor comes before the step records its attempt, so
+it leaves the journal unchanged.
+
+After `SYNC_PUBLISH_DIR` a graph step passes the anchor's answer through
+`darwin_post_publish_refusal`, so a busy, missing or malformed observation is
+`WYRELOG_E_POLICY` (403), an operator wedge. A tenant step does not: its
+anchor refusal keeps its own class, so a graph directory that its revalidation
+finds busy or missing answers `WYRELOG_E_BUSY` (409) or `WYRELOG_E_NOT_FOUND`
+(404) where a graph step answers 403. The journal is unchanged in every case.
+A 409 that repeats after a remount, with no other request running, is
+therefore not a transient conflict, and the runbook says what to check.
+
+`BEGIN` has no journal to anchor to and records the live device. Repeated
+under the same operation ID after a remount, it describes the main under the
+new device, so it is not the stored record: it answers `WYRELOG_E_BUSY` (409
+at the daemon) with the journal unchanged. The operation goes on from its
+status.
+
+### Proof before an abort decides
+
+Deciding `ROLLBACK` forbids the commit for good. Before the lens, an abort
+after a remount recorded that decision and a begun retire, and only then
+refused. On macOS an undecided abort now proves each graph first
+(`darwin_prove_undecided`). The proof runs the abort's own code: the anchor,
+the inventory capture, and the admission and authorization of `RETIRE_STAGE`;
+for a graph without a recorded stage, the check that the stage is absent, or
+the content check of an orphan stage (#1407) followed by the same retire
+proof. A graph restore without a recorded stage makes these checks on the way
+to its only decision. The proof stops short of the first change to the journal
+or to a restore file. A tenant abort proves every graph before the first one
+decides, because that decision is the whole journal's. A journal already
+decided `ROLLBACK` skips the proof, so a graph not yet reached cannot hold
+back a retry.
+
+The proof is not strictly read-only. Opening the transition provider probes
+the directory: it creates and removes `restore-<operation>.duckdb.probe` and
+`restore-<operation>.duckdb.probe.moved` and syncs the directory. A crash can
+leave one behind; the next probe for the same operation removes it. Until
+then the inventory counts it as an unknown entry and refuses every other
+operation on that graph (see the note on the probe cleanup in
+`graph-artifact-transition-posix-private.c`).
+
+The proof detects what is already wrong when it runs: another volume or graph
+directory, a read-only or snapshot mount, a substituted main or stage, a
+missing main, an unlisted name in the directory. It cannot detect a change
+made after it, or a failure that only the retire itself meets. Such an abort
+can still leave the journal decided `ROLLBACK` with the retire begun and its
+attempt `UNKNOWN`. A retried abort continues from there; the commit cannot.
+
+### Journals from before the lens
+
+Restores that a remount had already stopped recover. Their refusals wrote no
+device of the new mount, so the journal still holds the recorded one, and the
+state it stopped in is one that a crash can also leave. An undecided journal
+can be committed or aborted, one decided `COMMIT` resumes, and one decided
+`ROLLBACK`, with its retire begun or recorded `NOT_APPLIED`, finishes by
+another abort.
+
+One exception wrote two devices. Aborting an orphan stage after a remount
+recorded the stage under the new device beside a main recorded under the old
+one, and then refused every retire. The rule for a graph with two devices is:
+
+- in any other state, undecided or decided `COMMIT` included: refused, with
+  the journal unchanged;
+- decided `ROLLBACK`, with a main and a stage that was never preflighted: the
+  abort finishes. The main's device is taken as the recorded one, and the
+  stage is compared on it (`darwin_anchor_directory` in
+  `offline-restore-rollback-private.c`). The journal's identities are not
+  rewritten.
+
+The second case rests on an assumption that nothing proves: that the stage's
+recorded device was a later mount of this same volume. What is checked is the
+stage's operation-derived name and its file ID, in a directory the evidence
+proves. The stage can only be retired this way, never committed.
+
+### Accepted and refused volumes
+
+A block-level clone that keeps the volume UUID and the file IDs is accepted.
+The evidence cannot tell it from the original, and with both mounted, the one
+at the fact root's path is used. A file-level copy has other file IDs, and on
+another volume another UUID, and is refused. Read-only and snapshot mounts are
+refused because a restore step has to write, and a snapshot is a past state of
+the volume.
+
+The remount tests cover a remount, a second remount, a copy on another
+volume, a real read-only mount and substituted files. Clone acceptance, a
+real reboot, a native snapshot mount and a journal with two devices decided
+`COMMIT` follow from the code above but are not tested.
+
+### Out of scope
+
+- #1628: Linux, where a changed device number still refuses an in-progress
+  restore. The lens and the proof before the decision are macOS only.
+- #1629: the reconcile journal, which also records a device number
+  (`source_posix_device`).
+- #1630: tenant-delete manifests, which record device numbers as well.

@@ -511,8 +511,10 @@ wyrelog_error_t wyl_fact_graph_provisioned_restore_witness_open_with_evidence
  * chain and require, before and after a full checksum re-read through that
  * descriptor, those pins, one link, mode 0600, the effective owner and
  * `provision-<replacement>.sqlite` absent.  The device number is compared,
- * never relaxed.  The caller holds the root writer lease and quiescence; the
- * before/after stat comparison detects a writer but does not replace them.
+ * never relaxed; on macOS the journal's device is first mapped to the live
+ * one through the device lens of the anchored graph directory (#1303).  The
+ * caller holds the root writer lease and quiescence; the before/after stat
+ * comparison detects a writer but does not replace them.
  * Capture applies only while the `reserved` replacement row has no evidence;
  * compare applies once it has, and never recaptures.  Any mismatch is an
  * operator wedge.  No descriptor escapes; out_evidence stays zero on
