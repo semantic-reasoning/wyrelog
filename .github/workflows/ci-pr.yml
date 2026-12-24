@@ -387,6 +387,9 @@ jobs:
         run: |
           meson compile -C build-secure-duckdb -j 3 \
             test-fact-offline-backup-source \
+            test-fact-offline-restore-stage-metadata \
+            test-fact-offline-restore-stage-replay \
+            test-fact-restore-replay-provider-parity \
             wyctl
           meson test -C build-secure-duckdb --no-rebuild \
             fact-offline-backup-source-registrations \
@@ -431,6 +434,9 @@ jobs:
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \
+            fact-offline-restore-stage-metadata \
+            fact-offline-restore-stage-replay \
+            fact-restore-replay-provider-parity \
             --timeout-multiplier 2 \
             --print-errorlogs
 
@@ -454,7 +460,12 @@ jobs:
       # because no job ran them there: symlinked temp roots, Apple's
       # libsqlite3, an Apple-only provisioning case, and a compile error
       # (#1358).  Run them in the secure build on both runtimes so a
-      # platform-specific regression shows up.
+      # platform-specific regression shows up.  The provisioning
+      # construct, artifact contract and nested-lambda exit-status tests
+      # are registered only in a secure build and no POSIX step named
+      # them.  tests/test-ci-secure-suites.py now requires every
+      # secure-gated test outside a Windows-only block to be named by a
+      # meson test command in a POSIX job of each workflow (#1303).
       - name: Test fact-store platform regressions with secure DuckDB
         run: |
           meson compile -C build-secure-duckdb -j 3 \
@@ -462,6 +473,10 @@ jobs:
             test-fact-publication-lock-matrix \
             test-fact-root-writer-lease \
             test-fact-provisioning-run \
+            test-fact-provisioning-construct \
+            test-secure-duckdb-artifact-contract \
+            test-exit-status-nested-lambda \
+            test-exit-status-nested-lambda-mutant \
             check-service-permission-closure-seed \
             wyrelogd \
             wyctl
@@ -470,6 +485,10 @@ jobs:
             fact-publication-lock-matrix \
             fact-root-writer-lease \
             fact-provisioning-run \
+            fact-provisioning-construct \
+            secure-duckdb-artifact-contract \
+            exit-status-nested-lambda \
+            exit-status-nested-lambda-outer-mutation \
             service-permission-closure \
             packaged-install-readiness \
             wyrelogd-datalog-product-flow \
