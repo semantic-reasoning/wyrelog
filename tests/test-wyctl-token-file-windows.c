@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Windows-only tests of the token-file parent anchor (#1626). The anchor
- * must keep its directory from being renamed or removed while it is open,
- * and every protected operation must still work under it. */
+/* Windows-only tests of the token file. The parent anchor (#1626) must keep
+ * its directory from being renamed or removed while it is open, and every
+ * protected operation must still work under it. In enable_fault_injection
+ * builds the failure paths of the protected writes run too (#1559). */
 #include "test-exit-status.h"
 
 #include <glib.h>
@@ -347,6 +348,483 @@ test_files_owned_by_user_under_admin_default_owner (void)
   g_assert_true (RemoveDirectoryW (wroot));
 }
 
+static HANDLE
+create_readonly_file (const gchar *path)
+{
+  g_autofree wchar_t *w = wide (path);
+  HANDLE h = CreateFileW (w, GENERIC_WRITE | DELETE, FILE_SHARE_DELETE, NULL,
+          CREATE_NEW, FILE_ATTRIBUTE_READONLY, NULL);
+  g_assert_true (h != INVALID_HANDLE_VALUE);
+  return h;
+}
+
+/* The premise of the cleanup tests below: neither way the cleanups delete
+ * works on a file that is still read-only, so a cleanup that removed a
+ * protected file must have cleared the attribute first (#1554). */
+static void
+test_readonly_file_refuses_deletion (void)
+{
+  g_autofree gchar *root = make_long_tmp_dir ();
+  g_autofree gchar *path = g_build_filename (root, "readonly", NULL);
+  g_autofree wchar_t *w = wide (path);
+
+  HANDLE h = create_readonly_file (path);
+  FILE_DISPOSITION_INFO disposition = { TRUE };
+  g_assert_false (SetFileInformationByHandle (h, FileDispositionInfo,
+      &disposition, sizeof disposition));
+  g_assert_cmpuint (GetLastError (), ==, ERROR_ACCESS_DENIED);
+  g_assert_true (CloseHandle (h));
+  g_assert_false (DeleteFileW (w));
+  g_assert_cmpuint (GetLastError (), ==, ERROR_ACCESS_DENIED);
+
+  remove_file (path);
+  g_autofree wchar_t *wroot = wide (root);
+  g_assert_true (RemoveDirectoryW (wroot));
+}
+
+#ifdef WYL_ENABLE_FAULT_INJECTION
+typedef struct
+{
+  gchar *root;
+  gchar *path;
+  gchar *second_path;
+} FaultFixture;
+
+static void
+fault_fixture_init (FaultFixture *fixture)
+{
+  wyctl_token_file_arm_faults_once (0);
+  wyctl_token_file_fault_skip_protected_writes (0);
+  fixture->root = make_long_tmp_dir ();
+  fixture->path = g_build_filename (fixture->root, "token", NULL);
+  fixture->second_path = g_build_filename (fixture->root, "second", NULL);
+}
+
+/* Fails if anything but the two token files is still in the directory. */
+static void
+fault_fixture_clear (FaultFixture *fixture)
+{
+  wyctl_token_file_arm_faults_once (0);
+  wyctl_token_file_fault_skip_protected_writes (0);
+  remove_file (fixture->path);
+  remove_file (fixture->second_path);
+  g_autofree wchar_t *wroot = wide (fixture->root);
+  g_assert_true (RemoveDirectoryW (wroot));
+  g_free (fixture->root);
+  g_free (fixture->path);
+  g_free (fixture->second_path);
+}
+
+/* A scanner that holds a file being deleted keeps its name, and answers
+ * ERROR_ACCESS_DENIED for it, until it lets go; that is retried for about
+ * two seconds. */
+static gboolean
+file_exists (const gchar *path)
+{
+  g_autofree wchar_t *w = wide (path);
+  DWORD error = ERROR_SUCCESS;
+  for (guint attempt = 0; attempt < 100; attempt++) {
+    if (GetFileAttributesW (w) != INVALID_FILE_ATTRIBUTES)
+      return TRUE;
+    error = GetLastError ();
+    if (error != ERROR_ACCESS_DENIED)
+      break;
+    Sleep (20);
+  }
+  g_assert_cmpuint (error, ==, ERROR_FILE_NOT_FOUND);
+  return FALSE;
+}
+
+/* PATH holds exactly EXPECTED and nobody has it open: the open shares
+ * nothing, so a handle the writer leaked makes it fail. A scanner may hold a
+ * new file for a moment, so a sharing violation is retried for about two
+ * seconds. */
+static void
+expect_contents (const gchar *path, const gchar *expected)
+{
+  g_autofree wchar_t *w = wide (path);
+  HANDLE h = INVALID_HANDLE_VALUE;
+  for (guint attempt = 0; attempt < 100; attempt++) {
+    h = CreateFileW (w, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE)
+      break;
+    g_assert_cmpuint (GetLastError (), ==, ERROR_SHARING_VIOLATION);
+    Sleep (20);
+  }
+  g_assert_true (h != INVALID_HANDLE_VALUE);
+  gchar contents[64];
+  DWORD length = 0;
+  g_assert_true (ReadFile (h, contents, sizeof contents, &length, NULL));
+  g_assert_true (CloseHandle (h));
+  g_assert_cmpmem (contents, length, expected, strlen (expected));
+}
+
+/* PATH is owned by the user and its protected DACL grants full access to
+ * its owner and nothing to anyone else. */
+static void
+expect_owner_only (const gchar *path)
+{
+  HANDLE token = NULL;
+  g_assert_true (OpenProcessToken (GetCurrentProcess (), TOKEN_QUERY,
+      &token));
+  DWORD needed = 0;
+  (void) GetTokenInformation (token, TokenUser, NULL, 0, &needed);
+  g_autofree TOKEN_USER *user = g_malloc0 (needed);
+  g_assert_true (GetTokenInformation (token, TokenUser, user, needed,
+      &needed));
+  CloseHandle (token);
+
+  g_autofree wchar_t *w = wide (path);
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  PSID owner = NULL;
+  PACL dacl = NULL;
+  g_assert_cmpuint (GetNamedSecurityInfoW (w, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL,
+      &dacl, NULL, &descriptor), ==, ERROR_SUCCESS);
+  g_assert_true (EqualSid (owner, user->User.Sid));
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  g_assert_true (GetSecurityDescriptorControl (descriptor, &control,
+      &revision));
+  g_assert_cmpuint (control & SE_DACL_PROTECTED, !=, 0);
+  g_assert_nonnull (dacl);
+  g_assert_cmpuint (dacl->AceCount, ==, 1);
+  ACCESS_ALLOWED_ACE *ace = NULL;
+  g_assert_true (GetAce (dacl, 0, (LPVOID *) &ace));
+  g_assert_cmpuint (ace->Header.AceType, ==, ACCESS_ALLOWED_ACE_TYPE);
+  g_assert_cmpuint (ace->Mask, ==, FILE_ALL_ACCESS);
+  BYTE owner_rights[SECURITY_MAX_SID_SIZE];
+  DWORD owner_rights_size = sizeof owner_rights;
+  g_assert_true (CreateWellKnownSid (WinCreatorOwnerRightsSid, NULL,
+      owner_rights, &owner_rights_size));
+  g_assert_true (EqualSid ((PSID) &ace->SidStart, (PSID) owner_rights));
+  LocalFree (descriptor);
+}
+
+/* What a failed cleanup leaves: CONTENTS, still owner-only, and no longer
+ * read-only, since the cleanup clears that before it tries to delete. */
+static void
+expect_leftover (const gchar *path, const gchar *contents)
+{
+  g_autofree wchar_t *w = wide (path);
+  DWORD attrs = GetFileAttributesW (w);
+  g_assert_cmpuint (attrs, !=, INVALID_FILE_ATTRIBUTES);
+  g_assert_cmpuint (attrs & FILE_ATTRIBUTE_READONLY, ==, 0);
+  expect_owner_only (path);
+  expect_contents (path, contents);
+}
+
+/* Number of replace temporaries (token.tmp.*) in DIR; the first one's name
+ * is stored in *first when FIRST is non-NULL. */
+static guint
+count_replace_temporaries (const gchar *dir, gchar **first)
+{
+  GDir *entries = g_dir_open (dir, 0, NULL);
+  g_assert_nonnull (entries);
+  guint count = 0;
+  const gchar *name;
+  while ((name = g_dir_read_name (entries)) != NULL) {
+    if (!g_str_has_prefix (name, "token.tmp."))
+      continue;
+    if (count == 0 && first != NULL)
+      *first = g_strdup (name);
+    count++;
+  }
+  g_dir_close (entries);
+  return count;
+}
+
+/* The directory points have no Windows counterpart, so their names are
+ * refused instead of arming a fault that could never fire. */
+static void
+test_fault_spec_parse (void)
+{
+  static const struct
+  {
+    const gchar *name;
+    guint bit;
+  } names[] = {
+    { "write", WYCTL_TOKEN_FILE_FAULT_WRITE },
+    { "file-sync", WYCTL_TOKEN_FILE_FAULT_FILE_SYNC },
+    { "file-close", WYCTL_TOKEN_FILE_FAULT_FILE_CLOSE },
+    { "cleanup-unlink", WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK },
+    { "cleanup-enoent", WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT },
+    { "rename", WYCTL_TOKEN_FILE_FAULT_RENAME },
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (names); i++) {
+    guint mask = 0;
+    g_assert_true (wyctl_token_file_parse_faults (names[i].name, &mask));
+    g_assert_cmpuint (mask, ==, names[i].bit);
+  }
+  guint mask = 0;
+  g_assert_true (wyctl_token_file_parse_faults ("file-sync,cleanup-unlink",
+      &mask));
+  g_assert_cmpuint (mask, ==, WYCTL_TOKEN_FILE_FAULT_FILE_SYNC
+      | WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK);
+  static const gchar *const rejected[] = {
+    "", "bogus", "write,", "dir-sync", "dir-close", "write,dir-sync",
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (rejected); i++)
+    g_assert_false (wyctl_token_file_parse_faults (rejected[i], &mask));
+  g_assert_false (wyctl_token_file_parse_faults (NULL, &mask));
+}
+
+/* A create whose write or flush fails removes its file, which it made
+ * read-only: IO, and the name is gone. */
+static void
+test_create_fault_is_io (void)
+{
+  static const guint faults[] = {
+    WYCTL_TOKEN_FILE_FAULT_WRITE,
+    WYCTL_TOKEN_FILE_FAULT_FILE_SYNC,
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (faults); i++) {
+    FaultFixture fixture;
+    fault_fixture_init (&fixture);
+    wyctl_token_file_arm_faults_once (faults[i]);
+    g_assert_cmpint (wyctl_token_file_write_protected (fixture.path,
+        "secret-1", 8), ==, WYCTL_TOKEN_FILE_IO);
+    g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+    g_assert_false (file_exists (fixture.path));
+    fault_fixture_clear (&fixture);
+  }
+}
+
+/* When that cleanup cannot delete, the file remains: empty after a failed
+ * write, complete after a failed flush. The create deletes through its
+ * handle and looks no name up, so CLEANUP_ENOENT is not reached. */
+static void
+test_create_incomplete_remains (void)
+{
+  static const struct
+  {
+    guint fault;
+    const gchar *left;
+  } faults[] = {
+    { WYCTL_TOKEN_FILE_FAULT_WRITE, "" },
+    { WYCTL_TOKEN_FILE_FAULT_FILE_SYNC, "secret-1" },
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (faults); i++) {
+    FaultFixture fixture;
+    fault_fixture_init (&fixture);
+    wyctl_token_file_arm_faults_once (faults[i].fault
+        | WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK
+        | WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
+    g_assert_cmpint (wyctl_token_file_write_protected (fixture.path,
+        "secret-1", 8), ==, WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
+    g_assert_cmpuint (wyctl_token_file_armed_faults (), ==,
+        WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
+    expect_leftover (fixture.path, faults[i].left);
+    fault_fixture_clear (&fixture);
+  }
+}
+
+/* A create ignores the result of closing its file: the data was flushed
+ * before it. The token is complete and readable. */
+static void
+test_create_close_fault_is_ok (void)
+{
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  wyctl_token_file_arm_faults_once (WYCTL_TOKEN_FILE_FAULT_FILE_CLOSE);
+  g_assert_cmpint (wyctl_token_file_write_protected (fixture.path,
+      "secret-1", 8), ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+  expect_contents (fixture.path, "secret-1");
+  expect_token (fixture.path, "secret-1");
+  fault_fixture_clear (&fixture);
+}
+
+/* The faults a replace reaches: writing, flushing and closing its temporary
+ * file, and moving it over the target. */
+static const guint replace_faults[] = {
+  WYCTL_TOKEN_FILE_FAULT_WRITE,
+  WYCTL_TOKEN_FILE_FAULT_FILE_SYNC,
+  WYCTL_TOKEN_FILE_FAULT_FILE_CLOSE,
+  WYCTL_TOKEN_FILE_FAULT_RENAME,
+};
+
+static void
+replace_fixture_init (FaultFixture *fixture)
+{
+  fault_fixture_init (fixture);
+  g_assert_cmpint (wyctl_token_file_write_protected (fixture->path,
+      "old-token", 9), ==, WYCTL_TOKEN_FILE_OK);
+}
+
+/* A failed replace removes its read-only temporary file: IO, no leftover.
+ * The target keeps the old token, and its read-only attribute, without
+ * which expect_token would fail. */
+static void
+test_replace_fault_is_io (void)
+{
+  for (gsize i = 0; i < G_N_ELEMENTS (replace_faults); i++) {
+    FaultFixture fixture;
+    replace_fixture_init (&fixture);
+    wyctl_token_file_arm_faults_once (replace_faults[i]);
+    gchar *leftover = NULL;
+    g_assert_cmpint (wyctl_token_file_replace_protected (fixture.path,
+        "new-token", 9, &leftover), ==, WYCTL_TOKEN_FILE_IO);
+    g_assert_null (leftover);
+    g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+    g_assert_cmpuint (count_replace_temporaries (fixture.root, NULL), ==, 0);
+    expect_token (fixture.path, "old-token");
+    fault_fixture_clear (&fixture);
+  }
+}
+
+/* A failed replace whose cleanup cannot delete the temporary file names it:
+ * PATH as the caller spelled it, here also with forward slashes, then
+ * ".tmp." and a random id. Both cleanup faults are armed: CLEANUP_UNLINK
+ * fires and CLEANUP_ENOENT stays armed. */
+static void
+test_replace_incomplete_remains (void)
+{
+  for (gsize i = 0; i < 2 * G_N_ELEMENTS (replace_faults); i++) {
+    guint fault = replace_faults[i / 2];
+    FaultFixture fixture;
+    replace_fixture_init (&fixture);
+    g_autofree gchar *spelled = g_strdup (fixture.path);
+    if (i % 2 != 0)
+      g_strdelimit (spelled, "\\", '/');
+    wyctl_token_file_arm_faults_once (fault
+        | WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK
+        | WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
+    g_autofree gchar *leftover = NULL;
+    g_assert_cmpint (wyctl_token_file_replace_protected (spelled,
+        "new-token", 9, &leftover), ==, WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
+    g_assert_cmpuint (wyctl_token_file_armed_faults (), ==,
+        WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
+    g_assert_cmpuint (wyctl_token_file_fault_cleanup_enoent_seen (), ==, 0);
+
+    g_assert_nonnull (leftover);
+    g_autofree gchar *prefix = g_strconcat (spelled, ".tmp.", NULL);
+    g_assert_true (g_str_has_prefix (leftover, prefix));
+    g_assert_true (g_uuid_string_is_valid (leftover + strlen (prefix)));
+    g_autofree gchar *temporary = NULL;
+    g_assert_cmpuint (count_replace_temporaries (fixture.root, &temporary),
+        ==, 1);
+    g_assert_true (g_str_has_suffix (leftover, temporary));
+    expect_leftover (leftover,
+        fault == WYCTL_TOKEN_FILE_FAULT_WRITE ? "" : "new-token");
+    expect_token (fixture.path, "old-token");
+    remove_file (leftover);
+    fault_fixture_clear (&fixture);
+  }
+}
+
+/* A replace cleanup that finds its temporary already gone stays IO, with no
+ * leftover. The seen counter proves the real delete met
+ * ERROR_FILE_NOT_FOUND, not a plain success. */
+static void
+test_replace_cleanup_not_found_is_io (void)
+{
+  for (gsize i = 0; i < G_N_ELEMENTS (replace_faults); i++) {
+    FaultFixture fixture;
+    replace_fixture_init (&fixture);
+    wyctl_token_file_arm_faults_once (replace_faults[i]
+        | WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
+    gchar *leftover = NULL;
+    g_assert_cmpint (wyctl_token_file_replace_protected (fixture.path,
+        "new-token", 9, &leftover), ==, WYCTL_TOKEN_FILE_IO);
+    g_assert_cmpuint (wyctl_token_file_fault_cleanup_enoent_seen (), ==, 1);
+    g_assert_null (leftover);
+    g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+    g_assert_cmpuint (count_replace_temporaries (fixture.root, NULL), ==, 0);
+    expect_token (fixture.path, "old-token");
+    fault_fixture_clear (&fixture);
+  }
+}
+
+/* The cleanup faults are reached only by a cleanup. */
+static void
+test_cleanup_fault_not_reached_on_success (void)
+{
+  const guint cleanup = WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK
+      | WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT;
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  wyctl_token_file_arm_faults_once (cleanup);
+  g_assert_cmpint (wyctl_token_file_write_protected (fixture.path,
+      "old-token", 9), ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpint (wyctl_token_file_replace_protected (fixture.path,
+      "new-token", 9, NULL), ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, cleanup);
+  expect_token (fixture.path, "new-token");
+  fault_fixture_clear (&fixture);
+}
+
+/* A pair whose first write leaves an incomplete file reports it and never
+ * makes the second. */
+static void
+test_pair_incomplete_remains (void)
+{
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  wyctl_token_file_arm_faults_once (WYCTL_TOKEN_FILE_FAULT_FILE_SYNC
+      | WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK);
+  const gchar *failed_path = NULL;
+  g_assert_cmpint (wyctl_token_file_write_pair_protected (fixture.path,
+      "refresh-1", 9, fixture.second_path, "access-1", 8, &failed_path), ==,
+      WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
+  g_assert_true (failed_path == fixture.path);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+  expect_leftover (fixture.path, "refresh-1");
+  g_assert_false (file_exists (fixture.second_path));
+  fault_fixture_clear (&fixture);
+}
+
+/* A pair whose second write fails and whose first file cannot be rolled
+ * back: DURABILITY_UNCERTAIN, with the first file left. The status alone
+ * does not show that the fault caused it: the rollback does not clear the
+ * first file's read-only attribute, so today its delete is refused without
+ * a fault too. The armed set shows that the rollback reached the delete:
+ * CLEANUP_UNLINK is consumed, and CLEANUP_ENOENT, which a delete by handle
+ * cannot honour, is not. */
+static void
+test_pair_rollback_fault_is_durability_uncertain (void)
+{
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  g_assert_cmpint (wyctl_token_file_write_protected (fixture.second_path,
+      "preexisting", 11), ==, WYCTL_TOKEN_FILE_OK);
+  wyctl_token_file_arm_faults_once (WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK
+      | WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
+  const gchar *failed_path = NULL;
+  g_assert_cmpint (wyctl_token_file_write_pair_protected (fixture.path,
+      "refresh-1", 9, fixture.second_path, "access-1", 8, &failed_path), ==,
+      WYCTL_TOKEN_FILE_DURABILITY_UNCERTAIN);
+  g_assert_true (failed_path == fixture.second_path);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==,
+      WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
+  expect_contents (fixture.path, "refresh-1");
+  expect_token (fixture.second_path, "preexisting");
+  fault_fixture_clear (&fixture);
+}
+
+/* A skipped protected write, create or replace, runs with every fault point
+ * suspended; the armed fault lands on the next one. */
+static void
+test_fault_skip_protected_writes (void)
+{
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  wyctl_token_file_fault_skip_protected_writes (2);
+  wyctl_token_file_arm_faults_once (WYCTL_TOKEN_FILE_FAULT_FILE_SYNC);
+  g_assert_cmpint (wyctl_token_file_write_protected (fixture.path,
+      "old-token", 9), ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpint (wyctl_token_file_replace_protected (fixture.path,
+      "new-token", 9, NULL), ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==,
+      WYCTL_TOKEN_FILE_FAULT_FILE_SYNC);
+  g_assert_cmpint (wyctl_token_file_replace_protected (fixture.path,
+      "newer-token", 11, NULL), ==, WYCTL_TOKEN_FILE_IO);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+  expect_token (fixture.path, "new-token");
+  fault_fixture_clear (&fixture);
+}
+#endif
+
 int
 main (int argc, char **argv)
 {
@@ -359,6 +837,32 @@ main (int argc, char **argv)
       test_denied_listing_is_permission_denied);
   g_test_add_func ("/wyctl/token-file/windows/admin-default-owner",
       test_files_owned_by_user_under_admin_default_owner);
+  g_test_add_func ("/wyctl/token-file/windows/readonly-refuses-deletion",
+      test_readonly_file_refuses_deletion);
+#ifdef WYL_ENABLE_FAULT_INJECTION
+  g_test_add_func ("/wyctl/token-file/windows/fault-spec-parse",
+      test_fault_spec_parse);
+  g_test_add_func ("/wyctl/token-file/windows/create-fault-is-io",
+      test_create_fault_is_io);
+  g_test_add_func ("/wyctl/token-file/windows/create-incomplete-remains",
+      test_create_incomplete_remains);
+  g_test_add_func ("/wyctl/token-file/windows/create-close-fault-is-ok",
+      test_create_close_fault_is_ok);
+  g_test_add_func ("/wyctl/token-file/windows/replace-fault-is-io",
+      test_replace_fault_is_io);
+  g_test_add_func ("/wyctl/token-file/windows/replace-incomplete-remains",
+      test_replace_incomplete_remains);
+  g_test_add_func ("/wyctl/token-file/windows/replace-cleanup-not-found-is-io",
+      test_replace_cleanup_not_found_is_io);
+  g_test_add_func ("/wyctl/token-file/windows/cleanup-fault-not-reached-on-success",
+      test_cleanup_fault_not_reached_on_success);
+  g_test_add_func ("/wyctl/token-file/windows/pair-incomplete-remains",
+      test_pair_incomplete_remains);
+  g_test_add_func ("/wyctl/token-file/windows/pair-rollback-fault-is-durability-uncertain",
+      test_pair_rollback_fault_is_durability_uncertain);
+  g_test_add_func ("/wyctl/token-file/windows/fault-skip-protected-writes",
+      test_fault_skip_protected_writes);
+#endif
   return wyl_test_normalize_exit_status (g_test_run ());
 }
 

@@ -111,9 +111,8 @@ void wyctl_token_file_unlock_refresh (WyctlTokenFileLock * lock);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (WyctlTokenFileLock,
     wyctl_token_file_unlock_refresh)
 
-#if defined (WYL_ENABLE_FAULT_INJECTION) && !defined (G_OS_WIN32)
-/* Test-only fault points on the POSIX paths of
- * wyctl_token_file_write_protected (#1546) and
+#ifdef WYL_ENABLE_FAULT_INJECTION
+/* Test-only fault points in wyctl_token_file_write_protected (#1546) and
  * wyctl_token_file_replace_protected (#1551), together the protected
  * writes. Compiled in only when the
  * enable_fault_injection build option is set; otherwise none of these
@@ -132,7 +131,23 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (WyctlTokenFileLock,
  * CLEANUP_ENOENT share one, in the cleanup every failed write, file sync,
  * file close or rename goes through. A fault point either makes a step
  * fail or, for CLEANUP_ENOENT, removes the new file as a concurrent process
- * could; it never bypasses a check. */
+ * could; it never bypasses a check.
+ *
+ * That describes POSIX. On Windows (#1559) the points stand for the Win32
+ * calls, and a failed step sets a last error:
+ *  - WRITE, FILE_SYNC and RENAME skip WriteFile, FlushFileBuffers and
+ *    MoveFileExW. FILE_CLOSE really closes, then reports failure; a replace
+ *    checks that and cleans up, while a create, whose data is flushed by
+ *    then, ignores it and returns OK.
+ *  - CLEANUP_UNLINK skips the delete: DeleteFileW for a replace's temporary,
+ *    the delete disposition for a create. The pair writer's rollback of its
+ *    first file deletes by disposition too and also takes it, unlike on
+ *    POSIX, once the file is known to be the one the pair made.
+ *  - CLEANUP_ENOENT applies only to a replace, whose real DeleteFileW then
+ *    fails with ERROR_FILE_NOT_FOUND. A delete by handle looks no name up,
+ *    so a create or a rollback leaves it armed.
+ *  - DIR_SYNC and DIR_CLOSE are never reached, since nothing flushes the
+ *    directory, and the parser refuses their names. */
 typedef enum
 {
   WYCTL_TOKEN_FILE_FAULT_WRITE = 1u << 0,
@@ -153,14 +168,15 @@ void wyctl_token_file_arm_faults_once (guint mask);
 guint wyctl_token_file_armed_faults (void);
 
 /* How many cleanup unlinks, since the last arm, ran with CLEANUP_ENOENT and
- * really failed with ENOENT. Lets a test tell the ENOENT branch from a
- * plain successful unlink. */
+ * really failed with ENOENT (on Windows, ERROR_FILE_NOT_FOUND). Lets a test
+ * tell that branch from a plain successful unlink. */
 guint wyctl_token_file_fault_cleanup_enoent_seen (void);
 
 /* Parse a comma-separated list of fault point names (write, file-sync,
  * file-close, dir-sync, dir-close, cleanup-unlink, cleanup-enoent, rename)
  * into a mask. Returns FALSE, leaving *out unchanged, for NULL, empty,
- * unknown or empty-element input. */
+ * unknown or empty-element input. dir-sync and dir-close are unknown on
+ * Windows. */
 gboolean wyctl_token_file_parse_faults (const gchar * spec, guint * out);
 
 /* Test only: the next count protected writes (creates and replaces) run
@@ -175,6 +191,7 @@ gboolean wyctl_token_file_parse_faults (const gchar * spec, guint * out);
  * would race for the armed points. */
 void wyctl_token_file_fault_skip_protected_writes (guint count);
 
+#ifndef G_OS_WIN32
 typedef void (*WyctlTokenFileFaultHook) (gpointer user_data);
 
 /* Test only: call hook (user_data) once, in the next replace that reaches
@@ -186,6 +203,7 @@ typedef void (*WyctlTokenFileFaultHook) (gpointer user_data);
  * Single-thread, like the fault points. */
 void wyctl_token_file_fault_set_identity_hook (WyctlTokenFileFaultHook hook,
     gpointer user_data);
+#endif
 #endif
 
 #ifndef G_OS_WIN32
