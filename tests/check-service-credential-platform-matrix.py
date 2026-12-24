@@ -26,10 +26,13 @@ agreement with docs/service-credential-platform-support.md:
                                   named native gates present. A matrix-claimed
                                   platform with no runner BLOCKS the gate.
                                   The service-credential-e2e job, the only
-                                  enable_fault_injection build, MUST also run
-                                  the wyctl token-file fault tests (#1546),
-                                  in a `meson test -C <dir>` whose <dir> is
-                                  the one it set up with that option.
+                                  POSIX enable_fault_injection build, MUST
+                                  also run the wyctl token-file fault tests
+                                  (#1546), in a `meson test -C <dir>` whose
+                                  <dir> is the one it set up with that option.
+                                  One step of build-windows MUST do the same
+                                  for the Windows fault tests (#1559), in the
+                                  fact_store: disabled row.
   * tests/test-wyctl-basic.c   -- every `-p` path the filtered
                                   wyctl-token-file-write-faults registration
                                   passes MUST be a g_test_add_func literal
@@ -37,7 +40,7 @@ agreement with docs/service-credential-platform-support.md:
                                   `1..0` for an unknown -p, so a typo would
                                   pass silently.
 
-`--self-test` runs the #1546 checks against built-in negative cases.
+`--self-test` runs the #1546 and #1559 checks against built-in negative cases.
 
 The checker NEVER skips-as-pass: a missing file it needs to read is a FAILURE,
 not a pass.
@@ -83,8 +86,14 @@ MACOS_NATIVE_GATES = ("secure-duckdb-bridge",)
 
 # The wyctl token-file write-fault tests (#1546). The hook and its CLI flag
 # exist only in enable_fault_injection builds, and service-credential-e2e is
-# the only CI job built that way, so it must name both in its meson test list.
-TOKEN_FILE_FAULT_TESTS = ("wyctl-token-file", "wyctl-token-file-write-faults")
+# the only POSIX CI job built that way, so its meson test list must name them.
+TOKEN_FILE_FAULT_TESTS = ("wyctl-token-file", "wyctl-token-file-write-faults",
+                          "wyctl-token-file-fault-build")
+# The Windows counterparts (#1559) run in one step of build-windows, which
+# makes its own enable_fault_injection build in the row this condition picks.
+WINDOWS_TOKEN_FILE_FAULT_TESTS = ("wyctl-token-file-windows",
+                                  "wyctl-token-file-fault-build")
+WINDOWS_FAULT_STEP_CONDITION = "matrix.fact_store == 'disabled'"
 TOKEN_FILE_FAULT_REGISTRATION = "wyctl-token-file-write-faults"
 TOKEN_FILE_FAULT_PATHS_VAR = "wyctl_token_file_fault_paths"
 FAULT_INJECTION_SETUP_OPTION = f"-D{FAULT_INJECTION_GATE}=enabled"
@@ -356,10 +365,23 @@ def check_meson_gating(meson_text: str) -> None:
         )
 
 
-def fault_job_meson_tests(label: str, ci_text: str) -> list[str]:
-    """Test names the service-credential-e2e job runs in its fault build.
+def ci_job_lines(label: str, ci_text: str, job_name: str) -> list[str]:
+    """The job's lines, with whole-line YAML and shell comments blanked."""
+    lines = ci_text.splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.rstrip() == f"  {job_name}:"), None)
+    if start is None:
+        fail(f"{label}: no '{job_name}:' job to hold the "
+             "enable_fault_injection tests")
+    end = next((i for i in range(start + 1, len(lines))
+                if re.match(r"^  \S", lines[i])), len(lines))
+    return [strip_yaml_comment(line) for line in lines[start:end]]
 
-    The fault-injection build is each `meson setup <dir>` in the job whose
+
+def fault_build_meson_tests(where: str, text: str) -> list[str]:
+    """Test names the commands in TEXT run in their fault-injection build.
+
+    The fault-injection build is each `meson setup <dir>` in TEXT whose
     options include -Denable_fault_injection=enabled. Only a `meson test -C
     <dir>` whose dir equals one of those exactly counts, so a step against
     another build (say `builddir-plain`) cannot satisfy the check. Names are
@@ -375,18 +397,9 @@ def fault_job_meson_tests(label: str, ci_text: str) -> list[str]:
     option off is not seen; and step order is ignored, so a `meson test`
     placed before its `meson setup` still counts.
     """
-    lines = ci_text.splitlines()
-    start = next((i for i, line in enumerate(lines)
-                  if line.rstrip() == "  service-credential-e2e:"), None)
-    if start is None:
-        fail(f"{label}: no 'service-credential-e2e:' job to hold the "
-             "enable_fault_injection tests")
-    end = next((i for i in range(start + 1, len(lines))
-                if re.match(r"^  \S", lines[i])), len(lines))
-    job = "\n".join(strip_yaml_comment(line) for line in lines[start:end])
     # One logical command per line: join `\`-continued lines.
     commands = [segment
-                for line in re.sub(r"\\[ \t]*\n", " ", job).splitlines()
+                for line in re.sub(r"\\[ \t]*\n", " ", text).splitlines()
                 for segment in shell_segments(line)]
     fault_dirs = set()
     for command in commands:
@@ -398,7 +411,7 @@ def fault_job_meson_tests(label: str, ci_text: str) -> list[str]:
         if dirs and FAULT_INJECTION_SETUP_OPTION in args:
             fault_dirs.add(dirs[0])
     if not fault_dirs:
-        fail(f"{label}: the service-credential-e2e job has no `meson setup` "
+        fail(f"{where} has no `meson setup` "
              f"with {FAULT_INJECTION_SETUP_OPTION}")
     tests = None
     for command in commands:
@@ -408,10 +421,72 @@ def fault_job_meson_tests(label: str, ci_text: str) -> list[str]:
         tests = (tests or []) + [token for token in run.group(2).split()
                                  if not token.startswith("-")]
     if tests is None:
-        fail(f"{label}: the service-credential-e2e job has no "
+        fail(f"{where} has no "
              "`meson test -C <dir>` step for its enable_fault_injection "
              "build")
     return tests
+
+
+def windows_fault_step(label: str, ci_text: str) -> str:
+    """The build-windows step that sets up the fault-injection build.
+
+    cmd comments (`rem`, `@rem`, `::`) are blanked. The step must run in
+    exactly the fact_store: disabled row, so its `if:` is compared as text,
+    and a failure in it must fail the job. A cmd step exits with its last
+    command's status, so the step's shape is fixed: `meson setup` and
+    `meson compile` are each followed by `if errorlevel 1 exit /b 1`, a
+    plain `meson test` naming only tests is last, and nothing else leaves
+    the script.
+    """
+    job = ci_job_lines(label, ci_text, "build-windows")
+    where = f"{label}: the build-windows fault-injection step"
+    lines = ["" if re.match(r"\s*(@?rem\b|::)", line, re.IGNORECASE) else line
+             for line in job]
+    starts = [i for i, line in enumerate(lines)
+              if line.startswith("      - ")] + [len(lines)]
+    steps = [lines[a:b] for a, b in zip(starts, starts[1:])]
+    setup = re.compile(r"\bmeson setup\s.*" + FAULT_INJECTION_SETUP_OPTION
+                       + r"(\s|$)")
+    steps = [step for step in steps if any(setup.search(line)
+                                           for line in step)]
+    if len(steps) != 1:
+        fail(f"{label}: exactly one build-windows step must `meson setup` with "
+             f"{FAULT_INJECTION_SETUP_OPTION} (#1559); found {len(steps)}")
+    step = steps[0]
+    keys = [match.groups() for match in
+            (re.match(r"      (?:- |  )([\w-]+):\s*(.*?)\s*$", line)
+             for line in step) if match is not None]
+    conditions = [value for key, value in keys if key == "if"]
+    if conditions != [WINDOWS_FAULT_STEP_CONDITION]:
+        fail(f"{where} must have "
+             f"`if: {WINDOWS_FAULT_STEP_CONDITION}`; found {conditions!r}")
+    if (any(key == "continue-on-error" for key, _ in keys)
+            or any(line.startswith("    continue-on-error:") for line in job)):
+        fail(f"{where} and its job must not set continue-on-error")
+    if ("shell", "cmd") not in keys or ("run", "|") not in keys:
+        fail(f"{where} must be a `shell: cmd` step with a `run: |` block")
+    run = next(i for i, line in enumerate(step)
+               if re.match(r"        run:", line))
+    commands = [line.strip() for line in step[run + 1:] if line.strip()]
+    for command, following in zip(commands, commands[1:]):
+        if (re.match(r"meson (setup|compile)\b", command)
+                and (re.search(r"[&|]", command)
+                     or following != "if errorlevel 1 exit /b 1")):
+            fail(f"{where} must follow the unchained {command!r} with "
+                 "`if errorlevel 1 exit /b 1`")
+    if any(re.search(r"\b(exit|goto)\b", command, re.IGNORECASE)
+           and not re.fullmatch(r"if errorlevel 1 exit (/b )?1", command)
+           for command in commands):
+        fail(f"{where} must leave the script only by "
+             "`if errorlevel 1 exit /b 1`")
+    if (sum("meson test" in command for command in commands) != 1
+            or not re.fullmatch(r"meson test -C \S+( [a-z][a-z0-9-]*)+"
+                                r"( --(no-rebuild|print-errorlogs))*",
+                                commands[-1])):
+        fail(f"{where} must end with its only `meson test`, unchained, "
+             "naming tests before any of --no-rebuild and --print-errorlogs; "
+             f"it ends with {commands[-1]!r}")
+    return "\n".join(step)
 
 
 def shell_segments(command: str) -> list[str]:
@@ -449,12 +524,24 @@ def strip_yaml_comment(line: str) -> str:
 
 
 def check_ci_token_file_faults(label: str, ci_text: str) -> None:
-    tests = fault_job_meson_tests(label, ci_text)
+    tests = fault_build_meson_tests(
+        f"{label}: the service-credential-e2e job",
+        "\n".join(ci_job_lines(label, ci_text, "service-credential-e2e")))
     for name in TOKEN_FILE_FAULT_TESTS:
         if name not in tests:
-            fail(f"{label}: the service-credential-e2e job is the only "
+            fail(f"{label}: the service-credential-e2e job is the only POSIX "
                  f"enable_fault_injection build, so its meson test list must "
                  f"name '{name}' (#1546); it names {tests!r}")
+
+
+def check_ci_windows_token_file_faults(label: str, ci_text: str) -> None:
+    tests = fault_build_meson_tests(
+        f"{label}: the build-windows fault-injection step",
+        windows_fault_step(label, ci_text))
+    for name in WINDOWS_TOKEN_FILE_FAULT_TESTS:
+        if name not in tests:
+            fail(f"{label}: the build-windows fault-injection step must name "
+                 f"'{name}' in its meson test list (#1559); it names {tests!r}")
 
 
 def token_file_fault_paths(meson_text: str) -> list[str]:
@@ -546,6 +633,7 @@ def self_test() -> None:
                    "            -Dduckdb_source=prebuilt\n")
     job = job_template.replace("{setup}", fault_setup)
     both = ("            wyctl-token-file \\\n"
+            "            wyctl-token-file-fault-build \\\n"
             "            wyctl-token-file-write-faults\n")
     meson = (
         "if get_option('enable_fault_injection').allowed()\n"
@@ -617,9 +705,12 @@ def self_test() -> None:
     # A chained command against the fault build still counts.
     expect(lambda: check_ci_token_file_faults("chainok.yml", job.format(
            tests="            other-test && meson test -C builddir \\\n"
-                 "            wyctl-token-file \\\n"
-                 "            wyctl-token-file-write-faults\n")),
+                 + both)),
            None)
+    expect(lambda: check_ci_token_file_faults("nobuildcheck.yml", job.format(
+           tests="            wyctl-token-file \\\n"
+                 "            wyctl-token-file-write-faults\n")),
+           "must name 'wyctl-token-file-fault-build'")
     # A separator inside quotes does not split the command.
     expect(lambda: check_ci_token_file_faults("quoted.yml", job.format(
            tests="            --test-args 'a;b' \\\n" + both)), None)
@@ -634,6 +725,92 @@ def self_test() -> None:
            "meson test -C builddir", "meson test -C otherdir").format(
            tests=both)),
            "has no `meson test -C <dir>` step")
+
+    # #1559: the Windows step.
+    windows_run = ("          meson test -C builddir-fault "
+                   "wyctl-token-file-windows wyctl-token-file-fault-build "
+                   "--no-rebuild\n")
+    windows_setup = ("          meson setup builddir-fault "
+                     "-Denable_client=enabled "
+                     "-Denable_fault_injection=enabled\n"
+                     "          if errorlevel 1 exit /b 1\n"
+                     "          meson compile -C builddir-fault wyctl\n"
+                     "          if errorlevel 1 exit /b 1\n")
+    windows_if = "        if: matrix.fact_store == 'disabled'\n"
+    windows = ("jobs:\n"
+               "  service-credential-e2e:\n"
+               "    steps:\n"
+               "      - run: |\n" + windows_setup + windows_run
+               + "  build-windows:\n"
+               "    steps:\n"
+               "      - run: meson setup builddir\n"
+               "      - name: faults\n" + windows_if
+               + "        shell: cmd\n"
+               "        run: |\n"
+               "{setup}{run}"
+               "      - name: next\n"
+               "        if: matrix.fact_store != 'disabled'\n"
+               "        run: meson test -C builddir --suite wyrelog\n")
+
+    def expect_windows(text: str, needle: str | None,
+                       setup: str = windows_setup,
+                       run: str = windows_run) -> None:
+        expect(lambda: check_ci_windows_token_file_faults(
+            "windows.yml", text.format(setup=setup, run=run)), needle)
+
+    expect_windows(windows, None)
+    no_step = "exactly one build-windows step"
+    expect_windows("jobs:\n", "no 'build-windows:' job")
+    # Only the Linux job still builds with fault injection.
+    expect_windows(windows, no_step, setup="")
+    expect_windows(windows, no_step, setup=windows_setup.replace(
+        "injection=enabled", "injection=disabled"))
+    setup_line, _, after_setup = windows_setup.partition("\n")
+    last = "must end with its only `meson test`"
+    for comment in ("rem ", "@REM ", ":: ", "# "):
+        expect_windows(windows, no_step, setup="          " + comment
+                       + setup_line.strip() + "\n" + after_setup)
+        expect_windows(windows, last,
+                       run="          " + comment + windows_run.strip() + "\n")
+    expect_windows(windows, no_step, setup=windows_setup
+                   + "      - name: again\n        run: |\n" + windows_setup)
+    for name in WINDOWS_TOKEN_FILE_FAULT_TESTS:
+        expect_windows(windows, f"must name '{name}'",
+                       run=windows_run.replace(name + " ", ""))
+    expect_windows(windows, "has no `meson test -C <dir>` step",
+                   run=windows_run.replace("builddir-fault", "builddir"))
+    # Anything that could hide the tests' failure, or not run them.
+    line = windows_run.rstrip("\n")
+    for run in (line + "\n          echo done\n",
+                line + " || ver\n", line + " & ver\n", line + " | more\n",
+                line + " --list\n", line + "\n" + windows_run,
+                windows_run.replace(" --no-rebuild", " ^\n --no-rebuild")):
+        expect_windows(windows, last, run=run)
+    leave = "must leave the script only by"
+    for early in ("exit /b 0", "EXIT 0", "goto :eof", "if exist x exit /b 0"):
+        expect_windows(windows, leave,
+                       run=f"          {early}\n" + windows_run)
+    unchecked = "with `if errorlevel 1 exit /b 1`"
+    check = "          if errorlevel 1 exit /b 1\n"
+    first, _, rest = windows_setup.partition(check)
+    expect_windows(windows, unchecked, setup=first + rest)
+    expect_windows(windows, unchecked,
+                   setup=windows_setup[:-len(check)])
+    expect_windows(windows, unchecked, setup=windows_setup.replace(
+        "builddir-fault wyctl\n", "builddir-fault wyctl || ver\n"))
+    expect_windows(windows.replace("        shell: cmd\n", ""),
+                   "must be a `shell: cmd` step")
+    for condition in ("", "        if: false\n",
+                      "        if: matrix.fact_store != 'disabled'\n",
+                      windows_if.replace("\n", " && false\n")):
+        expect_windows(windows.replace(windows_if, condition),
+                       "fault-injection step must have `if:")
+    expect_windows(windows.replace(windows_if, windows_if
+                   + "        continue-on-error: true\n"),
+                   "must not set continue-on-error")
+    expect_windows(windows.replace("  build-windows:\n", "  build-windows:\n"
+                   "    continue-on-error: true\n"),
+                   "must not set continue-on-error")
 
     expect(lambda: check_token_file_fault_paths(meson.format(
            paths="    '/wyctl/a',\n    '/wyctl/b',\n"), c_text), None)
@@ -855,6 +1032,7 @@ def check_ci_workflow(path: Path, ci_text: str) -> None:
             fail(f"{label}: the service-credential-e2e job must run "
                  f"'{test_name}'; the packaged runtime gate must be exercised")
     check_ci_token_file_faults(label, ci_text)
+    check_ci_windows_token_file_faults(label, ci_text)
 
     # Build-only platform: macOS runner + its native gate present.
     if "macos-latest" not in ci_text:
