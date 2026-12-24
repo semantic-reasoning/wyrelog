@@ -29,8 +29,8 @@ def validate(helper, workflows):
         windows = workflow[workflow.index("  build-windows:\n"):]
         lines = windows.splitlines()
         calls = [i for i, line in enumerate(lines) if line.strip() == CALL]
-        if len(calls) != 7 or "vcvars64.bat" in windows:
-            raise ValueError(f"{name}: all seven native setup calls must use helper")
+        if len(calls) != 8 or "vcvars64.bat" in windows:
+            raise ValueError(f"{name}: all eight native setup calls must use helper")
         for i in calls:
             if i + 1 == len(lines) or lines[i + 1].strip() != FAIL:
                 raise ValueError(f"{name}: helper failure must stop native command")

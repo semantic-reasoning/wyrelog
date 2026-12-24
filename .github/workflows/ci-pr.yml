@@ -762,11 +762,11 @@ jobs:
     # with exactly those options and runs the packaged suite (NOT the whole
     # --suite wyrelog, to keep it independent of unrelated pre-existing
     # fact-store-config failures) so the platform matrix's Linux runtime claim
-    # is actually exercised on a runner. It is also the only job built with
-    # enable_fault_injection, so it runs the wyctl token-file write-fault
+    # is actually exercised on a runner. It is also the only POSIX job built
+    # with enable_fault_injection, so it runs the wyctl token-file write-fault
     # tests too (#1546): the wyctl-token-file unit tests (including the fault
-    # cases) and the wyctl-token-file-write-faults CLI cases
-    # (--fault-inject-token-file).
+    # cases), the wyctl-token-file-write-faults CLI cases
+    # (--fault-inject-token-file) and wyctl-token-file-fault-build (#1559).
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -818,7 +818,8 @@ jobs:
             service-credential-publication-fault-e2e \
             service-credential-platform-matrix \
             wyctl-token-file \
-            wyctl-token-file-write-faults
+            wyctl-token-file-write-faults \
+            wyctl-token-file-fault-build
 
       - name: Upload meson logs on failure
         if: ${{ runner.environment == 'github-hosted' && (failure()) }}
@@ -1813,6 +1814,31 @@ jobs:
           '@
           & "$env:GITHUB_WORKSPACE\tools\run-windows-with-symbolic-link-privilege.ps1" -Command $command
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test token-file fault injection (clang-cl)
+        # #1559: the token-file fault hook exists only in enable_fault_injection
+        # builds. This small second build keeps every row's main build without
+        # it; in the rows that run the full suite, wyctl-token-file-fault-build
+        # proves the hook absent there. Without the fact store and audit it
+        # needs no DuckDB.
+        if: matrix.fact_store == 'disabled'
+        shell: cmd
+        run: |
+          @echo off
+          call .github\scripts\windows-clang-env.cmd
+          if errorlevel 1 exit 1
+          set PKG_CONFIG=%VCPKG_INSTALLED_DIR%\tools\pkgconf\pkgconf.exe
+          set PKG_CONFIG_PATH=%VCPKG_INSTALLED_DIR%\lib\pkgconfig;%VCPKG_INSTALLED_DIR%\share\pkgconfig
+          set PATH=%VCPKG_INSTALLED_DIR%\tools\pkgconf;%VCPKG_INSTALLED_DIR%\bin;%PATH%
+          set "CC=clang-cl"
+          set "CXX=clang-cl"
+          if "%WYRELOG_USE_SCCACHE%"=="1" set "CC=%SCCACHE_EXE% clang-cl"
+          if "%WYRELOG_USE_SCCACHE%"=="1" set "CXX=%SCCACHE_EXE% clang-cl"
+          meson setup builddir-fault -Denable_tpm=disabled -Denable_client=enabled -Ddefault_library=static -Denable_audit=disabled -Denable_fact_store=disabled -Denable_fault_injection=enabled
+          if errorlevel 1 exit /b 1
+          meson compile -C builddir-fault wyctl test-wyctl-token-file-windows
+          if errorlevel 1 exit /b 1
+          meson test -C builddir-fault wyctl-token-file-windows wyctl-token-file-fault-build --no-rebuild --print-errorlogs
 
       - name: Test data credentials with secure DuckDB (clang-cl)
         if: matrix.secure_bridge == 'enabled'
