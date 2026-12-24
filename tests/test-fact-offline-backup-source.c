@@ -17818,10 +17818,13 @@ test_graph_import_run_windows (gconstpointer data)
 }
 
 #ifdef G_OS_WIN32
-/* Imports the backed-up zeta artifact into a begun graph restore. */
+/* Imports the backed-up zeta artifact into a begun graph restore.  With
+ * bind FALSE the source fails its last validation, after every byte was
+ * copied and before the journal bind: that leaves a complete stage the
+ * journal does not reference (#1407). */
 static void
-windows_graph_import (BackupFixture *fixture, DestinationCapture *capture,
-    const gchar *operation)
+windows_graph_import_stage (BackupFixture *fixture,
+    DestinationCapture *capture, const gchar *operation, gboolean bind)
 {
   GBytes *payload = NULL;
   for (guint i = 0; i < capture->completed_graphs->len; i++)
@@ -17829,7 +17832,9 @@ windows_graph_import (BackupFixture *fixture, DestinationCapture *capture,
         "zeta"))
       payload = g_ptr_array_index (capture->artifact_bytes, i);
   g_assert_nonnull (payload);
-  WindowsImportInput input = { .mode = "success", .payload = payload };
+  WindowsImportInput input = {
+    .mode = bind ? "success" : "revalidate-fails", .payload = payload,
+  };
   const WylFactOfflineRestoreInput callbacks = {
     windows_import_read, windows_import_revalidate,
   };
@@ -17837,9 +17842,20 @@ windows_graph_import (BackupFixture *fixture, DestinationCapture *capture,
   g_assert_cmpint (wyl_fact_offline_restore_graph_import_run
         (fixture->policy, fixture->root, fixture->runtime, "tenant-a", "zeta",
       capture->manifest, operation, 1, 0, &callbacks, &input, &imported), ==,
-      WYRELOG_E_OK);
-  g_assert_cmpuint (imported.revision, ==, 2);
+      bind ? WYRELOG_E_OK : WYRELOG_E_IO);
+  g_assert_cmpuint (input.offset, ==, g_bytes_get_size (payload));
+  if (bind)
+    g_assert_cmpuint (imported.revision, ==, 2);
+  else
+    g_assert_null (imported.graphs);
   wyl_fact_offline_restore_journal_clear (&imported);
+}
+
+static void
+windows_graph_import (BackupFixture *fixture, DestinationCapture *capture,
+    const gchar *operation)
+{
+  windows_graph_import_stage (fixture, capture, operation, TRUE);
 }
 #endif
 
@@ -17888,9 +17904,10 @@ windows_rollback_crash_before_complete
 /* A graph restore aborted before commit retires what it staged and leaves
  * the provisioned main untouched: with nothing imported it proves both
  * operation names absent around a flush, and after an import it retires
- * the bound stage.  A file at the stage name that the journal never bound,
- * and a main whose ACTIVE record carries no evidence, are refused with the
- * journal unchanged. */
+ * the bound stage.  A complete stage the journal never bound is admitted by
+ * its content, bound, then retired.  Any other file at the stage name, and a
+ * main whose ACTIVE record carries no evidence, are refused with the journal
+ * unchanged. */
 static void
 test_graph_rollback_windows (gconstpointer data)
 {
@@ -17926,10 +17943,23 @@ test_graph_rollback_windows (gconstpointer data)
   gboolean refused = FALSE;
   const gboolean substituted = g_str_equal (mode, "stage-substituted");
   const gboolean crashed = g_str_equal (mode, "crash-before-complete");
+  const gboolean admitted = g_str_equal (mode, "orphan-admitted");
+  WylFactArtifactInventoryIdentity orphan = { 0 };
   if (g_str_equal (mode, "staged") || substituted || crashed) {
     windows_graph_import (&fixture, &capture, operation);
     revision = 2;
     g_assert_true (g_file_test (stage_path, G_FILE_TEST_EXISTS));
+  } else if (admitted) {
+    windows_graph_import_stage (&fixture, &capture, operation, FALSE);
+    orphan = windows_file_identity (stage_path);
+    WylFactOfflineRestoreJournal unbound = { 0 };
+    g_assert_cmpint (wyl_fact_offline_restore_journal_store_load
+          (fixture.policy, operation, &unbound), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (unbound.revision, ==, 1);
+    g_assert_true (artifact_identity_is_zero
+          (&((WylFactOfflineRestoreJournalGraph *)
+        g_ptr_array_index (unbound.graphs, 0))->staged_main_identity));
+    wyl_fact_offline_restore_journal_clear (&unbound);
   } else if (g_str_equal (mode, "orphan")) {
     /* The journal never bound this file.  Its inherited DACL is not the
      * owner-only one either, and the inventory may refuse on that first;
@@ -18024,8 +18054,15 @@ test_graph_rollback_windows (gconstpointer data)
               fixture.root, fixture.runtime, operation, 4, 0, &committed);
     }
     g_assert_cmpint (rc, ==, WYRELOG_E_OK);
-    const guint64 completed = revision == 2 ? 5 : 2;
+    /* From revision 1 an orphan is admitted, which records its identity and
+     * the decision together, then begun and completed. */
+    const guint64 completed = admitted ? 4 : revision == 2 ? 5 : 2;
     g_assert_cmpuint (committed.revision, ==, completed);
+    if (admitted)
+      g_assert_true (wyl_fact_artifact_inventory_identity_equal
+            (&((const WylFactOfflineRestoreJournalGraph *)
+          g_ptr_array_index (committed.graphs, 0))->staged_main_identity,
+          &orphan));
     g_assert_cmpint (wyl_fact_offline_restore_journal_recovery (&committed),
         ==, WYL_FACT_OFFLINE_RESTORE_RECOVERY_COMPLETE);
     g_assert_false (g_file_test (stage_path, G_FILE_TEST_EXISTS));
@@ -39329,6 +39366,9 @@ main (int argc, char **argv)
       "missing-evidence", test_graph_rollback_windows);
   g_test_add_data_func ("/fact-offline-backup-source/windows/rollback-orphan",
       "orphan", test_graph_rollback_windows);
+  g_test_add_data_func
+    ("/fact-offline-backup-source/windows/rollback-orphan-admitted",
+      "orphan-admitted", test_graph_rollback_windows);
   g_test_add_data_func
     ("/fact-offline-backup-source/windows/rollback-stage-substituted",
       "stage-substituted", test_graph_rollback_windows);
