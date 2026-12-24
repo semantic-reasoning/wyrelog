@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifndef G_OS_WIN32
 #include <fcntl.h>
@@ -1218,6 +1219,22 @@ test_posix_provisioned_pair_authority (void)
 #endif
 }
 
+/* A refused pre-stage inventory must leave no partial observation. */
+static void
+assert_pre_stage_refused (WylFactGraphResolver *resolver,
+    WylFactGraphDirectory *graph, WylFactRootWriterLease *lease,
+    WylFactGraphProvisionedPair *pair,
+    const WylFactArtifactInventoryIdentity *expected, const gchar *what)
+{
+  g_test_message ("pre-stage inventory refuses %s", what);
+  WylFactGraphPreStageInventory observed;
+  WylFactGraphPreStageInventory zero = { 0 };
+  memset (&observed, 0xA5, sizeof observed);
+  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (resolver,
+      graph, lease, pair, expected, &observed), ==, WYRELOG_E_POLICY);
+  g_assert_cmpmem (&observed, sizeof observed, &zero, sizeof zero);
+}
+
 static void
 test_posix_pre_stage_inventory (void)
 {
@@ -1247,15 +1264,34 @@ test_posix_pre_stage_inventory (void)
           "provision-01890f47-3c4b-7cc2-b8c4-dc0c0c070544.sqlite", NULL);
   g_autofree gchar *main_path = g_build_filename (graph_path,
           "facts.duckdb", NULL);
-#ifndef __APPLE__
+#ifdef __APPLE__
+  /* A Darwin main is an nlink=1 final proved by ADR 0006 evidence; there is
+   * no companion name (#1303). */
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  WylFactGraphRegularFile final = WYL_FACT_GRAPH_REGULAR_FILE_INIT;
+  g_assert_cmpint (wyl_fact_graph_directory_create_darwin_provisioned_final
+        (&graph, exact_operation_uuid, &evidence, &final), ==,
+      WYRELOG_E_OK);
+  g_assert_cmpint (write (final.fd, "main", 4), ==, 4);
+  struct stat st = { 0 };
+  g_assert_cmpint (fstat (final.fd, &st), ==, 0);
+  wyl_fact_graph_regular_file_clear (&final);
+#else
   create_provisioned_pair (companion, main_path);
   GStatBuf st = { 0 };
   g_assert_cmpint (g_stat (main_path, &st), ==, 0);
+#endif
   WylFactArtifactInventoryIdentity expected = {
     .domain = (guint64) st.st_dev, .object = (guint64) st.st_ino,
   };
+#ifdef __APPLE__
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&graph, exact_operation_uuid, &evidence, &pair), ==, WYRELOG_E_OK);
+#else
   g_assert_cmpint (wyl_fact_graph_directory_open_provisioned_pair_exact
         (&graph, exact_operation_uuid, &pair), ==, WYRELOG_E_OK);
+#endif
   g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
       &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_OK);
   g_assert_true (observed.main_present);
@@ -1267,44 +1303,74 @@ test_posix_pre_stage_inventory (void)
   g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
       &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_OK);
   g_assert_cmpint (g_remove (lock), ==, 0);
+
+  /* Refused by the inventory capture's own enumeration: a name outside the
+   * fixed slots. */
   g_autofree gchar *foreign = g_build_filename (graph_path, "foreign", NULL);
   g_assert_true (g_file_set_contents (foreign, "x", -1, NULL));
   g_assert_cmpint (g_chmod (foreign, 0600), ==, 0);
-  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
-      &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_POLICY);
-  g_assert_false (observed.main_present);
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &expected,
+      "a foreign name");
   g_assert_cmpint (g_remove (foreign), ==, 0);
-  WylFactArtifactInventoryIdentity wrong = expected;
-  wrong.object++;
-  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
-      &graph, lease, pair, &wrong, &observed), ==, WYRELOG_E_POLICY);
   g_autofree gchar *sidecar = g_build_filename (graph_path,
           "facts.duckdb.wal", NULL);
   g_assert_true (g_file_set_contents (sidecar, "wal", -1, NULL));
   g_assert_cmpint (g_chmod (sidecar, 0600), ==, 0);
-  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
-      &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_POLICY);
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &expected,
+      "facts.duckdb.wal");
   g_assert_cmpint (g_remove (sidecar), ==, 0);
   g_autofree gchar *foreign_companion = g_build_filename (graph_path,
           "provision-01890f47-3c4b-7cc2-b8c4-dc0c0c070545.sqlite", NULL);
   g_assert_true (g_file_set_contents (foreign_companion, "foreign", -1,
       NULL));
   g_assert_cmpint (g_chmod (foreign_companion, 0600), ==, 0);
-  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
-      &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_POLICY);
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &expected,
+      "a foreign provisioning name");
   g_assert_cmpint (g_remove (foreign_companion), ==, 0);
   g_autofree gchar *stage = g_build_filename (graph_path,
           "restore-01890f47-3c4b-7cc2-b8c4-dc0c0c070546.duckdb", NULL);
   g_assert_true (g_file_set_contents (stage, "stage", -1, NULL));
   g_assert_cmpint (g_chmod (stage, 0600), ==, 0);
-  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
-      &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_POLICY);
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &expected,
+      "a restore stage name");
   g_assert_cmpint (g_remove (stage), ==, 0);
-  wyl_fact_graph_provisioned_pair_free (pair);
-#else
+
+  /* Refused first by the authority compare of the expected main with the
+   * pair, then again by the capture's identity compare. */
+  WylFactArtifactInventoryIdentity wrong = expected;
+  wrong.object++;
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &wrong,
+      "a wrong expected main");
+#ifdef __APPLE__
+  /* Main-entry shapes: a second link (made outside the graph directory, so
+   * no extra name is enumerated), a widened mode, and the legacy
+   * provisioning name a Darwin pair must not carry.  Each is refused first
+   * by pair revalidation.  The capture refuses the link and the mode again
+   * in its per-entry checks, and the legacy name in its enumeration, since
+   * no Darwin slot holds it. */
+  g_autofree gchar *main_link = g_build_filename (root, "main-link", NULL);
+  g_assert_cmpint (link (main_path, main_link), ==, 0);
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &expected,
+      "a second link to the main");
+  g_assert_cmpint (g_remove (main_link), ==, 0);
   g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
-      &graph, lease, NULL, &empty, &observed), ==, WYRELOG_E_OK);
+      &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_OK);
+  g_assert_cmpint (g_chmod (main_path, 0644), ==, 0);
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &expected,
+      "a widened main mode");
+  g_assert_cmpint (g_chmod (main_path, 0600), ==, 0);
+  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
+      &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_OK);
+  g_assert_true (g_file_set_contents (companion, "legacy", -1, NULL));
+  g_assert_cmpint (g_chmod (companion, 0600), ==, 0);
+  assert_pre_stage_refused (&resolver, &graph, lease, pair, &expected,
+      "the legacy provisioning name");
+  g_assert_cmpint (g_remove (companion), ==, 0);
 #endif
+  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&resolver,
+      &graph, lease, pair, &expected, &observed), ==, WYRELOG_E_OK);
+  g_assert_true (observed.main_present);
+  wyl_fact_graph_provisioned_pair_free (pair);
   wyl_fact_graph_directory_clear (&graph);
   wyl_fact_graph_resolver_clear (&resolver);
   wyl_fact_graph_locator_clear (&locator);
