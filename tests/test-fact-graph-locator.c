@@ -788,10 +788,12 @@ static const gchar darwin_replacement_uuid[] =
  * good: a Darwin main is proved by ADR 0006 evidence through
  * wyl_fact_graph_provisioned_restore_witness_open_with_evidence, which
  * test-fact-graph-locator-macos covers for both READY_MAIN and
- * RETAINED_ROLLBACK (#1303 U3, U5-1).  The dual witness and the post-publish
- * shapes have no Darwin form yet and wait for later U5 units; their refusals
- * below fail when that lands and should give way to the Linux bodies or to a
- * Darwin decision. */
+ * RETAINED_ROLLBACK (#1303 U3, U5-1).  The name-only dual witness,
+ * post-publish shape, companion link and selected cleanup refuse on macOS
+ * for good too: a Darwin restore has no companion link, binds the new main
+ * by replacement evidence and proves its post-publish state through the
+ * wyl_fact_graph_restore_darwin_* entry points, all covered by
+ * test-fact-graph-locator-macos. */
 typedef struct
 {
   gchar *root;
@@ -1495,7 +1497,8 @@ test_posix_provisioned_restore_dual_witness (void)
       WYRELOG_E_POLICY);
   g_assert_null (witness);
   darwin_restore_fixture_clear (&f);
-  g_test_skip ("provisioned restore is not yet ported to macOS");
+  g_test_skip ("the macOS rollback evidence witness, replacement evidence "
+      "and post-publish shapes are covered by fact-graph-locator-macos");
 #else
   const gchar *restore_uuid = "01890f47-3c4b-7cc2-b8c4-dc0c0c070546";
   const gchar *replacement_uuid = "01890f47-3c4b-7cc2-b8c4-dc0c0c070547";
@@ -1643,7 +1646,8 @@ test_posix_restore_companion_post_publish (void)
       darwin_restore_uuid, darwin_replacement_uuid, &f.old_main,
       &f.new_main), ==, WYRELOG_E_POLICY);
   darwin_restore_fixture_clear (&f);
-  g_test_skip ("provisioned restore is not yet ported to macOS");
+  g_test_skip ("the macOS post-publish shapes, selected cleanup and "
+      "published terminal are covered by fact-graph-locator-macos");
 #else
   const gchar *restore_uuid = "01890f47-3c4b-7cc2-b8c4-dc0c0c070546";
   const gchar *replacement_uuid = "01890f47-3c4b-7cc2-b8c4-dc0c0c070547";

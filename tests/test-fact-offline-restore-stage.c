@@ -1337,15 +1337,18 @@ test_restore_inventory_pair (void)
   CopyFixture fixture;
   copy_fixture_init (&fixture);
 #ifdef __APPLE__
-  /* The exact pair open refuses on macOS, so restore inventory has no
-   * provisioned pair to bind.  Pin that refusal before reporting SKIP. */
+  /* On macOS the name-only exact pair open refuses; restore inventory binds
+   * a pair opened with ADR 0006 evidence instead.  Pin that refusal before
+   * reporting SKIP. */
   WylFactGraphProvisionedPair *refused = NULL;
   g_assert_cmpint (wyl_fact_graph_directory_open_provisioned_pair_exact
         (&fixture.directory, "01900000-0000-7000-8000-000000000001",
       &refused), ==, WYRELOG_E_POLICY);
   g_assert_null (refused);
   copy_fixture_clear (&fixture);
-  g_test_skip ("provisioned restore is not yet ported to macOS");
+  g_test_skip ("the macOS restore inventory over an evidence pair is "
+      "covered by fact-artifact-transition-posix-lens and "
+      "fact-graph-locator-macos");
   return;
 #endif
   WylFactGraphStage stage = WYL_FACT_GRAPH_STAGE_INIT;

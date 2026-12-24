@@ -578,7 +578,9 @@ wyl_fact_graph_restore_darwin_unreserved_post_publish_shape_open
  * distinct inode. Callers must authenticate both UUIDs against one durable
  * restore reservation and retain the sealed/root writer authority. This
  * does not prove journal decision, directory closure or durability by itself.
- * Darwin and Windows fail closed until native evidence is implemented. */
+ * Darwin fails closed for good: it proves the same state with
+ * wyl_fact_graph_restore_darwin_post_publish_shape_open and the replacement
+ * evidence capture and compare.  Windows fails closed. */
 wyrelog_error_t wyl_fact_graph_provisioned_restore_dual_witness_open
   (WylFactGraphDirectory *directory, const gchar *old_provisioning_uuid,
     const gchar *restore_uuid, const gchar *replacement_uuid,
