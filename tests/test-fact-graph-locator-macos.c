@@ -3710,8 +3710,9 @@ restore_inventory_refusals_run (WitnessFixture *f,
   assert_restore_inventory_ok (f, lease, pair, stage, main);
 
   /* (a) A main the pair does not hold, by file ID or by device: refused
-   * first by the authority compare of the expected main with the pair,
-   * then again by the capture's identity compare. */
+   * by the authority compare of the expected main with the pair, then
+   * again by the capture's identity compare.  After the anchor a main on
+   * another device is refused before both, by the exact lens. */
   WylFactArtifactInventoryIdentity wrong = *main;
   wrong.object++;
   assert_restore_inventory_refused (f, lease, pair, stage, &wrong,
@@ -3798,6 +3799,118 @@ test_restore_inventory_refusals (void)
   witness_fixture_clear (&f);
 }
 
+static WylFactArtifactInventoryIdentity
+live_space_stage (WitnessFixture *f)
+{
+  WylFactGraphStage created = WYL_FACT_GRAPH_STAGE_INIT;
+  g_assert_cmpint (wyl_fact_graph_directory_restore_stage_create_exact
+        (&f->graph, witness_restore_uuid, &created), ==, WYRELOG_E_OK);
+  struct stat status;
+  g_assert_cmpint (fstat (created.fd, &status), ==, 0);
+  wyl_fact_graph_stage_clear (&created);
+  return (WylFactArtifactInventoryIdentity) {
+           .domain = (guint64) status.st_dev,
+           .object = (guint64) status.st_ino,
+  };
+}
+
+/* After the anchor a caller identity must be recorded: one already on the
+ * live device is refused rather than passing the lens unchanged, because
+ * nothing later could tell it from a translated one.  A journal identity
+ * cannot be swapped for a live one. */
+static void
+test_remount_inventory_live_space (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-remount-live-space", operation_uuid);
+  WylFactRootWriterLease *lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (f.root, &lease), ==,
+      WYRELOG_E_OK);
+  const WylFactArtifactInventoryIdentity live_stage = live_space_stage (&f);
+  const guint64 device = remount_recorded_device (&f.graph);
+  WylFactArtifactInventoryIdentity stage = remount_recorded (&live_stage,
+          device);
+  WylFactArtifactInventoryIdentity main = remount_recorded (&f.old_main,
+          device);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, device), ==, WYRELOG_E_OK);
+  WylFactGraphProvisionedPair *pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_OK);
+
+  assert_restore_inventory_ok (&f, lease, pair, &stage, &main);
+  assert_restore_inventory_refused (&f, lease, pair, &live_stage, &main,
+      "a live stage beside a recorded main");
+  assert_restore_inventory_refused (&f, lease, pair, &stage, &f.old_main,
+      "a live main beside a recorded stage");
+  assert_restore_inventory_refused (&f, lease, pair, &live_stage,
+      &f.old_main, "a live stage and a live main");
+  assert_restore_inventory_ok (&f, lease, pair, &stage, &main);
+
+  /* Presence is decided on the untranslated main: a main without a pair
+   * is INVALID even when the main is live, and an absent main is not
+   * translated at all. */
+  WylFactGraphRestoreInventory shape = { 0 };
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f.resolver,
+      &f.graph, lease, NULL, witness_restore_uuid, &stage, &f.old_main,
+      &shape), ==, WYRELOG_E_INVALID);
+  g_autofree gchar *parked = g_build_filename (f.root, "parked-main", NULL);
+  g_assert_cmpint (renameat (f.graph.graph_fd, "facts.duckdb", AT_FDCWD,
+      parked), ==, 0);
+  const WylFactArtifactInventoryIdentity absent = { 0 };
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f.resolver,
+      &f.graph, lease, NULL, witness_restore_uuid, &stage, &absent,
+      &shape), ==, WYRELOG_E_OK);
+  g_assert_false (shape.main_present);
+  g_assert_cmpint (renameat (AT_FDCWD, parked, f.graph.graph_fd,
+      "facts.duckdb"), ==, 0);
+  assert_restore_inventory_ok (&f, lease, pair, &stage, &main);
+
+  /* The pre-stage form, with the stage gone. */
+  g_autofree gchar *stage_name = g_strdup_printf ("restore-%s.duckdb",
+          witness_restore_uuid);
+  g_assert_cmpint (unlinkat (f.graph.graph_fd, stage_name, 0), ==, 0);
+  WylFactGraphPreStageInventory pre_stage;
+  WylFactGraphPreStageInventory zero = { 0 };
+  g_test_message ("pre-stage inventory refuses a live main");
+  memset (&pre_stage, 0xA5, sizeof pre_stage);
+  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&f.resolver,
+      &f.graph, lease, pair, &f.old_main, &pre_stage), ==, WYRELOG_E_POLICY);
+  g_assert_cmpmem (&pre_stage, sizeof pre_stage, &zero, sizeof zero);
+  g_assert_cmpint (wyl_fact_graph_directory_pre_stage_inventory (&f.resolver,
+      &f.graph, lease, pair, &main, &pre_stage), ==, WYRELOG_E_OK);
+  g_assert_true (pre_stage.main_present);
+  wyl_fact_graph_provisioned_pair_free (pair);
+  wyl_fact_root_writer_lease_release (lease);
+  witness_fixture_clear (&f);
+
+  /* Control: anchored on its own live device the lens stays inactive, and
+   * live identities are the recorded ones. */
+  WitnessFixture same;
+  witness_fixture_init (&same, "graph-remount-live-space-same",
+      operation_uuid);
+  lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (same.root, &lease),
+      ==, WYRELOG_E_OK);
+  const WylFactArtifactInventoryIdentity same_stage =
+      live_space_stage (&same);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&same.graph,
+      operation_uuid, &same.evidence, same.graph.graph_device), ==,
+      WYRELOG_E_OK);
+  assert_lens_inactive (&same.graph);
+  pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&same.graph, operation_uuid, &same.evidence, &pair), ==,
+      WYRELOG_E_OK);
+  assert_restore_inventory_ok (&same, lease, pair, &same_stage,
+      &same.old_main);
+  wyl_fact_graph_provisioned_pair_free (pair);
+  wyl_fact_root_writer_lease_release (lease);
+  witness_fixture_clear (&same);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3819,6 +3932,9 @@ main (int argc, char **argv)
     test_remount_replacement_and_shape);
   g_test_add_func ("/fact/macos-object-identity/remount/stale-pair",
       test_remount_stale_pair);
+  g_test_add_func (
+    "/fact/macos-object-identity/remount/inventory-live-space",
+    test_remount_inventory_live_space);
   g_test_add_func ("/fact/macos-object-identity/restore-inventory-refusals",
       test_restore_inventory_refusals);
   g_test_add_func ("/fact/macos-object-identity/stability-and-replacement",

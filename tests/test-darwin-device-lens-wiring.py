@@ -31,7 +31,11 @@ restore-stage and restore-rollback sources:
   translation, not a mint.
 - E_LENS_RAW_COMPARE: an ``==`` or ``!=`` between an identity's domain and
   anything but 0 is allowed only in the functions COMPARE_SITES names, each
-  of which compares a live copy that a named translator made.  Two forms
+  of which compares a live copy that a named translator made.  The restore
+  inventory (restore_inventory_capture, with restore_inventory_authority)
+  must translate through lens_to_live_exact, never the loose lens_to_live,
+  and refuse with POLICY whenever an exact call does not return OK: under
+  an active lens that form refuses any domain but the recorded one.  Two forms
   stay allowed everywhere (#1303 R-N2): a journal identity passed whole to
   wyl_fact_artifact_inventory_identity_equal, where both sides are in one
   space, and a ``== 0`` or ``!= 0`` validity check.
@@ -69,7 +73,8 @@ source:
 
 - E_LENS_TRANSLATION: an ``expected_device`` is assigned from lens_to_live,
   or from the fstat the Darwin pair open names; a ``->domain`` or ``.domain``
-  passed as a call argument goes to lens_to_live, is the output of
+  passed as a call argument goes to lens_to_live or lens_to_live_exact (as
+  its value or its output), is the output of
   lens_to_recorded, or is one of DOMAIN_ARGUMENTS.  darwin_replacement_main_
   prove, the only caller of its two passes, compares the live copy it makes
   of the journal's stage, and import_darwin_live_main returns the journal's
@@ -146,6 +151,7 @@ DEFINED = {"__APPLE__"}
 UNDEFINED = {"G_OS_WIN32", "_WIN32", "__linux__"}
 
 LENS_TO_LIVE = "wyl_fact_graph_darwin_lens_to_live"
+LENS_TO_LIVE_EXACT = "wyl_fact_graph_darwin_lens_to_live_exact"
 LENS_TO_RECORDED = "wyl_fact_graph_darwin_lens_to_recorded"
 
 
@@ -371,8 +377,29 @@ def _compare_reader(views, bodies):
         "wyl_fact_graph_directory_restore_stage_reader_open_exact")
 
 
+INVENTORY_EXACT_CALLS = (
+    "if (present && " + LENS_TO_LIVE_EXACT + " (&directory->darwin_lens,"
+    " expected_main->domain, &darwin_live_main.domain) != WYRELOG_E_OK)"
+    " return WYRELOG_E_POLICY;",
+    "if (" + LENS_TO_LIVE_EXACT + " (&directory->darwin_lens,"
+    " expected_stage->domain, &darwin_live_stage.domain) != WYRELOG_E_OK)"
+    " return WYRELOG_E_POLICY;",
+)
+
+
 def _compare_inventory(views, bodies):
-    return _translator(bodies[LOCATOR], LOCATOR, "restore_inventory_capture")
+    """The capture translates through the exact form only, and every exact
+    call refuses with POLICY when it does not return OK."""
+    text = body(bodies[LOCATOR], LOCATOR, "restore_inventory_capture")
+    if calls(text, LENS_TO_LIVE) or not calls(text, LENS_TO_LIVE_EXACT):
+        return False
+    squeezed = flat(text)
+    # Exactly two calls, deliberately: the main, translated only when
+    # present (an absent main stays all-zero for the INVALID check), and
+    # the stage.  Each is pinned whole, source and destination included.
+    if squeezed.count(LENS_TO_LIVE_EXACT + "(") != 2:
+        return False
+    return all(flat(pin) in squeezed for pin in INVENTORY_EXACT_CALLS)
 
 
 def _compare_post_publish(views, bodies):
@@ -634,7 +661,7 @@ def _check_rule4_file(path: str, view: str) -> None:
                                     f" expected_device to {value}")
         for match in DOMAIN_READ.finditer(text):
             callee = _callee(text, match.start())
-            if callee in (None, LENS_TO_LIVE):
+            if callee in (None, LENS_TO_LIVE, LENS_TO_LIVE_EXACT):
                 continue
             operand = re.search(r"&\s*[\w>.-]*$", text[:match.start()])
             if callee == LENS_TO_RECORDED and operand:
@@ -1049,6 +1076,48 @@ BANNED = [
     ("the reader left untranslated", LOCATOR,
      _replace("  darwin_live.domain = wyl_fact_graph_darwin_lens_to_live\n"
               "        (&directory->darwin_lens, darwin_live.domain);\n", ""),
+     "E_LENS_RAW_COMPARE"),
+    ("the inventory translated loosely", LOCATOR,
+     _replace("    if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "        expected_stage->domain, &darwin_live_stage.domain)"
+              " != WYRELOG_E_OK)\n      return WYRELOG_E_POLICY;\n",
+              "    darwin_live_stage.domain ="
+              " wyl_fact_graph_darwin_lens_to_live"
+              "\n          (&directory->darwin_lens,"
+              " darwin_live_stage.domain);\n"),
+     "E_LENS_RAW_COMPARE"),
+    ("the inventory left untranslated", LOCATOR,
+     lambda text: _replace(
+         "  if (present\n"
+         "      && wyl_fact_graph_darwin_lens_to_live_exact"
+         " (&directory->darwin_lens,\n"
+         "      expected_main->domain, &darwin_live_main.domain)"
+         " != WYRELOG_E_OK)\n    return WYRELOG_E_POLICY;\n", "")(
+         _replace("    if (wyl_fact_graph_darwin_lens_to_live_exact"
+                  " (&directory->darwin_lens,\n"
+                  "        expected_stage->domain,"
+                  " &darwin_live_stage.domain)"
+                  " != WYRELOG_E_OK)\n      return WYRELOG_E_POLICY;\n",
+                  "")(text)),
+     "E_LENS_RAW_COMPARE"),
+    ("the main translated only when absent", LOCATOR,
+     _replace("  if (present\n      && wyl_fact_graph_darwin_lens_to",
+              "  if (!present\n      && wyl_fact_graph_darwin_lens_to"),
+     "E_LENS_RAW_COMPARE"),
+    ("the main translated from the stage", LOCATOR,
+     _replace("      expected_main->domain, &darwin_live_main.domain)",
+              "      expected_stage->domain, &darwin_live_main.domain)"),
+     "E_LENS_RAW_COMPARE"),
+    ("the inventory translation result ignored", LOCATOR,
+     _replace("    if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "        expected_stage->domain, &darwin_live_stage.domain)"
+              " != WYRELOG_E_OK)\n      return WYRELOG_E_POLICY;\n",
+              "    (void) wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "        expected_stage->domain,"
+              " &darwin_live_stage.domain);\n"),
      "E_LENS_RAW_COMPARE"),
     ("C2's invariant dropped", JOURNAL,
      _replace("      || darwin_identity_off_recorded_domain (graph, identity)",

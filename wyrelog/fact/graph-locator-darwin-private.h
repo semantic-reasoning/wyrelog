@@ -106,9 +106,19 @@ wyrelog_error_t wyl_fact_graph_darwin_lens_classify
 /* Recorded space to live space: the recorded device becomes the live one;
  * any other value, or a NULL or inactive lens, passes unchanged.  Callers
  * pass only recorded-space values: a recorded value already on the live
- * device would come back looking like the graph's. */
+ * device would come back looking like the graph's.  A caller that cannot
+ * prove its value is recorded uses wyl_fact_graph_darwin_lens_to_live_exact
+ * instead. */
 guint64 wyl_fact_graph_darwin_lens_to_live
   (const WylFactGraphDarwinDeviceLens * lens, guint64 recorded_device);
+/* Recorded space to live space for a value that must be recorded: with an
+ * active lens only the recorded device is accepted, and becomes the live
+ * one; any other value, the live device included, is refused with POLICY
+ * and *OUT_LIVE_DEVICE is zero.  A NULL or inactive lens passes the value
+ * unchanged.  A NULL OUT_LIVE_DEVICE is INVALID.  No I/O. */
+wyrelog_error_t wyl_fact_graph_darwin_lens_to_live_exact
+  (const WylFactGraphDarwinDeviceLens * lens, guint64 recorded_device,
+    guint64 * out_live_device);
 /* Live space to recorded space: the live device becomes the recorded one.
  * A live object on the recorded device is refused with POLICY, because its
  * identity would alias the graph's.  Any other value passes unchanged. */
