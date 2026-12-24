@@ -2656,6 +2656,35 @@ create_restore_journal_for_manifest (BackupFixture *fixture, GBytes *manifest,
       selected_graph_id, operation_uuid, FALSE, NULL);
 }
 
+#ifdef WYL_TEST_HANDLE_SEAMS
+typedef struct
+{
+  guint opened;
+  guint freed;
+} ProviderCounts;
+
+static ProviderCounts
+provider_counts (void)
+{
+  ProviderCounts counts = { 0 };
+  wyl_fact_offline_restore_rollback_provider_counts_for_test (&counts.opened,
+      &counts.freed);
+  return counts;
+}
+
+/* #1633: a rollback frees every transition provider it opened.  The minimum
+ * shows that the run did reach the second open of an admitted orphan, except
+ * for a macOS tenant, whose proof passes open more on their own. */
+static void
+assert_providers_freed (const ProviderCounts *before, guint minimum_opened)
+{
+  const ProviderCounts after = provider_counts ();
+  g_assert_cmpuint (after.opened - before->opened, >=, minimum_opened);
+  g_assert_cmpuint (after.freed - before->freed, ==,
+      after.opened - before->opened);
+}
+#endif
+
 static gboolean
 artifact_identity_is_zero (const WylFactArtifactInventoryIdentity *identity)
 {
@@ -6866,9 +6895,15 @@ test_tenant_rollback_unbound_orphan (void)
   GStatBuf orphan = { 0 };
   g_assert_cmpint (g_stat (zeta, &orphan), ==, 0);
   g_auto (WylFactOfflineRestoreJournal) committed = { 0 };
+#ifdef WYL_TEST_HANDLE_SEAMS
+  ProviderCounts providers = provider_counts ();
+#endif
   g_assert_cmpint (wyl_fact_offline_restore_tenant_rollback_run
         (f.fixture.policy, f.fixture.root, f.fixture.runtime,
       session_operation, 2, 0, &committed), ==, WYRELOG_E_OK);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  assert_providers_freed (&providers, 3);
+#endif
   g_assert_false (g_file_test (alpha, G_FILE_TEST_EXISTS));
   assert_orphan_retired (&committed, 1, zeta, &orphan);
   g_assert_cmpint (wyl_fact_offline_restore_rollback_release_run
@@ -6982,9 +7017,15 @@ test_graph_rollback_unbound_orphan (void)
   g_assert_true (artifact_identity_is_zero
         (&((WylFactOfflineRestoreJournalGraph *)
       g_ptr_array_index (before.graphs, 0))->staged_main_identity));
+#ifdef WYL_TEST_HANDLE_SEAMS
+  ProviderCounts providers = provider_counts ();
+#endif
   g_assert_cmpint (wyl_fact_offline_restore_graph_rollback_run
         (f.fixture.policy, f.fixture.root, f.fixture.runtime,
       session_operation, 1, 0, &committed), ==, WYRELOG_E_OK);
+#ifdef WYL_TEST_HANDLE_SEAMS
+  assert_providers_freed (&providers, 2);
+#endif
   assert_orphan_retired (&committed, 0, stage, &orphan);
   g_assert_cmpuint (committed.revision, ==, 4);
   g_assert_cmpint (g_stat (main_path, &main_after), ==, 0);
@@ -17887,6 +17928,27 @@ windows_swap_stage_after_open (HANDLE directory_handle, const gchar *name,
   g_assert_true (g_file_set_contents (swap->stage_path, "foreign", -1, NULL));
 }
 
+/* Whether no handle that can list the directory is open.  Opening it with no
+ * sharing collides with one, including a handle a provider left behind.  A
+ * scanner may hold it briefly, so a collision is retried for a second. */
+static gboolean
+windows_directory_unheld (const gchar *path)
+{
+  g_autofree gunichar2 *wide = g_utf8_to_utf16 (path, -1, NULL, NULL, NULL);
+  g_assert_nonnull (wide);
+  for (guint attempt = 0; attempt < 20; attempt++) {
+    HANDLE handle = CreateFileW ((LPCWSTR) wide, FILE_LIST_DIRECTORY, 0, NULL,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle != INVALID_HANDLE_VALUE) {
+      g_assert_true (CloseHandle (handle));
+      return TRUE;
+    }
+    g_assert_cmpuint (GetLastError (), ==, ERROR_SHARING_VIOLATION);
+    g_usleep (50 * 1000);
+  }
+  return FALSE;
+}
+
 #ifdef WYL_TEST_HANDLE_SEAMS
 static wyrelog_error_t
 windows_rollback_crash_before_complete
@@ -18003,10 +18065,22 @@ test_graph_rollback_windows (gconstpointer data)
 #endif
   }
 
+  g_autofree gchar *graph_path = g_path_get_dirname (stage_path);
+  if (admitted)
+    g_assert_true (windows_directory_unheld (graph_path));
+#ifdef WYL_TEST_HANDLE_SEAMS
+  ProviderCounts providers = provider_counts ();
+#endif
   WylFactOfflineRestoreJournal committed = { 0 };
   wyrelog_error_t rc = wyl_fact_offline_restore_graph_rollback_run
         (fixture.policy, fixture.root, fixture.runtime, operation, revision,
           0, &committed);
+  if (admitted) {
+    g_assert_true (windows_directory_unheld (graph_path));
+#ifdef WYL_TEST_HANDLE_SEAMS
+    assert_providers_freed (&providers, 2);
+#endif
+  }
   wyl_fact_artifact_transition_windows_set_test_post_open_hook (NULL, NULL);
 #ifdef WYL_TEST_HANDLE_SEAMS
   wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test (NULL, NULL);
