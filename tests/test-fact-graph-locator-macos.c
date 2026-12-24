@@ -3661,6 +3661,143 @@ test_remount_stale_pair (void)
   witness_fixture_clear (&f);
 }
 
+/* A refused restore inventory must leave no partial result. */
+static void
+assert_restore_inventory_refused (WitnessFixture *f,
+    WylFactRootWriterLease *lease, WylFactGraphProvisionedPair *pair,
+    const WylFactArtifactInventoryIdentity *stage,
+    const WylFactArtifactInventoryIdentity *main, const gchar *what)
+{
+  g_test_message ("restore inventory refuses %s", what);
+  WylFactGraphRestoreInventory inventory;
+  WylFactGraphRestoreInventory zero = { 0 };
+  memset (&inventory, 0xA5, sizeof inventory);
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f->resolver,
+      &f->graph, lease, pair, witness_restore_uuid, stage, main,
+      &inventory), ==, WYRELOG_E_POLICY);
+  g_assert_cmpmem (&inventory, sizeof inventory, &zero, sizeof zero);
+}
+
+static void
+assert_restore_inventory_ok (WitnessFixture *f,
+    WylFactRootWriterLease *lease, WylFactGraphProvisionedPair *pair,
+    const WylFactArtifactInventoryIdentity *stage,
+    const WylFactArtifactInventoryIdentity *main)
+{
+  WylFactGraphRestoreInventory inventory = { 0 };
+  g_assert_cmpint (wyl_fact_graph_directory_restore_inventory (&f->resolver,
+      &f->graph, lease, pair, witness_restore_uuid, stage, main,
+      &inventory), ==, WYRELOG_E_OK);
+  g_assert_true (inventory.main_present);
+  g_assert_true (wyl_fact_artifact_inventory_identity_equal
+        (&inventory.stage_identity, stage));
+  g_assert_true (wyl_fact_artifact_inventory_identity_equal
+        (&inventory.main_identity, main));
+}
+
+/* The Darwin restore inventory over an evidence pair, in the identity space
+ * the caller passes: live when unanchored, recorded after the anchor. */
+static void
+restore_inventory_refusals_run (WitnessFixture *f,
+    WylFactRootWriterLease *lease,
+    const WylFactArtifactInventoryIdentity *stage,
+    const WylFactArtifactInventoryIdentity *main)
+{
+  WylFactGraphProvisionedPair *pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f->graph, operation_uuid, &f->evidence, &pair), ==, WYRELOG_E_OK);
+  assert_restore_inventory_ok (f, lease, pair, stage, main);
+
+  /* (a) A main the pair does not hold, by file ID or by device: refused
+   * first by the authority compare of the expected main with the pair,
+   * then again by the capture's identity compare. */
+  WylFactArtifactInventoryIdentity wrong = *main;
+  wrong.object++;
+  assert_restore_inventory_refused (f, lease, pair, stage, &wrong,
+      "a main with another file ID");
+  wrong = *main;
+  wrong.domain ^= G_GUINT64_CONSTANT (0x00a50000);
+  assert_restore_inventory_refused (f, lease, pair, stage, &wrong,
+      "a main on another device");
+
+  /* (a') A stage other than the one at the operation-derived name: refused
+   * by the capture's identity compare alone. */
+  wrong = *stage;
+  wrong.object++;
+  assert_restore_inventory_refused (f, lease, pair, &wrong, main,
+      "a stage with another file ID");
+  wrong = *stage;
+  wrong.domain ^= G_GUINT64_CONSTANT (0x00a50000);
+  assert_restore_inventory_refused (f, lease, pair, &wrong, main,
+      "a stage on another device");
+
+  /* (b) An entry outside the fixed slots: refused by the capture's
+   * enumeration. */
+  witness_create_extra_file (f, "foreign", 0600);
+  assert_restore_inventory_refused (f, lease, pair, stage, main,
+      "an extra entry");
+  g_assert_cmpint (unlinkat (f->graph.graph_fd, "foreign", 0), ==, 0);
+  /* (b'') A WAL beside the main is a name outside the slots too. */
+  witness_create_extra_file (f, "facts.duckdb.wal", 0600);
+  assert_restore_inventory_refused (f, lease, pair, stage, main,
+      "facts.duckdb.wal");
+  g_assert_cmpint (unlinkat (f->graph.graph_fd, "facts.duckdb.wal", 0), ==,
+      0);
+
+  /* (b') A second link to the main, made outside the graph directory so no
+   * extra name is enumerated: refused first by pair revalidation, then
+   * again by the capture's link count check. */
+  g_autofree gchar *main_link = g_build_filename (f->root, "main-link", NULL);
+  g_assert_cmpint (linkat (f->graph.graph_fd, "facts.duckdb", AT_FDCWD,
+      main_link, 0), ==, 0);
+  assert_restore_inventory_refused (f, lease, pair, stage, main,
+      "a second link to the main");
+  g_assert_cmpint (unlink (main_link), ==, 0);
+
+  assert_restore_inventory_ok (f, lease, pair, stage, main);
+  wyl_fact_graph_provisioned_pair_free (pair);
+}
+
+/* The Darwin refusals of the restore inventory over an evidence pair, on
+ * the same device and after a remount anchor.  A pair opened before the
+ * anchor is remount/stale-pair. */
+static void
+test_restore_inventory_refusals (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-restore-inventory-refusals",
+      operation_uuid);
+  WylFactRootWriterLease *lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (f.root, &lease), ==,
+      WYRELOG_E_OK);
+  WylFactGraphStage created = WYL_FACT_GRAPH_STAGE_INIT;
+  g_assert_cmpint (wyl_fact_graph_directory_restore_stage_create_exact
+        (&f.graph, witness_restore_uuid, &created), ==, WYRELOG_E_OK);
+  struct stat status;
+  g_assert_cmpint (fstat (created.fd, &status), ==, 0);
+  wyl_fact_graph_stage_clear (&created);
+  const WylFactArtifactInventoryIdentity live_stage = {
+    .domain = (guint64) status.st_dev, .object = (guint64) status.st_ino,
+  };
+
+  g_test_message ("unanchored, live identities");
+  restore_inventory_refusals_run (&f, lease, &live_stage, &f.old_main);
+
+  g_test_message ("anchored, recorded identities");
+  const guint64 device = remount_recorded_device (&f.graph);
+  WylFactArtifactInventoryIdentity stage = remount_recorded (&live_stage,
+          device);
+  WylFactArtifactInventoryIdentity main = remount_recorded (&f.old_main,
+          device);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, device), ==, WYRELOG_E_OK);
+  restore_inventory_refusals_run (&f, lease, &stage, &main);
+
+  wyl_fact_root_writer_lease_release (lease);
+  witness_fixture_clear (&f);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3682,6 +3819,8 @@ main (int argc, char **argv)
     test_remount_replacement_and_shape);
   g_test_add_func ("/fact/macos-object-identity/remount/stale-pair",
       test_remount_stale_pair);
+  g_test_add_func ("/fact/macos-object-identity/restore-inventory-refusals",
+      test_restore_inventory_refusals);
   g_test_add_func ("/fact/macos-object-identity/stability-and-replacement",
       test_descriptor_stability_and_replacement);
   g_test_add_func ("/fact/macos-object-identity/direct-final-contract",

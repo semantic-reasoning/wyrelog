@@ -1339,7 +1339,10 @@ test_restore_inventory_pair (void)
 #ifdef __APPLE__
   /* On macOS the name-only exact pair open refuses; restore inventory binds
    * a pair opened with ADR 0006 evidence instead.  Pin that refusal before
-   * reporting SKIP. */
+   * reporting SKIP.  restore-inventory-refusals covers a wrong main or
+   * stage, an extra entry, a WAL and a second main link, unanchored and
+   * anchored; retire-stage covers the accepted pair.  The
+   * platform-independent argument checks run on Linux and Windows only. */
   WylFactGraphProvisionedPair *refused = NULL;
   g_assert_cmpint (wyl_fact_graph_directory_open_provisioned_pair_exact
         (&fixture.directory, "01900000-0000-7000-8000-000000000001",
@@ -1347,8 +1350,9 @@ test_restore_inventory_pair (void)
   g_assert_null (refused);
   copy_fixture_clear (&fixture);
   g_test_skip ("the macOS restore inventory over an evidence pair is "
-      "covered by fact-artifact-transition-posix-lens and "
-      "fact-graph-locator-macos");
+      "covered by fact-graph-locator-macos (restore-inventory-refusals, "
+      "remount/inventory-and-reader, remount/stale-pair) and "
+      "fact-artifact-transition-posix-lens (retire-stage)");
   return;
 #endif
   WylFactGraphStage stage = WYL_FACT_GRAPH_STAGE_INIT;
