@@ -997,6 +997,7 @@
 /fact-offline-backup-source/windows/rollback-crash-before-complete
 /fact-offline-backup-source/windows/rollback-missing-evidence
 /fact-offline-backup-source/windows/rollback-orphan
+/fact-offline-backup-source/windows/rollback-orphan-admitted
 /fact-offline-backup-source/windows/rollback-stage-substituted
 /fact-offline-backup-source/windows/rollback-staged
 /fact-offline-backup-source/windows/rollback-unbound
