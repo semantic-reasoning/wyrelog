@@ -4294,10 +4294,11 @@ import of `prepare` compares the journal's main with a backup source that
 knows no journal, so there too the recorded main becomes a live copy
 (`import_darwin_live_main`).
 
-The restore inventory, and its pre-stage form, translate through the exact
-form. Under an active lens a caller identity in any space but R, live
-included, is refused with `WYRELOG_E_POLICY` before the directory is read,
-and the result stays zeroed.
+The restore inventory and its pre-stage form, the stage reader, the restore
+witness, the replacement main proof and the post-publish inventory translate
+through the exact form. Under an active lens a caller identity in any space
+but R, live included, is refused with `WYRELOG_E_POLICY` on entry, and the
+inventory's result stays zeroed.
 
 Identities that the journal will bind, or that the transition model compares
 with journal values, go the other way and are minted in recorded space: the
@@ -4322,11 +4323,11 @@ One lens translates one device, so all identities of a graph in a journal must
 share it. `wyl_fact_offline_restore_journal_graph_recorded_domain` reads that
 device and refuses a graph with two. On macOS the journal refuses to bind or
 admit a stage whose device is zero or differs from the recorded main's. The
-journal is the first defence. The restore inventory is a second: an identity
+journal is the first defence. Those locator entries are a second: an identity
 already on N is refused there with `WYRELOG_E_POLICY` and no journal write,
 rather than comparing equal. `tests/test-darwin-device-lens-wiring.py` checks
-that those refusals stay, that the restore inventory translates through the
-exact form, that the sources it reads neither mint nor compare a raw device
+that those refusals stay, that the locator entries above translate through
+the exact form, that the sources it reads neither mint nor compare a raw device
 outside the lens and that no lens is built by hand.
 
 A graph that records no main is not anchored. Its rollback and its validation

@@ -32,11 +32,12 @@ restore-stage and restore-rollback sources:
 - E_LENS_RAW_COMPARE: an ``==`` or ``!=`` between an identity's domain and
   anything but 0 is allowed only in the functions COMPARE_SITES names, each
   of which compares a live copy that a named translator made.  The restore
-  inventory (restore_inventory_capture, with restore_inventory_authority)
-  must translate through lens_to_live_exact, never the loose lens_to_live,
-  and refuse with POLICY whenever an exact call does not return OK: under
-  an active lens that form refuses any domain but the recorded one.  Two forms
-  stay allowed everywhere (#1303 R-N2): a journal identity passed whole to
+  inventory (restore_inventory_capture, with restore_inventory_authority),
+  the stage reader and the post-publish inventory must translate through
+  lens_to_live_exact, never the loose lens_to_live, and refuse with POLICY
+  whenever an exact call does not return OK: under an active lens that form
+  refuses any domain but the recorded one.  Two forms stay allowed
+  everywhere (#1303 R-N2): a journal identity passed whole to
   wyl_fact_artifact_inventory_identity_equal, where both sides are in one
   space, and a ``== 0`` or ``!= 0`` validity check.
 
@@ -72,9 +73,11 @@ Rule 4, the entry translations of journal values, on every wyrelog/fact
 source:
 
 - E_LENS_TRANSLATION: an ``expected_device`` is assigned from lens_to_live,
-  or from the fstat the Darwin pair open names; a ``->domain`` or ``.domain``
-  passed as a call argument goes to lens_to_live or lens_to_live_exact (as
-  its value or its output), is the output of
+  from the fstat the Darwin pair open names, or, in the restore witness,
+  from the output of a checked lens_to_live_exact (WITNESS_LIVE); the
+  replacement main proof translates through a checked exact call too; a
+  ``->domain`` or ``.domain`` passed as a call argument goes to lens_to_live
+  or lens_to_live_exact (as its value or its output), is the output of
   lens_to_recorded, or is one of DOMAIN_ARGUMENTS.  darwin_replacement_main_
   prove, the only caller of its two passes, compares the live copy it makes
   of the journal's stage, and import_darwin_live_main returns the journal's
@@ -300,8 +303,19 @@ def _value(text: str, start: int) -> str:
     return text[start:]
 
 
+def _exact_checked(text: str) -> bool:
+    """TEXT translates through lens_to_live_exact only, and every exact call
+    is checked against WYRELOG_E_OK."""
+    if calls(text, LENS_TO_LIVE) or not calls(text, LENS_TO_LIVE_EXACT):
+        return False
+    squeezed = flat(text)
+    checked = len(re.findall(re.escape(LENS_TO_LIVE_EXACT)
+                             + r"\([^()]*\)!=WYRELOG_E_OK", squeezed))
+    return checked == squeezed.count(LENS_TO_LIVE_EXACT + "(")
+
+
 def _translator(bodies, path, name):
-    return calls(body(bodies, path, name), LENS_TO_LIVE)
+    return _exact_checked(body(bodies, path, name))
 
 
 def _mint_container(views, bodies):
@@ -602,8 +616,14 @@ DOMAIN_ARGUMENTS = {
 NOT_CALLS = {"if", "while", "for", "switch", "return", "sizeof"}
 REPLACEMENT_LIVE = (
     "WylFactArtifactInventoryIdentitylive_main=*staged_main;"
-    "live_main.domain=" + LENS_TO_LIVE + "(&directory->darwin_lens,"
-    "live_main.domain);staged_main=&live_main;")
+    "if(" + LENS_TO_LIVE_EXACT + "(&directory->darwin_lens,"
+    "staged_main->domain,&live_main.domain)!=WYRELOG_E_OK)"
+    "returnWYRELOG_E_POLICY;staged_main=&live_main;")
+WITNESS_OPEN = "wyl_fact_graph_provisioned_restore_witness_open_with_evidence"
+WITNESS_LIVE = (
+    "if(rc==WYRELOG_E_OK&&" + LENS_TO_LIVE_EXACT + "(&directory->darwin_lens,"
+    "expected_old_main->domain,&old_live_device)!=WYRELOG_E_OK)"
+    "rc=WYRELOG_E_POLICY;")
 IMPORT_LIVE = (
     "if(rc==WYRELOG_E_OK){*out_main=graph->expected_main_identity;"
     "out_main->domain=" + LENS_TO_LIVE + "(&directory.darwin_lens,"
@@ -654,6 +674,14 @@ def _check_rule4_file(path: str, view: str) -> None:
     for name, text in functions(view).items():
         for match in EXPECTED_DEVICE.finditer(text):
             value = flat(_value(text, match.end()))
+            if (path, name) == (LOCATOR, WITNESS_OPEN):
+                # The witness admits its old main through the exact form.
+                if (value != "old_live_device"
+                        or WITNESS_LIVE not in flat(text)):
+                    raise ContractError(f"{code}: {path}: {name} must set"
+                                        " expected_device from a checked"
+                                        " lens_to_live_exact")
+                continue
             if (not value.startswith(LENS_TO_LIVE + "(")
                     and (path, name, value) !=
                     (LOCATOR, PAIR_OPEN, "held.st_dev")):
@@ -1074,9 +1102,58 @@ BANNED = [
      _replace("\n      || (lens != NULL && lens->active))))", "))))"),
      "E_LENS_RAW_COMPARE"),
     ("the reader left untranslated", LOCATOR,
-     _replace("  darwin_live.domain = wyl_fact_graph_darwin_lens_to_live\n"
-              "        (&directory->darwin_lens, darwin_live.domain);\n", ""),
+     _replace("  if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      expected_identity->domain, &darwin_live.domain)"
+              " != WYRELOG_E_OK)\n    return WYRELOG_E_POLICY;\n", ""),
      "E_LENS_RAW_COMPARE"),
+    ("the reader translated loosely", LOCATOR,
+     _replace("  if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      expected_identity->domain, &darwin_live.domain)"
+              " != WYRELOG_E_OK)\n    return WYRELOG_E_POLICY;\n",
+              "  darwin_live.domain = wyl_fact_graph_darwin_lens_to_live\n"
+              "        (&directory->darwin_lens, darwin_live.domain);\n"),
+     "E_LENS_RAW_COMPARE"),
+    ("the reader translation result ignored", LOCATOR,
+     _replace("  if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      expected_identity->domain, &darwin_live.domain)"
+              " != WYRELOG_E_OK)\n    return WYRELOG_E_POLICY;\n",
+              "  (void) wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      expected_identity->domain, &darwin_live.domain);\n"),
+     "E_LENS_RAW_COMPARE"),
+    ("the post-publish old main translated loosely", LOCATOR,
+     _replace("  if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      old_identity->domain, &live_old.domain)"
+              " != WYRELOG_E_OK\n      || ",
+              "  live_old.domain = wyl_fact_graph_darwin_lens_to_live\n"
+              "        (&directory->darwin_lens, live_old.domain);\n"
+              "  if ("),
+     "E_LENS_RAW_COMPARE"),
+    ("the post-publish new main result ignored", LOCATOR,
+     _replace("      || wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      new_identity->domain, &live_new.domain)"
+              " != WYRELOG_E_OK)\n",
+              "      || (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      new_identity->domain, &live_new.domain), FALSE))\n"),
+     "E_LENS_RAW_COMPARE"),
+    ("the witness translated loosely", LOCATOR,
+     _replace("  witness->expected_device = old_live_device;",
+              "  witness->expected_device = wyl_fact_graph_darwin_lens_to_live"
+              "\n        (&directory->darwin_lens,"
+              " expected_old_main->domain);"),
+     "E_LENS_TRANSLATION"),
+    ("the witness translation result ignored", LOCATOR,
+     _replace("      expected_old_main->domain, &old_live_device)"
+              " != WYRELOG_E_OK)\n    rc = WYRELOG_E_POLICY;",
+              "      expected_old_main->domain, &old_live_device)"
+              " != WYRELOG_E_OK)\n    (void) 0;"),
+     "E_LENS_TRANSLATION"),
     ("the inventory translated loosely", LOCATOR,
      _replace("    if (wyl_fact_graph_darwin_lens_to_live_exact"
               " (&directory->darwin_lens,\n"
@@ -1163,8 +1240,18 @@ BANNED = [
                  text)),
      "E_LENS_TRANSLATION"),
     ("the replacement main left recorded", LOCATOR,
-     _replace("  live_main.domain = wyl_fact_graph_darwin_lens_to_live\n"
-              "        (&directory->darwin_lens, live_main.domain);\n", ""),
+     _replace("  if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      staged_main->domain, &live_main.domain)"
+              " != WYRELOG_E_OK)\n    return WYRELOG_E_POLICY;\n", ""),
+     "E_LENS_TRANSLATION"),
+    ("the replacement main translated loosely", LOCATOR,
+     _replace("  if (wyl_fact_graph_darwin_lens_to_live_exact"
+              " (&directory->darwin_lens,\n"
+              "      staged_main->domain, &live_main.domain)"
+              " != WYRELOG_E_OK)\n    return WYRELOG_E_POLICY;\n",
+              "  live_main.domain = wyl_fact_graph_darwin_lens_to_live\n"
+              "        (&directory->darwin_lens, live_main.domain);\n"),
      "E_LENS_TRANSLATION"),
     ("the replacement's live copy unused", LOCATOR,
      _replace("  staged_main = &live_main;\n", ""), "E_LENS_TRANSLATION"),

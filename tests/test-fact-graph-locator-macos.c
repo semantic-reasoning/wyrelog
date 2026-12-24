@@ -3911,6 +3911,61 @@ test_remount_inventory_live_space (void)
   witness_fixture_clear (&same);
 }
 
+/* After the anchor every locator entry that takes a journal identity
+ * refuses one already on the live device: the stage reader, the restore
+ * witness, the replacement main proof and the post-publish shape. */
+static void
+test_remount_consumers_live_space (void)
+{
+  WitnessFixture w;
+  witness_fixture_init (&w, "graph-remount-consumers-live", operation_uuid);
+  const WylFactArtifactInventoryIdentity live_stage = live_space_stage (&w);
+  const guint64 device = remount_recorded_device (&w.graph);
+  WylFactArtifactInventoryIdentity stage = remount_recorded (&live_stage,
+          device);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&w.graph,
+      operation_uuid, &w.evidence, device), ==, WYRELOG_E_OK);
+  g_assert_cmpint (remount_reader_open (&w.graph, &stage), ==, WYRELOG_E_OK);
+  g_test_message ("the stage reader refuses a live stage");
+  g_assert_cmpint (remount_reader_open (&w.graph, &live_stage), ==,
+      WYRELOG_E_POLICY);
+  g_test_message ("the restore witness refuses a live old main");
+  assert_witness_open_refused (&w, &w.evidence, &w.old_main,
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN, WYRELOG_E_POLICY);
+  witness_fixture_clear (&w);
+
+  ShapeFixture s;
+  shape_fixture_init (&s);
+  ReplacementFixture *f = &s.fixture;
+  const guint64 recorded = remount_recorded_device (&f->graph);
+  WylFactArtifactInventoryIdentity old_main = remount_recorded (&f->old_main,
+          recorded);
+  WylFactArtifactInventoryIdentity staged = remount_recorded (&f->staged,
+          recorded);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f->graph,
+      operation_uuid, &f->old_evidence, recorded), ==, WYRELOG_E_OK);
+  WylFactGraphDarwinOperationEvidence captured = { 0 };
+  g_test_message ("the replacement main proof refuses a live stage");
+  g_assert_cmpint (wyl_fact_graph_directory_capture_darwin_replacement_evidence
+        (&f->graph, replacement_uuid, &f->staged, f->logical_bytes,
+      f->checksum, &captured), ==, WYRELOG_E_POLICY);
+  g_assert_cmpint (wyl_fact_graph_directory_capture_darwin_replacement_evidence
+        (&f->graph, replacement_uuid, &staged, f->logical_bytes, f->checksum,
+      &captured), ==, WYRELOG_E_OK);
+  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+      replacement_uuid, &old_main, &staged, f->logical_bytes), ==,
+      WYRELOG_E_OK);
+  g_test_message ("the post-publish shape refuses a live old main");
+  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+      replacement_uuid, &f->old_main, &staged, f->logical_bytes), ==,
+      WYRELOG_E_POLICY);
+  g_test_message ("the post-publish shape refuses a live new main");
+  g_assert_cmpint (shape_open_with (&s, s.lease, &f->old_evidence,
+      replacement_uuid, &old_main, &f->staged, f->logical_bytes), ==,
+      WYRELOG_E_POLICY);
+  shape_fixture_clear (&s);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3935,6 +3990,9 @@ main (int argc, char **argv)
   g_test_add_func (
     "/fact/macos-object-identity/remount/inventory-live-space",
     test_remount_inventory_live_space);
+  g_test_add_func (
+    "/fact/macos-object-identity/remount/consumers-live-space",
+    test_remount_consumers_live_space);
   g_test_add_func ("/fact/macos-object-identity/restore-inventory-refusals",
       test_restore_inventory_refusals);
   g_test_add_func ("/fact/macos-object-identity/stability-and-replacement",
