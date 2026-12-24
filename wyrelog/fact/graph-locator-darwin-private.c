@@ -264,6 +264,21 @@ wyl_fact_graph_darwin_lens_to_live (const WylFactGraphDarwinDeviceLens *lens,
 }
 
 wyrelog_error_t
+wyl_fact_graph_darwin_lens_to_live_exact (
+  const WylFactGraphDarwinDeviceLens *lens, guint64 recorded_device,
+  guint64 *out_live_device)
+{
+  if (out_live_device == NULL)
+    return WYRELOG_E_INVALID;
+  *out_live_device = 0;
+  if (lens != NULL && lens->active && recorded_device != lens->recorded)
+    return WYRELOG_E_POLICY;
+  *out_live_device = wyl_fact_graph_darwin_lens_to_live (lens,
+          recorded_device);
+  return WYRELOG_E_OK;
+}
+
+wyrelog_error_t
 wyl_fact_graph_darwin_lens_to_recorded (
   const WylFactGraphDarwinDeviceLens *lens, guint64 live_device,
   guint64 *out_recorded_device)

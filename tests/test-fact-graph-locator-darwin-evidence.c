@@ -383,6 +383,50 @@ test_lens_rebase_maps_devices (void)
       live_device, NULL), ==, WYRELOG_E_INVALID);
 }
 
+/* The fallible form admits only R under an active lens; a NULL or
+ * inactive lens passes every value. */
+static void
+test_lens_to_live_exact (void)
+{
+  WylFactGraphDarwinOperationEvidence evidence = valid_evidence ();
+  WylFactGraphDarwinAnchorObservation observation =
+      valid_anchor_observation (live_device);
+  WylFactGraphDarwinDeviceLens lens = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&observation,
+      &evidence, recorded_device, &lens), ==, WYRELOG_E_OK);
+  g_assert_true (lens.active);
+  guint64 out = 0;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (&lens,
+      recorded_device, &out), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (out, ==, live_device);
+  const guint64 refused[] = { live_device, 7, 0 };
+  for (gsize i = 0; i < G_N_ELEMENTS (refused); i++) {
+    out = 0xa5;
+    g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (&lens,
+        refused[i], &out), ==, WYRELOG_E_POLICY);
+    g_assert_cmpuint (out, ==, 0);
+  }
+
+  WylFactGraphDarwinDeviceLens inactive = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&observation,
+      &evidence, live_device, &inactive), ==, WYRELOG_E_OK);
+  g_assert_false (inactive.active);
+  const guint64 passed[] = { live_device, 7 };
+  for (gsize i = 0; i < G_N_ELEMENTS (passed); i++) {
+    out = 0xa5;
+    g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (&inactive,
+        passed[i], &out), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (out, ==, passed[i]);
+    out = 0xa5;
+    g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (NULL,
+        passed[i], &out), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (out, ==, passed[i]);
+  }
+
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (&lens,
+      recorded_device, NULL), ==, WYRELOG_E_INVALID);
+}
+
 static void
 test_lens_refusals (void)
 {
@@ -469,5 +513,7 @@ main (int argc, char **argv)
       test_lens_rebase_maps_devices);
   g_test_add_func ("/fact/darwin-evidence/lens-refusals",
       test_lens_refusals);
+  g_test_add_func ("/fact/darwin-evidence/lens-to-live-exact",
+      test_lens_to_live_exact);
   return wyl_test_normalize_exit_status (g_test_run ());
 }

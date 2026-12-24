@@ -1303,28 +1303,34 @@ restore_inventory_capture
       || expected_stage->object == 0))
       || !restore_inventory_identity_valid (expected_main))
     return WYRELOG_E_INVALID;
+  gboolean present = expected_main->domain != 0 || expected_main->object != 0;
+  if (present != (pair != NULL))
+    return WYRELOG_E_INVALID;
 #ifdef __APPLE__
   /* #1303: every compare below reads live copies; the result reports the
-   * recorded inputs. */
+   * recorded inputs.  Under an active lens a caller domain other than the
+   * recorded device, the live one included, is refused here: it would pass
+   * a loose translation unchanged and compare equal.  An absent main stays
+   * all-zero. */
   const WylFactArtifactInventoryIdentity *darwin_recorded_stage =
       expected_stage;
   const WylFactArtifactInventoryIdentity *darwin_recorded_main =
       expected_main;
   WylFactArtifactInventoryIdentity darwin_live_stage = { 0 };
   WylFactArtifactInventoryIdentity darwin_live_main = *expected_main;
-  darwin_live_main.domain = wyl_fact_graph_darwin_lens_to_live
-        (&directory->darwin_lens, darwin_live_main.domain);
+  if (present
+      && wyl_fact_graph_darwin_lens_to_live_exact (&directory->darwin_lens,
+      expected_main->domain, &darwin_live_main.domain) != WYRELOG_E_OK)
+    return WYRELOG_E_POLICY;
   expected_main = &darwin_live_main;
   if (!pre_stage) {
     darwin_live_stage = *expected_stage;
-    darwin_live_stage.domain = wyl_fact_graph_darwin_lens_to_live
-          (&directory->darwin_lens, darwin_live_stage.domain);
+    if (wyl_fact_graph_darwin_lens_to_live_exact (&directory->darwin_lens,
+        expected_stage->domain, &darwin_live_stage.domain) != WYRELOG_E_OK)
+      return WYRELOG_E_POLICY;
     expected_stage = &darwin_live_stage;
   }
 #endif
-  gboolean present = expected_main->domain != 0 || expected_main->object != 0;
-  if (present != (pair != NULL))
-    return WYRELOG_E_INVALID;
   WylFactArtifactTransitionNames names = { 0 };
   wyrelog_error_t rc = pre_stage ? WYRELOG_E_OK
       : wyl_fact_artifact_transition_names_derive (operation_uuid, &names);
