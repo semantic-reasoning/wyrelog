@@ -34,7 +34,7 @@
 #include <unistd.h>
 #endif
 
-#if defined (WYL_ENABLE_FAULT_INJECTION) && !defined (G_OS_WIN32)
+#ifdef WYL_ENABLE_FAULT_INJECTION
 static guint wyctl_token_file_faults_armed;
 static guint wyctl_token_file_faults_skip;
 static gint wyctl_token_file_faults_suspended;
@@ -48,8 +48,10 @@ static const struct
   { "write", WYCTL_TOKEN_FILE_FAULT_WRITE },
   { "file-sync", WYCTL_TOKEN_FILE_FAULT_FILE_SYNC },
   { "file-close", WYCTL_TOKEN_FILE_FAULT_FILE_CLOSE },
+#ifndef G_OS_WIN32
   { "dir-sync", WYCTL_TOKEN_FILE_FAULT_DIR_SYNC },
   { "dir-close", WYCTL_TOKEN_FILE_FAULT_DIR_CLOSE },
+#endif
   { "cleanup-unlink", WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK },
   { "cleanup-enoent", WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT },
   { "rename", WYCTL_TOKEN_FILE_FAULT_RENAME },
@@ -120,6 +122,100 @@ wyctl_token_file_fault_take (guint bit)
   return (g_atomic_int_and (&wyctl_token_file_faults_armed, ~bit) & bit) != 0;
 }
 
+#define WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE() \
+  wyctl_token_file_fault_begin_write ()
+
+#ifdef G_OS_WIN32
+static BOOL
+wyctl_token_file_fault_write_file (HANDLE h, const void *buf, DWORD count,
+    DWORD *written)
+{
+  if (wyctl_token_file_fault_take (WYCTL_TOKEN_FILE_FAULT_WRITE)) {
+    *written = 0;
+    SetLastError (ERROR_WRITE_FAULT);
+    return FALSE;
+  }
+  return WriteFile (h, buf, count, written, NULL);
+}
+
+static BOOL
+wyctl_token_file_fault_flush_file (HANDLE h)
+{
+  if (wyctl_token_file_fault_take (WYCTL_TOKEN_FILE_FAULT_FILE_SYNC)) {
+    SetLastError (ERROR_WRITE_FAULT);
+    return FALSE;
+  }
+  return FlushFileBuffers (h);
+}
+
+static BOOL
+wyctl_token_file_fault_close_file (HANDLE h)
+{
+  BOOL result = CloseHandle (h);
+  if (wyctl_token_file_fault_take (WYCTL_TOKEN_FILE_FAULT_FILE_CLOSE)) {
+    SetLastError (ERROR_WRITE_FAULT);
+    return FALSE;
+  }
+  return result;
+}
+
+static BOOL
+wyctl_token_file_fault_move_file (const wchar_t *from, const wchar_t *to,
+    DWORD flags)
+{
+  if (wyctl_token_file_fault_take (WYCTL_TOKEN_FILE_FAULT_RENAME)) {
+    SetLastError (ERROR_ACCESS_DENIED);
+    return FALSE;
+  }
+  return MoveFileExW (from, to, flags);
+}
+
+/* A delete by handle looks no name up, so it cannot find the name gone:
+ * CLEANUP_ENOENT is not looked at here and stays armed. */
+static BOOL
+wyctl_token_file_fault_dispose_file (HANDLE h,
+    FILE_DISPOSITION_INFO *disposition)
+{
+  if (wyctl_token_file_fault_take (WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK)) {
+    SetLastError (ERROR_ACCESS_DENIED);
+    return FALSE;
+  }
+  return SetFileInformationByHandle (h, FileDispositionInfo, disposition,
+             sizeof *disposition);
+}
+
+/* As the POSIX unlink below: CLEANUP_UNLINK is taken first, and
+ * CLEANUP_ENOENT removes the name so the real call fails with a genuine
+ * ERROR_FILE_NOT_FOUND, which is counted. */
+static BOOL
+wyctl_token_file_fault_delete_file (const wchar_t *path)
+{
+  if (wyctl_token_file_fault_take (WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK)) {
+    SetLastError (ERROR_ACCESS_DENIED);
+    return FALSE;
+  }
+  if (!wyctl_token_file_fault_take (WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT))
+    return DeleteFileW (path);
+  (void) DeleteFileW (path);
+  BOOL result = DeleteFileW (path);
+  DWORD error = result ? ERROR_SUCCESS : GetLastError ();
+  if (error == ERROR_FILE_NOT_FOUND)
+    g_atomic_int_inc (&wyctl_token_file_faults_enoent_seen);
+  SetLastError (error);
+  return result;
+}
+
+#define WYCTL_TOKEN_FILE_WRITE_FILE(h, buf, count, written) \
+  wyctl_token_file_fault_write_file (h, buf, count, written)
+#define WYCTL_TOKEN_FILE_FLUSH_FILE(h) wyctl_token_file_fault_flush_file (h)
+#define WYCTL_TOKEN_FILE_CLOSE_HANDLE(h) wyctl_token_file_fault_close_file (h)
+#define WYCTL_TOKEN_FILE_MOVE_FILE(from, to, flags) \
+  wyctl_token_file_fault_move_file (from, to, flags)
+#define WYCTL_TOKEN_FILE_DISPOSE_FILE(h, disposition) \
+  wyctl_token_file_fault_dispose_file (h, disposition)
+#define WYCTL_TOKEN_FILE_CLEANUP_DELETE_FILE(path) \
+  wyctl_token_file_fault_delete_file (path)
+#else
 static ssize_t
 wyctl_token_file_fault_write (int fd, const void *buf, size_t count)
 {
@@ -211,8 +307,6 @@ wyctl_token_file_fault_run_identity_hook (void)
 
 #define WYCTL_TOKEN_FILE_BEFORE_IDENTITY_CHECK() \
   wyctl_token_file_fault_run_identity_hook ()
-#define WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE() \
-  wyctl_token_file_fault_begin_write ()
 #define WYCTL_TOKEN_FILE_WRITE(fd, buf, count) \
   wyctl_token_file_fault_write (fd, buf, count)
 #define WYCTL_TOKEN_FILE_FSYNC_FILE(fd) \
@@ -227,9 +321,22 @@ wyctl_token_file_fault_run_identity_hook (void)
   wyctl_token_file_fault_unlinkat (dirfd, name, flags)
 #define WYCTL_TOKEN_FILE_RENAMEAT(olddirfd, oldname, newdirfd, newname) \
   wyctl_token_file_fault_renameat (olddirfd, oldname, newdirfd, newname)
+#endif
+#else
+#define WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE() ((void) 0)
+#ifdef G_OS_WIN32
+#define WYCTL_TOKEN_FILE_WRITE_FILE(h, buf, count, written) \
+  WriteFile (h, buf, count, written, NULL)
+#define WYCTL_TOKEN_FILE_FLUSH_FILE(h) FlushFileBuffers (h)
+#define WYCTL_TOKEN_FILE_CLOSE_HANDLE(h) CloseHandle (h)
+#define WYCTL_TOKEN_FILE_MOVE_FILE(from, to, flags) \
+  MoveFileExW (from, to, flags)
+#define WYCTL_TOKEN_FILE_DISPOSE_FILE(h, disposition) \
+  SetFileInformationByHandle (h, FileDispositionInfo, disposition, \
+      sizeof *(disposition))
+#define WYCTL_TOKEN_FILE_CLEANUP_DELETE_FILE(path) DeleteFileW (path)
 #else
 #define WYCTL_TOKEN_FILE_BEFORE_IDENTITY_CHECK() ((void) 0)
-#define WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE() ((void) 0)
 #define WYCTL_TOKEN_FILE_WRITE(fd, buf, count) write (fd, buf, count)
 #define WYCTL_TOKEN_FILE_FSYNC_FILE(fd) fsync (fd)
 #define WYCTL_TOKEN_FILE_CLOSE_FILE(fd) close (fd)
@@ -239,6 +346,7 @@ wyctl_token_file_fault_run_identity_hook (void)
   unlinkat (dirfd, name, flags)
 #define WYCTL_TOKEN_FILE_RENAMEAT(olddirfd, oldname, newdirfd, newname) \
   renameat (olddirfd, oldname, newdirfd, newname)
+#endif
 #endif
 
 struct _WyctlTokenFileLock
@@ -772,8 +880,7 @@ wyctl_token_file_windows_discard_handle (HANDLE h,
    * the same owner opened meanwhile (H shares only FILE_SHARE_DELETE) keeps
    * the name visible until it closes, and no new open can succeed once the
    * delete is pending. */
-  gboolean name_gone = SetFileInformationByHandle (h, FileDispositionInfo,
-          &disposition, sizeof disposition) != 0;
+  gboolean name_gone = WYCTL_TOKEN_FILE_DISPOSE_FILE (h, &disposition) != 0;
   CloseHandle (h);
   return wyctl_token_file_cleanup_status (name_gone, failed);
 }
@@ -791,7 +898,7 @@ wyctl_token_file_windows_discard_path (const wchar_t *tmp_path,
     WyctlTokenFileStatus failed)
 {
   (void) SetFileAttributesW (tmp_path, FILE_ATTRIBUTE_NORMAL);
-  gboolean deleted = DeleteFileW (tmp_path) != 0;
+  gboolean deleted = WYCTL_TOKEN_FILE_CLEANUP_DELETE_FILE (tmp_path) != 0;
   /* Read before any other call can change it. */
   DWORD error = deleted ? ERROR_SUCCESS : GetLastError ();
   gboolean name_gone = deleted
@@ -854,6 +961,7 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
     return WYCTL_TOKEN_FILE_MISSING_PATH;
   if (token == NULL || token_len == 0 || token_len > WYCTL_TOKEN_FILE_MAX_BYTES)
     return WYCTL_TOKEN_FILE_INVALID_BYTES;
+  WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE ();
 #ifdef G_OS_WIN32
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
@@ -886,19 +994,20 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
     return status;
   }
   DWORD written = 0;
-  gboolean ok = WriteFile (h, token, (DWORD) token_len, &written, NULL)
-      && written == token_len && FlushFileBuffers (h);
+  gboolean ok = WYCTL_TOKEN_FILE_WRITE_FILE (h, token, (DWORD) token_len,
+          &written)
+      && written == token_len && WYCTL_TOKEN_FILE_FLUSH_FILE (h);
   if (!ok) {
     WyctlTokenFileStatus status = wyctl_token_file_windows_discard_handle (h,
             WYCTL_TOKEN_FILE_IO);
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
     return status;
   }
-  CloseHandle (h);
+  /* Discard the close result: the data was flushed above. */
+  (void) WYCTL_TOKEN_FILE_CLOSE_HANDLE (h);
   wyctl_token_file_windows_parent_anchor_clear (&anchor);
   return WYCTL_TOKEN_FILE_OK;
 #else
-  WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE ();
   g_autofree gchar *parent = g_path_get_dirname (path);
   g_autofree gchar *basename = g_path_get_basename (path);
   int dirfd = wyctl_token_file_open_resolved_parent (parent);
@@ -1081,6 +1190,7 @@ wyctl_token_file_replace_protected (const gchar *path, const gchar *token,
     return WYCTL_TOKEN_FILE_MISSING_PATH;
   if (token == NULL || token_len == 0 || token_len > WYCTL_TOKEN_FILE_MAX_BYTES)
     return WYCTL_TOKEN_FILE_INVALID_BYTES;
+  WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE ();
 #ifdef G_OS_WIN32
   WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
@@ -1137,15 +1247,15 @@ wyctl_token_file_replace_protected (const gchar *path, const gchar *token,
   while (written < token_len) {
     DWORD chunk = (DWORD) MIN (token_len - written, (gsize) G_MAXUINT32);
     DWORD count = 0;
-    if (!WriteFile (temporary, token + written, chunk, &count, NULL)
-        || count == 0) {
+    if (!WYCTL_TOKEN_FILE_WRITE_FILE (temporary, token + written, chunk,
+        &count) || count == 0) {
       write_ok = FALSE;
       break;
     }
     written += count;
   }
-  gboolean flush_ok = write_ok && FlushFileBuffers (temporary);
-  gboolean close_ok = CloseHandle (temporary);
+  gboolean flush_ok = write_ok && WYCTL_TOKEN_FILE_FLUSH_FILE (temporary);
+  gboolean close_ok = WYCTL_TOKEN_FILE_CLOSE_HANDLE (temporary);
   if (!flush_ok || !close_ok) {
     WyctlTokenFileStatus status = wyctl_token_file_windows_replace_discard
           (tmp_path, path, nonce, out_leftover);
@@ -1164,7 +1274,7 @@ wyctl_token_file_replace_protected (const gchar *path, const gchar *token,
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
     return status;
   }
-  BOOL moved = MoveFileExW (tmp_path, anchor.child_path,
+  BOOL moved = WYCTL_TOKEN_FILE_MOVE_FILE (tmp_path, anchor.child_path,
           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
   if (!moved && cleared_readonly)
     (void) SetFileAttributesW (anchor.child_path, old_attrs);
@@ -1182,7 +1292,6 @@ wyctl_token_file_replace_protected (const gchar *path, const gchar *token,
    * directory flush guarantee is not available on all supported filesystems. */
   return WYCTL_TOKEN_FILE_OK;
 #else
-  WYCTL_TOKEN_FILE_FAULT_BEGIN_WRITE ();
   g_autofree gchar *parent = g_path_get_dirname (path);
   g_autofree gchar *basename = g_path_get_basename (path);
   gchar *resolved = realpath (parent, NULL);
@@ -1341,8 +1450,8 @@ wyctl_token_file_remove_if_same_file (const gchar *path,
       && (((guint64) info.nFileIndexHigh << 32) | info.nFileIndexLow)
       == file_id_b;
   FILE_DISPOSITION_INFO disposition = { TRUE };
-  gboolean removed = same && SetFileInformationByHandle (handle,
-          FileDispositionInfo, &disposition, sizeof disposition);
+  gboolean removed = same && WYCTL_TOKEN_FILE_DISPOSE_FILE (handle,
+          &disposition);
   CloseHandle (handle);
   wyctl_token_file_windows_parent_anchor_clear (&anchor);
   return removed;
