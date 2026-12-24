@@ -9444,7 +9444,7 @@ run_profile (const WyctlOptions *global_opts, gint argc, gchar **argv)
   return 2;
 }
 
-#if defined (WYL_ENABLE_FAULT_INJECTION) && !defined (G_OS_WIN32)
+#ifdef WYL_ENABLE_FAULT_INJECTION
 /* #1546 test-only token-file write fault injection. This callback and its
  * hidden option exist only in enable_fault_injection builds; a release wyctl
  * has neither. It arms the named single-shot fault points and warns loudly. */
@@ -9513,7 +9513,7 @@ main (int argc, char **argv)
      "Allow plaintext to the supplied development daemon URL", NULL},
     {"version", 0, 0, G_OPTION_ARG_NONE, &opts.show_version,
      "Print version and exit", NULL},
-#if defined (WYL_ENABLE_FAULT_INJECTION) && !defined (G_OS_WIN32)
+#ifdef WYL_ENABLE_FAULT_INJECTION
     {"fault-inject-token-file", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_CALLBACK,
      (gpointer) wyctl_fault_inject_token_file_cb,
      "Test only: fail the named token-file write steps once", "LIST"},

@@ -134,7 +134,7 @@ endif
 # Test-only, single-shot fault-injection seams: the service-credential
 # publication seam (#754) with its daemon flag, and the wyctl token-file write
 # and replace hook (#1546, #1551) with its hidden wyctl flags
-# --fault-inject-token-file and --fault-inject-token-file-skip (POSIX only).
+# --fault-inject-token-file and --fault-inject-token-file-skip.
 # Compile-gated OFF by default: when the option is not enabled the
 # WYL_ENABLE_FAULT_INJECTION macro is undefined project-wide, so the seams,
 # their flags, and the focused unit subtests are not compiled at all -- a

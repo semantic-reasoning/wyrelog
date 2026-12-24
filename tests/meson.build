@@ -1912,12 +1912,13 @@ if build_client and host_machine.system() != 'windows'
     endforeach
     # #1546: the token-file write-fault CLI cases, on their own so the
     # fault-injection CI job can name them. The hook and its hidden flags exist
-    # only in enable_fault_injection builds on POSIX hosts. wyctl-basic runs
+    # only in enable_fault_injection builds. wyctl-basic runs
     # the same cases in those builds too, so they run twice there; that is
     # accepted to keep this registration a plain filter. The login cases wait
     # out a 1000 ms logout against the one-request fake daemon.
-    # The Windows exclusion is deliberate though no Windows job enables fault
-    # injection: it mirrors the C gate (!G_OS_WIN32) on the hook and flags.
+    # test-wyctl-basic does not build on Windows; there
+    # wyctl-token-file-windows covers the hook and
+    # wyctl-token-file-fault-build the flags (#1559).
     if get_option('enable_fault_injection').allowed() and \
         host_machine.system() != 'windows'
       wyctl_token_file_fault_paths = [
@@ -2209,6 +2210,28 @@ if build_client and host_machine.system() == 'windows'
   )
 
   test('wyctl-token-file-windows', test_wyctl_token_file_windows)
+endif
+
+# #1559: wyctl holds the token-file fault hook and its flags exactly when
+# enable_fault_injection asks for them. A cross build without a host wrapper
+# still searches the files but cannot run wyctl.
+if build_client
+  wyctl_token_file_fault_build_args = [
+    files('check-wyctl-token-file-fault-build.py'),
+    get_option('enable_fault_injection').allowed() ? 'present' : 'absent',
+    wyctl_exe.full_path(),
+    wyctl_exe.full_path() + '.p',
+  ]
+  if not meson.can_run_host_binaries()
+    wyctl_token_file_fault_build_args += '--no-run'
+  endif
+  test('wyctl-token-file-fault-build', python3,
+    args : wyctl_token_file_fault_build_args,
+    depends : wyctl_exe,
+  )
+  test('wyctl-token-file-fault-build-self-test', python3,
+    args : [files('check-wyctl-token-file-fault-build.py'), '--self-test'],
+  )
 endif
 
 if host_machine.system() != 'windows' and build_client
