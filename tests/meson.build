@@ -5196,6 +5196,20 @@ test('secure-duckdb-ci-wiring', python3,
   args : [files('test-secure-duckdb-ci-wiring.py'),
     meson.project_source_root()])
 
+# Every test registered under the secure gate, outside a Windows-only block,
+# must be named by a meson test command in a POSIX job of each workflow: no
+# POSIX secure step runs a whole suite, so an unnamed one runs nowhere
+# (#1303).  The Windows secure leg is not checked.
+# Unconditional, so a build without the secure bridge still checks it.
+test('ci-secure-suites', python3,
+  args : [files('test-ci-secure-suites.py'),
+    meson.project_source_root()],
+  env : python_strict_encoding_env)
+test('ci-secure-suites-self', python3,
+  args : [files('test-ci-secure-suites.py'), '--self-test',
+    meson.project_source_root()],
+  env : python_strict_encoding_env)
+
 # A failure code that is a multiple of 256 reaches the shell as exit status 0,
 # so meson records a failing assertion as Ok.  Eleven files carried one.
 #
