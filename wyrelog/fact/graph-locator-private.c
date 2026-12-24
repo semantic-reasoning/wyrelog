@@ -1566,10 +1566,12 @@ wyl_fact_graph_directory_restore_stage_reader_open_exact
       || out_reader == NULL)
     return WYRELOG_E_INVALID;
 #ifdef __APPLE__
-  /* #1303: the journal's identity is read once, in live space. */
+  /* #1303: the journal's identity is read once, in live space; under an
+   * active lens one off the recorded device is refused. */
   WylFactArtifactInventoryIdentity darwin_live = *expected_identity;
-  darwin_live.domain = wyl_fact_graph_darwin_lens_to_live
-        (&directory->darwin_lens, darwin_live.domain);
+  if (wyl_fact_graph_darwin_lens_to_live_exact (&directory->darwin_lens,
+      expected_identity->domain, &darwin_live.domain) != WYRELOG_E_OK)
+    return WYRELOG_E_POLICY;
   expected_identity = &darwin_live;
 #endif
 
@@ -2881,6 +2883,13 @@ wyl_fact_graph_provisioned_restore_witness_open_with_evidence
   wyrelog_error_t rc = wyl_fact_graph_darwin_evidence_decode (
     expected_evidence->bytes, sizeof expected_evidence->bytes,
     provisioning_uuid, &decoded);
+  /* #1303: under an active lens an old main off the recorded device is
+   * refused. */
+  guint64 old_live_device = 0;
+  if (rc == WYRELOG_E_OK
+      && wyl_fact_graph_darwin_lens_to_live_exact (&directory->darwin_lens,
+      expected_old_main->domain, &old_live_device) != WYRELOG_E_OK)
+    rc = WYRELOG_E_POLICY;
   g_autofree gchar *companion = NULL;
   if (rc == WYRELOG_E_OK)
     rc = provisioning_stage_name_from_operation (provisioning_uuid,
@@ -2908,8 +2917,7 @@ wyl_fact_graph_provisioned_restore_witness_open_with_evidence
   wyl_fact_artifact_transition_names_clear (&names);
   witness->operation_uuid = try_strdup (provisioning_uuid);
   witness->evidence = decoded;
-  witness->expected_device = wyl_fact_graph_darwin_lens_to_live
-        (&directory->darwin_lens, expected_old_main->domain);
+  witness->expected_device = old_live_device;
   witness->expected_inode = expected_old_main->object;
   witness->slot = slot;
   if (witness->old_name == NULL || witness->operation_uuid == NULL)
@@ -3054,10 +3062,12 @@ darwin_replacement_main_prove (WylFactGraphDirectory *directory,
       || !darwin_replacement_checksum_parse (checksum, expected_digest)
       || !wyl_fact_graph_darwin_operation_uuid_is_valid (replacement_uuid))
     return WYRELOG_E_INVALID;
-  /* #1303: both passes compare the live copy of the journal's stage. */
+  /* #1303: both passes compare the live copy of the journal's stage; under
+   * an active lens one off the recorded device is refused. */
   WylFactArtifactInventoryIdentity live_main = *staged_main;
-  live_main.domain = wyl_fact_graph_darwin_lens_to_live
-        (&directory->darwin_lens, live_main.domain);
+  if (wyl_fact_graph_darwin_lens_to_live_exact (&directory->darwin_lens,
+      staged_main->domain, &live_main.domain) != WYRELOG_E_OK)
+    return WYRELOG_E_POLICY;
   staged_main = &live_main;
 
   WylFactGraphDarwinOperationEvidence decoded = { 0 };
@@ -3170,13 +3180,15 @@ darwin_post_publish_inventory (WylFactGraphDirectory *directory,
     const WylFactArtifactInventoryIdentity *new_identity,
     guint64 logical_bytes, gboolean rollback_present)
 {
-  /* #1303: the journal's identities are read once, in live space. */
+  /* #1303: the journal's identities are read once, in live space; under an
+   * active lens one off the recorded device is refused. */
   WylFactArtifactInventoryIdentity live_old = *old_identity;
   WylFactArtifactInventoryIdentity live_new = *new_identity;
-  live_old.domain = wyl_fact_graph_darwin_lens_to_live
-        (&directory->darwin_lens, live_old.domain);
-  live_new.domain = wyl_fact_graph_darwin_lens_to_live
-        (&directory->darwin_lens, live_new.domain);
+  if (wyl_fact_graph_darwin_lens_to_live_exact (&directory->darwin_lens,
+      old_identity->domain, &live_old.domain) != WYRELOG_E_OK
+      || wyl_fact_graph_darwin_lens_to_live_exact (&directory->darwin_lens,
+      new_identity->domain, &live_new.domain) != WYRELOG_E_OK)
+    return WYRELOG_E_POLICY;
   old_identity = &live_old;
   new_identity = &live_new;
   const gchar *allowed[] = { WYL_FACT_ARTIFACT_TRANSITION_FINAL_NAME,
