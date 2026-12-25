@@ -30,7 +30,7 @@ skip off macOS; most also need `WYL_TEST_HANDLE_SEAMS`.
 | 5   | tenant-replacements-dispatch               | partial   | message |
 | 6a  | tenant-selected-cleanup-dispatch           | partial   | message |
 | 6b  | restore-unseal-recovery/tenant-published-* | partial   | message |
-| 6c  | restore-unseal-recovery/tenant-published-  | gap       | port    |
+| 6c  | restore-unseal-recovery/tenant-published-  | covered   | ported  |
 |     | sealed-open                                |           |         |
 | 7   | tenant-commit-v5-dispatch/{step}-{point}   | partial   | message |
 | 8   | tenant-commit-sync-staged/{fresh,...}      | partial   | message |
@@ -226,10 +226,17 @@ macOS; the row's entry names the macOS paths.
   `published-sealed-open`; suite `fact-offline-restore-unseal-recovery`.
   Reopens a graph's runtime READY and OPEN, seals in policy only, and
   asserts the tenant replay closes and evicts the runtime (#1569).
-- **macOS.** None. `macos/tenant/v8/.../sealed-at-unseal` seals through the
-  full sequencer, which closes the runtime first.
-- **Verdict.** Gap.
-- **Action.** To be ported to macOS (#1303).
+- **macOS.** Covered by
+  `restore-unseal-recovery/tenant-published-sealed-open`
+  (`fact-offline-restore-unseal-recovery`), which runs the macOS tenant v8
+  tail on the same path, with seams. Before the unseal, alpha's runtime is
+  reopened READY and OPEN and alpha is sealed in policy only; the tail
+  answers OK, alpha stays SEALED with `sealed_compatibility` set and its
+  runtime EVICTED, closed and not queryable, zeta reopens, the journal is
+  gone, the receipt is committed, and terminal history records alpha
+  sealed and zeta active (#1569).
+- **Verdict.** Covered.
+- **Action.** Ported to macOS (#1303).
 
 ## Row 7: tenant-commit-v5-dispatch/{step}-{point}
 

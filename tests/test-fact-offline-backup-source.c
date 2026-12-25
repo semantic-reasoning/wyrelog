@@ -9419,6 +9419,13 @@ tenant_v8_seal_open (const gchar *point, gpointer user_data)
   wyl_fact_graph_runtime_status_clear (&status);
   g_assert_cmpint (wyl_policy_store_seal_fact_graph (probe->policy,
       "tenant-a", "alpha"), ==, WYRELOG_E_OK);
+  /* A seal in policy alone leaves the runtime admitting. */
+  g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status (probe->runtime,
+      &key, &status), ==, WYRELOG_E_OK);
+  g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_READY);
+  g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_OPEN);
+  g_assert_true (status.queryable);
+  wyl_fact_graph_runtime_status_clear (&status);
   wyl_fact_graph_key_clear (&key);
   return WYRELOG_E_OK;
 }
@@ -9821,10 +9828,25 @@ tenant_v8_verify (SessionFixture *f, TenantV8Expect *expect)
 }
 #endif
 
+#if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+static void test_tenant_v8_macos (gconstpointer data);
+#endif
+
 static void
 test_tenant_selected_cleanup_dispatch (gconstpointer data)
 {
 #ifndef __linux__
+#ifdef __APPLE__
+  if (g_str_equal (data, "published-sealed-open")) {
+#ifdef WYL_TEST_HANDLE_SEAMS
+    test_tenant_v8_macos (data);
+#else
+    g_test_skip ("the macOS published tenant replay needs "
+        "WYL_TEST_HANDLE_SEAMS");
+#endif
+    return;
+  }
+#endif
   g_test_skip ("offline restore is Linux-only");
   return;
 #endif
@@ -21906,6 +21928,7 @@ typedef enum
   DARWIN_TENANT_COMPANION_FLIP_MAIN,
   DARWIN_TENANT_COMPANION_SHUTDOWN_RUNTIME,
   DARWIN_TENANT_COMPANION_SEAL,
+  DARWIN_TENANT_COMPANION_SEAL_OPEN,
   DARWIN_TENANT_COMPANION_LOSE_COMMIT,
 } DarwinTenantCompanionAction;
 
@@ -22022,6 +22045,13 @@ darwin_tenant_companion_probe (const gchar *point, gpointer data)
       tenant_v8_seal (probe->fixture->policy, probe->fixture->runtime,
           probe->graph_id);
       return WYRELOG_E_OK;
+    case DARWIN_TENANT_COMPANION_SEAL_OPEN: {
+      TenantV8SealOpen open = {
+        .policy = probe->fixture->policy, .root = probe->fixture->root,
+        .runtime = probe->fixture->runtime,
+      };
+      return tenant_v8_seal_open (TENANT_V8_BEFORE_UNSEAL, &open);
+    }
     case DARWIN_TENANT_COMPANION_LOSE_COMMIT:
       wyl_policy_store_offline_restore_fail_once (probe->fixture->policy,
           WYL_POLICY_OFFLINE_RESTORE_FAIL_COMMIT_RESPONSE);
@@ -25752,13 +25782,14 @@ darwin_tenant_active_force (BackupFixture *fixture, const gchar *graph_id,
  * artifact's evidence, and a BUSY out of the proof, refuse with the journal
  * unchanged, and the same proof finishes once the damage is undone.  A
  * graph an operator sealed before the unseal stays sealed and is
- * terminalized as such; an IO before terminalize leaves the graphs
- * reopened and P, which a retry finishes; a lost terminalize response
- * leaves the receipt, after which the proof and the dispatcher answer
- * NOT_FOUND.  With no runtime entry the v8 quiesce runs the store's
- * v8 proof before it opens any graph, which refuses a diverged replacement
- * row there.  tenant-v8-darwin-loaded fires once every record is loaded
- * and before any graph is quiesced. */
+ * terminalized as such, and one sealed in policy alone with its runtime
+ * reopened and admitting has that runtime closed and evicted (#1569); an
+ * IO before terminalize leaves the graphs reopened and P, which a retry
+ * finishes; a lost terminalize response leaves the receipt, after which
+ * the proof and the dispatcher answer NOT_FOUND.  With no runtime entry
+ * the v8 quiesce runs the store's v8 proof before it opens any graph,
+ * which refuses a diverged replacement row there.  tenant-v8-darwin-loaded
+ * fires once every record is loaded and before any graph is quiesced. */
 static void
 test_tenant_v8_macos (gconstpointer data)
 {
@@ -25987,6 +26018,44 @@ test_tenant_v8_macos (gconstpointer data)
     probe.act_at = NULL;
     sealed = "alpha";
     darwin_tenant_terminal (&fixture, operation, p, alpha, zeta, sealed);
+    control = FALSE;
+  } else if (g_str_equal (mode, "published-sealed-open")) {
+    /* The restore unseal accepts a ready runtime only on a graph policy
+     * holds ACTIVE and unsealed (#1569).  alpha is reopened READY and
+     * OPEN and sealed in policy alone before the unseal, so the tail's
+     * unseal closes and evicts that runtime and the recovery fence
+     * refuses it: alpha stays sealed, zeta reopens, and terminalize
+     * records alpha sealed. */
+    probe.act_at = TENANT_V8_BEFORE_UNSEAL;
+    probe.action = DARWIN_TENANT_COMPANION_SEAL_OPEN;
+    darwin_tenant_v8 (&fixture, &probe, operation, p, 0, WYRELOG_E_OK);
+    g_assert_cmpuint (probe.acted, ==, 1);
+    probe.act_at = NULL;
+    WylFactGraphKey key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "alpha"),
+        ==, WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus status = { 0 };
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+          (fixture.runtime, &key, &status), ==, WYRELOG_E_OK);
+    g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_EVICTED);
+    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    g_assert_false (status.queryable);
+    wyl_fact_graph_runtime_status_clear (&status);
+    wyl_fact_graph_key_clear (&key);
+    WylPolicyGraphAuthorityRecord *graph = tenant_v8_authority
+          (fixture.policy, "alpha");
+    g_assert_cmpint (graph->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+    g_assert_true (graph->sealed_compatibility);
+    wyl_policy_graph_authority_record_free (graph);
+    sealed = "alpha";
+    darwin_tenant_terminal (&fixture, operation, p, alpha, zeta, sealed);
+    g_autofree gchar *alpha_history = tenant_v8_history (fixture.policy,
+            operation, "alpha");
+    g_autofree gchar *zeta_history = tenant_v8_history (fixture.policy,
+            operation, "zeta");
+    g_assert_cmpstr (alpha_history, ==, "sealed");
+    g_assert_cmpstr (zeta_history, ==, "active");
     control = FALSE;
   } else if (g_str_equal (mode, "lost-terminalize")) {
     /* terminalize is durable but reported as IO.  After a restart of the
