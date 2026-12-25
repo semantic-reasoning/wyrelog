@@ -327,14 +327,18 @@ test_lens_same_device_inactive (void)
   /* An inactive lens leaves every device unchanged in both directions. */
   const guint64 devices[] = { recorded_device, live_device, 7 };
   for (gsize i = 0; i < G_N_ELEMENTS (devices); i++) {
-    g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, devices[i]),
-        ==, devices[i]);
     guint64 out = 0;
+    g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (&lens,
+        devices[i], &out), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (out, ==, devices[i]);
+    out = 0;
     g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (&lens,
         devices[i], &out), ==, WYRELOG_E_OK);
     g_assert_cmpuint (out, ==, devices[i]);
-    g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (NULL, devices[i]),
-        ==, devices[i]);
+    out = 0;
+    g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (NULL,
+        devices[i], &out), ==, WYRELOG_E_OK);
+    g_assert_cmpuint (out, ==, devices[i]);
     out = 0;
     g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (NULL,
         devices[i], &out), ==, WYRELOG_E_OK);
@@ -355,16 +359,15 @@ test_lens_rebase_maps_devices (void)
   g_assert_cmpuint (lens.recorded, ==, recorded_device);
   g_assert_cmpuint (lens.live, ==, live_device);
 
-  /* Recorded space to live space: R becomes N, anything else stays. */
-  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens,
-      recorded_device), ==, live_device);
-  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, live_device),
-      ==, live_device);
-  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, 7), ==, 7);
-  g_assert_cmpuint (wyl_fact_graph_darwin_lens_to_live (&lens, 0), ==, 0);
+  /* Recorded space to live space: R becomes N (lens-to-live-exact refuses
+   * every other value). */
+  guint64 out = 0;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_to_live_exact (&lens,
+      recorded_device, &out), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (out, ==, live_device);
 
   /* Live space to recorded space: N becomes R, anything else stays. */
-  guint64 out = 0;
+  out = 0;
   g_assert_cmpint (wyl_fact_graph_darwin_lens_to_recorded (&lens,
       live_device, &out), ==, WYRELOG_E_OK);
   g_assert_cmpuint (out, ==, recorded_device);

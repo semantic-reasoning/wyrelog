@@ -6,7 +6,7 @@ After a remount the journal's identities carry the recorded device R while
 every live st_dev reads N.  An anchored graph directory carries a lens that
 maps one to the other (wyl_fact_graph_directory_darwin_anchor).  Journal
 values are translated to live space once, at entry, through
-wyl_fact_graph_darwin_lens_to_live; identities the journal will bind, or
+wyl_fact_graph_darwin_lens_to_live_exact; identities the journal will bind, or
 that the transition model compares with journal values, are minted through
 wyl_fact_graph_darwin_lens_to_recorded.  A raw st_dev mint or compare
 anywhere else on Apple silently mixes the two spaces, and nothing at
@@ -27,14 +27,16 @@ restore-stage and restore-rollback sources:
   identity_from_stat_container (directory and lock), both lensed.
 - E_LENS_RAW_MINT: a ``.domain =`` or ``->domain =`` whose value reads
   st_dev or a device field is allowed only in the functions MINT_SITES
-  names, each with the condition it states; a lens_to_live value is a
-  translation, not a mint.
+  names, each with the condition it states.  A value read from the
+  retired loose lens_to_live is skipped as a translation, not a mint; rule
+  6 bans that name.
 - E_LENS_RAW_COMPARE: an ``==`` or ``!=`` between an identity's domain and
   anything but 0 is allowed only in the functions COMPARE_SITES names, each
   of which compares a live copy that a named translator made.  The restore
   inventory (restore_inventory_capture, with restore_inventory_authority),
   the stage reader and the post-publish inventory must translate through
-  lens_to_live_exact, never the loose lens_to_live, and refuse with POLICY
+  lens_to_live_exact (the loose lens_to_live is retired, rule 6), and refuse
+  with POLICY
   whenever an exact call does not return OK: under an active lens that form
   refuses any domain but the recorded one.  Two forms stay allowed
   everywhere (#1303 R-N2): a journal identity passed whole to
@@ -42,8 +44,9 @@ restore-stage and restore-rollback sources:
   space, and a ``== 0`` or ``!= 0`` validity check.
 
 The translations are complete only with the C2 one-domain invariant: a
-journal value already in live space N would pass lens_to_live unchanged
-and compare equal, so nothing here could tell it from a translated one.
+journal value already in live space N passed the retired loose lens_to_live
+unchanged and compared equal, so nothing here could tell it from a translated
+one; the exact form now refuses it on entry.
 E_LENS_ONE_DOMAIN checks that bind_staged_identity and admit_orphan_stage
 still refuse, on Apple, an identity off the graph's recorded domain
 (darwin_identity_off_recorded_domain), which is what excludes it.
@@ -72,13 +75,14 @@ Rule 3, the wiring the rules above rely on:
 Rule 4, the entry translations of journal values, on every wyrelog/fact
 source:
 
-- E_LENS_TRANSLATION: an ``expected_device`` is assigned from lens_to_live,
-  from the fstat the Darwin pair open names, or, in the restore witness,
-  from the output of a checked lens_to_live_exact (WITNESS_LIVE); the
-  replacement main proof translates through a checked exact call too; a
-  ``->domain`` or ``.domain`` passed as a call argument goes to lens_to_live
-  or lens_to_live_exact (as its value or its output), is the output of
-  lens_to_recorded, or is one of DOMAIN_ARGUMENTS.  darwin_replacement_main_
+- E_LENS_TRANSLATION: an ``expected_device`` is assigned from the fstat the
+  Darwin pair open names or, in the restore witness, from the output of a
+  checked lens_to_live_exact (WITNESS_LIVE); the replacement main proof
+  translates through a checked exact call too; a ``->domain`` or
+  ``.domain`` passed as a call argument goes to lens_to_live_exact (as its
+  value or its output), is the output of lens_to_recorded, or is one of
+  DOMAIN_ARGUMENTS.  The retired loose lens_to_live is no translator here
+  either.  darwin_replacement_main_
   prove, the only caller of its two passes, compares the live copy it makes
   of the journal's stage, and import_darwin_live_main returns the journal's
   main translated through a checked exact call, a present main only
@@ -106,6 +110,15 @@ opens a graph directory (#1303 remount):
   anchor nothing is passed the directory; and the first pair, reader,
   witness, provider, capture, inventory, shape, compare, translation or
   store effect (ANCHOR_USE) comes after it.
+
+Rule 6, the loose translation retired (#1303 L6):
+
+- E_LENS_LOOSE_PUBLIC: no production source or header but DARWIN names
+  wyl_fact_graph_darwin_lens_to_live, and DARWIN, if it defines it at all,
+  defines it static.  It reads every platform branch, comments and literals
+  blanked, not the Apple view alone.  Every consumer translates through
+  lens_to_live_exact, so a reintroduced public loose call fails here even
+  where no rule above reads its function.
 
 ``--self-test`` checks the tree this file sits in, then reruns the check on
 mutants of it: each banned form must fail with its code, and each allowed
@@ -157,6 +170,7 @@ UNDEFINED = {"G_OS_WIN32", "_WIN32", "__linux__"}
 LENS_TO_LIVE = "wyl_fact_graph_darwin_lens_to_live"
 LENS_TO_LIVE_EXACT = "wyl_fact_graph_darwin_lens_to_live_exact"
 LENS_TO_RECORDED = "wyl_fact_graph_darwin_lens_to_recorded"
+DARWIN_H = "wyrelog/fact/graph-locator-darwin-private.h"
 
 
 # ------------------------------------------------------------------ views
@@ -696,14 +710,12 @@ def _check_rule4_file(path: str, view: str) -> None:
                                         " expected_device from a checked"
                                         " lens_to_live_exact")
                 continue
-            if (not value.startswith(LENS_TO_LIVE + "(")
-                    and (path, name, value) !=
-                    (LOCATOR, PAIR_OPEN, "held.st_dev")):
+            if (path, name, value) != (LOCATOR, PAIR_OPEN, "held.st_dev"):
                 raise ContractError(f"{code}: {path}: {name} sets"
                                     f" expected_device to {value}")
         for match in DOMAIN_READ.finditer(text):
             callee = _callee(text, match.start())
-            if callee in (None, LENS_TO_LIVE, LENS_TO_LIVE_EXACT):
+            if callee in (None, LENS_TO_LIVE_EXACT):
                 continue
             operand = re.search(r"&\s*[\w>.-]*$", text[:match.start()])
             if callee == LENS_TO_RECORDED and operand:
@@ -978,29 +990,57 @@ def check_rule5(views: dict[str, str], bodies: dict[str, dict[str, str]]):
                                     " names")
 
 
+# ------------------------------------------------------------------ rule 6
+
+LOOSE_NAME = re.compile(r"\b" + LENS_TO_LIVE + r"\b")
+LOOSE_DEFINITION = re.compile(r"(\bstatic\s+)?\bguint64\s+" + LENS_TO_LIVE
+                              + r"\s*\(")
+
+
+def check_rule6(sources: dict[str, str]) -> None:
+    code = "E_LENS_LOOSE_PUBLIC"
+    for path, text in sources.items():
+        # Every branch: a loose name under a non-Apple condition counts too.
+        view = c_code_only(text)
+        if path != DARWIN:
+            if LOOSE_NAME.search(view):
+                raise ContractError(f"{code}: {path} names {LENS_TO_LIVE};"
+                                    " translate through lens_to_live_exact")
+            continue
+        for match in LOOSE_DEFINITION.finditer(view):
+            if match.group(1) is None:
+                raise ContractError(f"{code}: {path} defines {LENS_TO_LIVE}"
+                                    " public")
+
+
 # ------------------------------------------------------------------ driver
 
 
 def production_sources(root: Path) -> dict[str, str]:
     sources = {}
-    for path in sorted((root / "wyrelog").rglob("*.c")):
+    for path in sorted([*(root / "wyrelog").rglob("*.c"),
+                        *(root / "wyrelog").rglob("*.h")]):
         sources[path.relative_to(root).as_posix()] = path.read_text(
             encoding="utf-8")
-    for path in RULE1_SOURCES + (DARWIN, JOURNAL, AUTHORITY, COORDINATOR,
-                                 JOURNAL_STAGE, VALIDATION):
+    for path in RULE1_SOURCES + (DARWIN, DARWIN_H, JOURNAL, AUTHORITY,
+                                 COORDINATOR, JOURNAL_STAGE, VALIDATION):
         if path not in sources:
             raise ContractError(f"E_LENS_NO_SOURCE: {path} is missing")
     return sources
 
 
 def check_sources(sources: dict[str, str]) -> None:
-    views = {path: apple_view(text) for path, text in sources.items()}
+    # Rules 1 to 5 read function bodies, so C sources only; rule 6 reads
+    # headers too.
+    views = {path: apple_view(text) for path, text in sources.items()
+             if path.endswith(".c")}
     bodies = {path: functions(view) for path, view in views.items()}
     check_rule1(views, bodies)
     check_rule2(views, bodies)
     check_rule3(views, bodies)
     check_rule4(views, bodies)
     check_rule5(views, bodies)
+    check_rule6(sources)
 
 
 def _insert_after(anchor: str, addition: str):
@@ -1069,8 +1109,18 @@ NAME_STILL = ("  WylFactArtifactInventoryIdentity identity = { 0 };\n"
 NAMED_ENTRY = "  out_entry->present = TRUE;\n"
 PRE_STAGE = "    out_inventory->main_present = captured.main_present;\n"
 
+LOOSE_BODY = (" (const WylFactGraphDarwinDeviceLens *lens,\n"
+              "    guint64 recorded_device)\n{\n"
+              "  return lens != NULL && lens->active\n"
+              "         && recorded_device == lens->recorded ? lens->live\n"
+              "         : recorded_device;\n}\n\n")
+LENS_TO_RECORDED_DEFINITION = "wyrelog_error_t\n" + LENS_TO_RECORDED + " (\n"
+
 # Forms that must still pass: (label, path, transform).
 ALLOWED = [
+    ("a static loose helper inside the lens", DARWIN,
+     _replace(LENS_TO_RECORDED_DEFINITION, "static guint64\n" + LENS_TO_LIVE
+              + LOOSE_BODY + LENS_TO_RECORDED_DEFINITION)),
     ("a validity check", TRANSITION,
      _insert_after(NAME_STILL, "  if (expected->identity.domain == 0)\n"
                    "    return FALSE;\n")),
@@ -1351,6 +1401,36 @@ BANNED = [
      _within(ANCHOR_GRAPH, _replace("evidence, recorded);",
                                     "evidence, 0);")),
      "E_LENS_ANCHOR_FORM"),
+    ("the loose translation defined public again", DARWIN,
+     _replace(LENS_TO_RECORDED_DEFINITION, "guint64\n" + LENS_TO_LIVE
+              + LOOSE_BODY + LENS_TO_RECORDED_DEFINITION),
+     "E_LENS_LOOSE_PUBLIC"),
+    ("the loose translation declared again", DARWIN_H,
+     _replace("wyrelog_error_t " + LENS_TO_RECORDED,
+              "guint64 " + LENS_TO_LIVE
+              + "\n  (const WylFactGraphDarwinDeviceLens * lens,"
+              " guint64 recorded_device);\nwyrelog_error_t "
+              + LENS_TO_RECORDED),
+     "E_LENS_LOOSE_PUBLIC"),
+    ("the loose translation declared off Apple", DARWIN_H,
+     _replace("wyrelog_error_t " + LENS_TO_RECORDED,
+              "#ifndef __APPLE__\nguint64 " + LENS_TO_LIVE
+              + "\n  (const WylFactGraphDarwinDeviceLens * lens,"
+              " guint64 recorded_device);\n#endif\nwyrelog_error_t "
+              + LENS_TO_RECORDED),
+     "E_LENS_LOOSE_PUBLIC"),
+    ("a loose call in a non-Apple branch", LOCATOR,
+     _within("wyl_fact_graph_locator_init", _replace(
+         "  if (locator == NULL)\n",
+         "#ifndef __APPLE__\n  (void) " + LENS_TO_LIVE + " (NULL, 0);\n"
+         "#endif\n  if (locator == NULL)\n")),
+     "E_LENS_LOOSE_PUBLIC"),
+    ("a loose call outside every pinned site", LOCATOR,
+     _within("wyl_fact_graph_locator_init", _replace(
+         "  if (locator == NULL)\n",
+         "  (void) " + LENS_TO_LIVE + " (NULL, 0);\n"
+         "  if (locator == NULL)\n")),
+     "E_LENS_LOOSE_PUBLIC"),
 ] + [
     (f"{name} comparing the journal's main", COORDINATOR,
      _within(name, _replace("expected_main))",
