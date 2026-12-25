@@ -45,7 +45,7 @@ skip off macOS; most also need `WYL_TEST_HANDLE_SEAMS`.
 | 9i  | tenant-replacement-select                  | partial   | message |
 | 10  | restore-unseal-recovery/published-receipt- | covered   | ported  |
 |     | sealed-{since,open}                        |           |         |
-| 11  | restore-replacement-darwin-evidence-carry  | partial   | port    |
+| 11  | restore-replacement-darwin-evidence-carry  | covered   | ported  |
 
 Action "message": the skip message names the partial macOS coverage.
 Action "port": to be ported to macOS (#1303). Action "ported": ported to
@@ -439,24 +439,28 @@ One function registered under nine prefixes, all in suite main.
 ## Row 11: restore-replacement-darwin-evidence-carry
 
 - **Linux.** `test_graph_restore_replacement_reservation`, data
-  `darwin-evidence-carry`; suite main. Sets synthetic, never-decoded Darwin
-  evidence bytes on the reserved row (APPLIED); after the Linux companion
-  select the RESTORE_SELECTED row and the pending replacement carry the
-  exact bytes; after a reopen the promote resume gives OK at finalized plus
-  two and the ACTIVE row carries them.
-- **macOS.** `test_graph_commit_select_macos`,
-  `test_graph_commit_finalize_macos`, `test_graph_commit_promote_macos`,
-  `macos/commit-select*`, `macos/commit-finalize*`, `macos/commit-promote*`
-  (main): real captured evidence kept on the replacement, RESTORE_SELECTED
-  and ACTIVE records. The `darwin-evidence*` arms stop at the companion sync.
-- **Verdict.** Partial. Missing on macOS: one case that carries a single
-  evidence value through select, finalize and promote and compares the
-  stored bytes of every row, and a forged stored carry refused between
-  steps. Carrying opaque, never-decoded bytes is a property of the Linux
-  drivers; macOS decodes the evidence, so it does not check that.
-- **Action.** To be ported to macOS (#1303). The port drives real Darwin
-  evidence through the macOS select, finalize and promote; asserts that
-  the stored evidence bytes are identical on the RESTORE_SELECTED, pending
-  replacement and ACTIVE rows, through a store reopen where the steps
-  reopen it; and rewrites the stored carry through SQL between steps and
-  asserts its exact refusal code.
+  `darwin-evidence-carry`; suite
+  `fact-offline-restore-replacement-evidence-carry`. Sets synthetic,
+  never-decoded Darwin evidence bytes on the reserved row (APPLIED); after
+  the Linux companion select the RESTORE_SELECTED row and the pending
+  replacement carry the exact bytes; after a reopen the promote resume
+  gives OK at finalized plus two and the ACTIVE row carries them.
+- **macOS.** Covered by `restore-replacement-darwin-evidence-carry`
+  (`fact-offline-restore-replacement-evidence-carry`), which runs the macOS
+  promotion test on the same path, with seams. Real evidence captured at
+  the companion sync is carried through the macOS selection, FINALIZE and
+  promotion, and the store is reopened after each: the pending replacement
+  and RESTORE_SELECTED rows, and then the ACTIVE row, hold the captured
+  bytes. An SQL rewrite of either stored carry is refused by its guard
+  (`restore selection is recovery owned`, `invalid restore replacement
+  update`). Past the guards, a RESTORE_SELECTED evidence forged before
+  FINALIZE and a pending replacement evidence forged before promotion are
+  each refused with `WYRELOG_E_POLICY` before the namespace is read,
+  leaving the journal and rows as they were; with the bytes restored the
+  step passes, and promotion commits at the FINALIZED revision plus two.
+  Carrying opaque, never-decoded bytes is a property of the Linux drivers;
+  macOS decodes the evidence, so it does not check that. Related, suite
+  main: `macos/commit-select*`, `macos/commit-finalize*` and
+  `macos/commit-promote*`, which forge one carry each in a single step.
+- **Verdict.** Covered.
+- **Action.** Ported to macOS (#1303).

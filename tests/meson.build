@@ -534,6 +534,7 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/restore-unseal-recovery',
             '-x', '/fact-offline-backup-source/restore-populated-graph-schema-transition',
             '-x', '/fact-offline-backup-source/restore-reserved-graph-abort',
+            '-x', '/fact-offline-backup-source/restore-replacement-darwin-evidence-carry',
             '-x', '/fact-offline-backup-source/daemon-macos-commit',
             '-x', '/fact-offline-backup-source/daemon-macos-tenant-commit',
             '-x', '/fact-offline-backup-source/daemon-tenant-v8',
@@ -1090,6 +1091,19 @@ if get_option('enable_fact_store').allowed() and \
   test('fact-offline-restore-graph-reserved-abort', test_offline_backup_source,
     args : ['--tap', '-p',
             '/fact-offline-backup-source/restore-reserved-graph-abort'],
+    protocol : 'tap',
+    timeout : 120,
+  )
+  # One Darwin evidence value carried through a graph restore's selection,
+  # FINALIZE and promotion: on Linux, synthetic bytes through the Linux
+  # drivers; since #1303, on macOS, real evidence through the macOS steps,
+  # with a forged carry refused between them.  A whole restore, so out of
+  # the main run.  1.8 to 2.5 seconds alone on one Apple M2 Max; not yet
+  # measured on Linux.  The timeout leaves room for a loaded runner.
+  test('fact-offline-restore-replacement-evidence-carry',
+    test_offline_backup_source,
+    args : ['--tap', '-p',
+            '/fact-offline-backup-source/restore-replacement-darwin-evidence-carry'],
     protocol : 'tap',
     timeout : 120,
   )
