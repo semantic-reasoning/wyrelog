@@ -3803,7 +3803,12 @@ static void
 test_restore_daemon_http_lifecycle (void)
 {
 #ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+  g_test_skip ("offline restore is Linux-only; partially covered on macOS by "
+      "daemon-macos-commit and daemon-macos-tenant-commit "
+      "(fact-offline-restore-daemon-macos-commit, -tenant-commit) and "
+      "restore-daemon-http-stateful-refusal (main); not covered: the wyctl "
+      "CLI, the fault proxy, the parked-request cancel, ABORTING, the "
+      "wrong-digest 403");
 #else
   SessionFixture f = { 0 };
   session_fixture_init (&f, "daemon-http");
@@ -4989,7 +4994,10 @@ static void
 test_restore_daemon_http_graph_lifecycle (void)
 {
 #ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+  g_test_skip ("offline restore is Linux-only; partially covered on macOS by "
+      "daemon-macos-commit (fact-offline-restore-daemon-macos-commit); not "
+      "covered: the wyctl CLI, the graph-scope restore_denied 403, a "
+      "second-server prepare, abort after an admission fault");
 #else
   SessionFixture f = { 0 };
   session_fixture_init (&f, "daemon-http");
@@ -7958,7 +7966,10 @@ test_tenant_provisioned_binding (void)
 #ifndef __linux__
   /* macOS binds a tenant graph by ADR 0006 evidence instead, pinned by
    * macos/tenant/bind; Windows registers the refusal directly. */
-  g_test_skip ("tenant provisioned binding by companion is Linux-only");
+  g_test_skip ("tenant provisioned binding by companion is Linux-only; "
+      "partially covered on macOS by binding by evidence, macos/tenant/bind "
+      "(fact-offline-restore-macos-tenant); not covered: alpha's old UUID "
+      "after the sibling's bind");
   return;
 #endif
   SessionFixture f = { 0 };
@@ -9009,7 +9020,14 @@ static void
 test_tenant_commit_v5_dispatch (gconstpointer data)
 {
 #ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+  g_test_skip ("offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/v5/dispatch, macos/tenant/v5/prove and "
+      "macos/tenant/resume-one "
+      "(fact-offline-restore-macos-tenant-v5-dispatch, -v5-prove, "
+      "-resume-one); not covered: the dispatcher's stage-sync fsync fault and "
+      "alpha-only split, the missing rollback and inode swap at terminal "
+      "through the dispatcher, the TENANT_BOUND and unpublished-generation "
+      "checks");
   return;
 #endif
   const gchar *mode = data;
@@ -9149,7 +9167,12 @@ static void
 test_tenant_replacements_dispatch (gconstpointer data)
 {
 #ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+  g_test_skip ("offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/replacements "
+      "(fact-offline-restore-macos-tenant-replacements) and the reserve, "
+      "companion and select suites; not covered: lost reservation and "
+      "companion responses, a foreign file, a missing sibling and a stale "
+      "active row through the dispatcher, the unpublished-generation check");
   return;
 #endif
   const gchar *mode = data;
@@ -9828,6 +9851,89 @@ tenant_v8_verify (SessionFixture *f, TenantV8Expect *expect)
 }
 #endif
 
+#ifndef __linux__
+/* The macOS coverage of a Linux-only tenant mode, as
+ * docs/fact-offline-restore-macos-coverage.md records it, for the two
+ * functions that serve several of its rows: the published tenant tail
+ * (published-*) of test_tenant_selected_cleanup_dispatch, and the modes of
+ * test_tenant_commit_sync_staged_both past the stage sync, whose names grow
+ * one step per family, so the longest prefix comes first.  NULL for the
+ * caller's own first row. */
+static const gchar *
+macos_cover_for (const gchar *mode)
+{
+  static const struct
+  {
+    const gchar *prefix;
+    const gchar *message;
+  } covers[] = {
+    { "published-",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/v8 (fact-offline-restore-macos-tenant-v8, -v8-recovery); "
+      "not covered: published-sealed, -seal-unseal, -seal-unseal-write, "
+      "-sealed-wal, -seal-before-terminalize, -degraded, -graph-create, the "
+      "history and generation checks" },
+    { "retain-sync-dir-publish-sync-companion-select",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/select, promote, finalize, selected-cleanup, v7 and v8 "
+      "(their fact-offline-restore-macos-tenant-* suites); not covered: "
+      "published-schema*, promotion successor cases and injected failures, "
+      "restart, restart-drift, the select triggers, the finalize-both reopen "
+      "and CAS, finalize-reverse by step" },
+    { "retain-sync-dir-publish-sync-companion",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/companion (fact-offline-restore-macos-tenant-companion); "
+      "not covered: the revert guard, restart, restart-drift, "
+      "selected-schema, -schema-phase, sibling-foreign, symlink, phase-fail, "
+      "before-dir-fsync" },
+    { "retain-sync-dir-publish-sync-reserve",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/reserve (fact-offline-restore-macos-tenant-reserve); not "
+      "covered: partial-insert atomicity, the store-level STALE replay, the "
+      "row guard triggers, POLICY on a missing row, a runtime restart before "
+      "reserving" },
+    { "retain-sync-dir-publish-sync-driver",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/reserve (fact-offline-restore-macos-tenant-reserve); not "
+      "covered: partial-insert atomicity, the store-level STALE replay, the "
+      "row guard triggers, POLICY on a missing row, a runtime restart before "
+      "reserving" },
+    { "retain-sync-dir-publish-sync-",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/publish/dir "
+      "(fact-offline-restore-macos-tenant-publish-dir); not covered: a "
+      "pending begin with a fault on the retry, four of the five "
+      "premature-step refusals, the retry order" },
+    { "retain-sync-dir-publish-",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/publish/rename "
+      "(fact-offline-restore-macos-tenant-publish); not covered: pending "
+      "after the fsync, a fault on the pending retry after begin" },
+    { "retain-sync-dir-",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/retain/commit-sync-retain-dir "
+      "(fact-offline-restore-macos-tenant-retain); not covered: the reverse "
+      "order, a pending begin, a foreign rollback while pending, an fsync "
+      "fault on a pending retry" },
+    { "retain-sync-",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/retain/commit-sync-rollback "
+      "(fact-offline-restore-macos-tenant-retain); not covered: the reverse "
+      "two-graph order" },
+    { "retain-",
+      "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/retain/commit-retain "
+      "(fact-offline-restore-macos-tenant-retain); not covered: a runtime "
+      "restart before the retry after a pending begin" },
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (covers); i++) {
+    if (g_str_has_prefix (mode, covers[i].prefix))
+      return covers[i].message;
+  }
+  return NULL;
+}
+#endif
+
 #if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
 static void test_tenant_v8_macos (gconstpointer data);
 #endif
@@ -9847,7 +9953,14 @@ test_tenant_selected_cleanup_dispatch (gconstpointer data)
     return;
   }
 #endif
-  g_test_skip ("offline restore is Linux-only");
+  const gchar *cover = macos_cover_for (data);
+  g_test_skip (cover != NULL ? cover
+      : "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/selected-cleanup "
+      "(fact-offline-restore-macos-tenant-selected-cleanup) and the finalize "
+      "and promote suites; not covered: the lost FINALIZE begin and the "
+      "unlink restart through the dispatcher, the foreign survivor, the "
+      "sibling row drift, the published-generation check");
   return;
 #endif
   const gchar *mode = data;
@@ -10266,7 +10379,12 @@ static void
 test_tenant_commit_v5_dispatch_restart_step (gconstpointer data)
 {
 #if defined(__APPLE__)
-  g_test_skip ("runs on Linux only, for the main suite's time budget");
+  g_test_skip ("these 21 restart modes pass on macOS but skip for the main "
+      "suite's time budget; the restart steps are partially covered by "
+      "fact-offline-restore-macos-tenant-resume-one, "
+      "fact-offline-restore-macos-tenant-v5-dispatch (restart, unknown) and "
+      "tenant-commit-resume-v5 (main); not covered: a dispatcher failure "
+      "inside each step followed by a store reopen and a dispatcher resume");
   return;
 #elif !defined(__linux__)
   g_test_skip ("offline restore is Linux-only");
@@ -10407,7 +10525,10 @@ static void
 test_tenant_commit_sync_staged_first (gconstpointer data)
 {
 #ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+  g_test_skip ("offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/commit-sync-staged* (fact-offline-restore-macos-tenant); "
+      "not covered: sibling-unknown, sibling-schema, sibling-foreign, the "
+      "store-level APPLIED check of pending");
   return;
 #endif
   gboolean pending = g_strcmp0 (data, "pending") == 0;
@@ -11178,7 +11299,13 @@ static void
 test_tenant_commit_sync_staged_both (gconstpointer data)
 {
 #ifndef __linux__
-  g_test_skip ("offline restore is Linux-only");
+  const gchar *cover = macos_cover_for (data);
+  g_test_skip (cover != NULL ? cover
+      : "offline restore is Linux-only; partially covered on macOS by "
+      "macos/tenant/commit-sync-staged-both-*, -restart-pending-second and "
+      "-stale (fact-offline-restore-macos-tenant); not covered: "
+      "restart-second, completed-sibling-foreign, "
+      "completed-sibling-stage-content, a stale second graph");
   return;
 #endif
   const gchar *mode = data;
