@@ -81,7 +81,8 @@ source:
   lens_to_recorded, or is one of DOMAIN_ARGUMENTS.  darwin_replacement_main_
   prove, the only caller of its two passes, compares the live copy it makes
   of the journal's stage, and import_darwin_live_main returns the journal's
-  main translated.  Both import compares (IMPORT_COMPARES) read that main
+  main translated through a checked exact call, a present main only
+  (IMPORT_LIVE).  Both import compares (IMPORT_COMPARES) read that main
   through their expected_main parameter, which the two import runs fill by
   import_darwin_live_main before they pass it on.
 - E_LENS_STAGE_REBASE: the one exception to translation.  Only request_for
@@ -626,8 +627,21 @@ WITNESS_LIVE = (
     "rc=WYRELOG_E_POLICY;")
 IMPORT_LIVE = (
     "if(rc==WYRELOG_E_OK){*out_main=graph->expected_main_identity;"
-    "out_main->domain=" + LENS_TO_LIVE + "(&directory.darwin_lens,"
-    "out_main->domain);}")
+    "if(!identity_is_zero(out_main)&&" + LENS_TO_LIVE_EXACT
+    + "(&directory.darwin_lens,graph->expected_main_identity.domain,"
+    "&out_main->domain)!=WYRELOG_E_OK){"
+    "*out_main=(WylFactArtifactInventoryIdentity){0};"
+    "rc=WYRELOG_E_POLICY;}}")
+# The present-gated exact translation as the formatter lays it out, for the
+# self-test mutants.
+IMPORT_EXACT = (
+    "    if (!identity_is_zero (out_main)\n"
+    "        && " + LENS_TO_LIVE_EXACT + " (&directory.darwin_lens,\n"
+    "        graph->expected_main_identity.domain, &out_main->domain)\n"
+    "        != WYRELOG_E_OK) {\n"
+    "      *out_main = (WylFactArtifactInventoryIdentity) { 0 };\n"
+    "      rc = WYRELOG_E_POLICY;\n"
+    "    }\n")
 IMPORT_COMPARES = ("import_check_destination",
                    "tenant_import_check_destination")
 IMPORT_COMPARE = "!" + IDENTITY_EQUAL + "(&authority.main_identity,"\
@@ -719,7 +733,8 @@ def check_rule4(views: dict[str, str], bodies: dict[str, dict[str, str]]):
     if IMPORT_LIVE not in flat(body(coordinator, COORDINATOR,
                                     "import_darwin_live_main")):
         raise ContractError(f"{code}: import_darwin_live_main must return the"
-                            " journal's main through lens_to_live")
+                            " journal's main through a checked"
+                            " lens_to_live_exact")
     for name in IMPORT_COMPARES:
         text = flat(body(coordinator, COORDINATOR, name))
         if (text.count(IMPORT_COMPARE) != 1
@@ -781,7 +796,7 @@ ANCHOR_USE = re.compile(
     r"|wyl_fact_graph_directory_(?:capture|compare)_darwin_replacement\w*"
     r"|darwin_replacement\w*|wyl_fact_graph_restore_darwin_\w+"
     r"|wyl_fact_graph_directory_restore_inventory|" + LENS_TO_LIVE
-    + r"|darwin_post_publish_shape|tenant_finalize_shapes"
+    + r"(?:_exact)?|darwin_post_publish_shape|tenant_finalize_shapes"
     r"|tenant_darwin_(?:companion|select)_evidence|tenant_v8_absorb_wal"
     r"|wyl_fact_offline_restore_stage_new|collect_inventory|recover_unbound"
     r"|open_provider|darwin_prove_undecided|verify_completed_stage_absent"
@@ -1262,8 +1277,26 @@ BANNED = [
          " staged_main->domain,\n      0);\n")),
      "E_LENS_TRANSLATION"),
     ("the imported main left recorded", COORDINATOR,
-     _replace("    out_main->domain = wyl_fact_graph_darwin_lens_to_live\n"
-              "          (&directory.darwin_lens, out_main->domain);\n", ""),
+     _replace(IMPORT_EXACT, ""), "E_LENS_TRANSLATION"),
+    ("the imported main translated loosely", COORDINATOR,
+     _replace(IMPORT_EXACT,
+              "    out_main->domain = wyl_fact_graph_darwin_lens_to_live\n"
+              "          (&directory.darwin_lens, out_main->domain);\n"),
+     "E_LENS_TRANSLATION"),
+    ("the imported main translation result ignored", COORDINATOR,
+     _replace(IMPORT_EXACT,
+              "    if (!identity_is_zero (out_main))\n"
+              "      (void) wyl_fact_graph_darwin_lens_to_live_exact\n"
+              "            (&directory.darwin_lens,\n"
+              "          graph->expected_main_identity.domain,"
+              " &out_main->domain);\n"),
+     "E_LENS_TRANSLATION"),
+    ("the imported main kept on a refusal", COORDINATOR,
+     _replace("      *out_main = (WylFactArtifactInventoryIdentity) { 0 };\n",
+              ""),
+     "E_LENS_TRANSLATION"),
+    ("the imported main translated without the present gate", COORDINATOR,
+     _replace("    if (!identity_is_zero (out_main)\n        && ", "    if ("),
      "E_LENS_TRANSLATION"),
     ("the stage rebased while undecided", ROLLBACK,
      _replace("  if (rc == WYRELOG_E_POLICY && rollback->journal.decision\n"
