@@ -15467,6 +15467,7 @@ restore_replacement_darwin_evidence_cases (BackupFixture *fixture,
 }
 
 #if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+static void test_graph_commit_promote_macos (gconstpointer data);
 static void test_graph_commit_published_macos (gconstpointer data);
 #endif
 
@@ -15504,8 +15505,14 @@ static void test_graph_restore_replacement_reservation(gconstpointer data) {
 #endif
 #ifndef __linux__
   if (darwin_carry) {
+#if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+    test_graph_commit_promote_macos (data);
+#elif defined(__APPLE__)
+    g_test_skip ("the macOS evidence carry needs WYL_TEST_HANDLE_SEAMS");
+#else
     g_test_skip ("graph restore select, finalize and promote drivers run "
         "only on Linux");
+#endif
     return;
   }
 #endif
@@ -31728,6 +31735,37 @@ promote_restart (BackupFixture *fixture)
       ==, WYRELOG_E_OK);
   select_reopen_policy (fixture);
 }
+
+/* zeta's stored carry rewritten through SQL: the pending replacement row's
+ * evidence, or the restore_selected record's.  Triggers are disabled on the
+ * connection for the one statement, not dropped, so the store still reopens
+ * with every guard in place. */
+static void
+promote_forge_carry (BackupFixture *fixture, gboolean row, GBytes *evidence)
+{
+  sqlite3 *db = wyl_policy_store_get_db (fixture->policy);
+  gint previous = 0;
+  g_assert_cmpint (sqlite3_db_config (db, SQLITE_DBCONFIG_ENABLE_TRIGGER, -1,
+      &previous), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_db_config (db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0,
+      NULL), ==, SQLITE_OK);
+  sqlite3_stmt *update = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (db, row
+      ? "UPDATE fact_graph_restore_replacements SET darwin_operation_evidence="
+      "?1 WHERE tenant_id='tenant-a' AND graph_id='zeta';"
+      : "UPDATE fact_graph_provisioning SET darwin_operation_evidence=?1 "
+      "WHERE tenant_id='tenant-a' AND graph_id='zeta' "
+      "AND phase='restore_selected';", -1, &update, NULL), ==, SQLITE_OK);
+  gsize length = 0;
+  gconstpointer bytes = g_bytes_get_data (evidence, &length);
+  g_assert_cmpint (sqlite3_bind_blob (update, 1, bytes, (int) length,
+      SQLITE_TRANSIENT), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (update), ==, SQLITE_DONE);
+  g_assert_cmpint (sqlite3_changes (db), ==, 1);
+  g_assert_cmpint (sqlite3_finalize (update), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_db_config (db, SQLITE_DBCONFIG_ENABLE_TRIGGER,
+      previous, NULL), ==, SQLITE_OK);
+}
 #endif
 
 /* macOS (#1303 U5-11): promotion, called directly on a FINALIZED graph
@@ -31789,6 +31827,12 @@ promote_restart (BackupFixture *fixture)
  *   promote-row-without-evidence
  *     the record or the row evidence rewritten, the row's also with zeta
  *     quiesced by another owner | POLICY | sel+2 | -
+ *   darwin-evidence-carry (the Linux path of that name)
+ *     the store reopened after selection, FINALIZE and promotion; the
+ *     guards refuse an SQL rewrite of the carry; the restore_selected
+ *     record forged before FINALIZE, the row before promotion, each
+ *     restored after its refusal | POLICY, POLICY, then OK | promoted, the
+ *     ACTIVE record with the stored evidence | -
  *
  * A locator refusal is a policy refusal; a changed journal or row, and a
  * quiescence held elsewhere, is BUSY. */
@@ -32343,6 +32387,62 @@ test_graph_commit_promote_macos (gconstpointer data)
       g_assert_null (committed.operation_uuid);
       wyl_fact_graph_quiescence_token_release (held);
     }
+    retry = FALSE;
+  } else if (g_str_equal (mode, "darwin-evidence-carry")) {
+    /* One captured evidence value carried from the companion row through
+     * selection, FINALIZE and promotion, with the store reopened after
+     * each step: the pending replacement row and the restore_selected
+     * record, then the ACTIVE record, store the same bytes.  The guards
+     * refuse a rewrite of the stored carry; past them, a carry forged
+     * between steps is refused by the next step before the namespace is
+     * read, and the step passes once the bytes are restored. */
+    g_autoptr (GBytes) forged = darwin_flip_evidence (stored,
+            replacement_uuid, 48);
+    select_reopen_policy (&fixture);
+    assert_finalize_records (&fixture, &expect);
+    sqlite3 *db = wyl_policy_store_get_db (fixture.policy);
+    assert_restore_sql_rejected (db, "UPDATE fact_graph_provisioning SET "
+        "darwin_operation_evidence=NULL WHERE phase='restore_selected';",
+        "restore selection is recovery owned");
+    assert_restore_sql_rejected (db, "UPDATE fact_graph_restore_replacements "
+        "SET darwin_operation_evidence=NULL;",
+        "invalid restore replacement update");
+    /* A restore_selected record forged before FINALIZE. */
+    promote_forge_carry (&fixture, FALSE, forged);
+    rc = finalize_run (&fixture, &probe, operation, selected, &committed);
+    g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
+    assert_finalize_points (&probe, none);
+    g_assert_cmpuint (probe.main_read_hits, ==, 0);
+    g_assert_null (committed.operation_uuid);
+    assert_finalize_journal (&fixture, &expect, selected, NULL);
+    wyl_policy_graph_restore_replacement_record_free (companion_row
+          (&fixture, operation, "selected_pending_cleanup", stored));
+    assert_select_zeta_record (&fixture, replacement_uuid,
+        WYL_POLICY_GRAPH_PROVISIONING_RESTORE_SELECTED, forged);
+    promote_forge_carry (&fixture, FALSE, stored);
+    select_reopen_policy (&fixture);
+    finalized_setup (&fixture, &probe, &expect, &finalized);
+    select_reopen_policy (&fixture);
+    assert_finalize_records (&fixture, &expect);
+    /* A pending replacement row forged before promotion. */
+    promote_forge_carry (&fixture, TRUE, forged);
+    rc = promote_run (&fixture, &probe, operation, finalized_revision,
+            &committed);
+    g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
+    assert_finalize_points (&probe, none);
+    g_assert_cmpuint (probe.main_read_hits, ==, 0);
+    g_assert_null (committed.operation_uuid);
+    assert_finalize_journal (&fixture, &expect, finalized_revision, NULL);
+    wyl_policy_graph_restore_replacement_record_free (companion_row
+          (&fixture, operation, "selected_pending_cleanup", forged));
+    assert_select_zeta_record (&fixture, replacement_uuid,
+        WYL_POLICY_GRAPH_PROVISIONING_RESTORE_SELECTED, stored);
+    promote_forge_carry (&fixture, TRUE, stored);
+    select_reopen_policy (&fixture);
+    /* Promoted two past FINALIZED; the ACTIVE record keeps the bytes. */
+    assert_promoted (&fixture, &probe, &expect);
+    select_reopen_policy (&fixture);
+    assert_promote_policy (&fixture, &expect, NULL);
     retry = FALSE;
   } else {
     g_assert_not_reached ();

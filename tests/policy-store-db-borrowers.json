@@ -23,7 +23,7 @@
     "tests/test-decide.c": 1,
     "tests/test-fact-graph-restore-reconcile.c": 1,
     "tests/test-fact-graph-seal.c": 9,
-    "tests/test-fact-offline-backup-source.c": 103,
+    "tests/test-fact-offline-backup-source.c": 105,
     "tests/test-fact-offline-restore-journal-store.c": 51,
     "tests/test-fact-provisioning-run.c": 6,
     "tests/test-fact-reconcile-move.c": 2,
