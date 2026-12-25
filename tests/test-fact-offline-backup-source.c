@@ -3794,6 +3794,7 @@ session_fixture_clear (SessionFixture *f)
     g_clear_pointer (&f->snapshots[i], wyl_fact_graph_snapshot_unref);
   g_clear_object (&f->cancel);
   g_clear_pointer (&f->journal_before, g_bytes_unref);
+  wyl_fact_offline_restore_journal_clear (&f->committed);
   destination_capture_clear (&f->capture);
   fixture_clear (&f->fixture);
 }
@@ -6174,6 +6175,8 @@ test_graph_staging_coordinator (gconstpointer data)
     session_assert_files_unchanged (&f, current);
   }
   if (!failure) {
+    /* The preflight job overwrites its out parameter without freeing it. */
+    wyl_fact_offline_restore_journal_clear (&f.committed);
     f.mode = "success";
     f.record_preflight = TRUE;
     g_assert_cmpint (wyl_fact_offline_restore_validation_session_new_for_preflight
