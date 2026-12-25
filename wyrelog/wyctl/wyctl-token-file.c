@@ -860,20 +860,29 @@ wyctl_token_file_cleanup_status (gboolean name_gone,
 }
 
 #ifdef G_OS_WIN32
+/* Set the attributes of the file open as H, which needs
+ * FILE_WRITE_ATTRIBUTES. The zeroed times leave the file's own unchanged. */
+static gboolean
+wyctl_token_file_windows_set_attributes (HANDLE h, DWORD attributes)
+{
+  FILE_BASIC_INFO basic;
+  memset (&basic, 0, sizeof basic);
+  basic.FileAttributes = attributes;
+  return SetFileInformationByHandle (h, FileBasicInfo, &basic,
+             sizeof basic) != 0;
+}
+
 /* Remove a protected file this process just created through H and failed to
  * finish, then close H. The file was created read-only, so that attribute
- * is cleared first (zeroed times leave them unchanged; H has GENERIC_WRITE,
- * which includes FILE_WRITE_ATTRIBUTES). The delete disposition is attempted
- * even if that fails, since some filesystems ignore the attribute, and its
- * result decides. */
+ * is cleared first (H has GENERIC_WRITE, which includes
+ * FILE_WRITE_ATTRIBUTES). The delete disposition is attempted even if that
+ * fails, since some filesystems ignore the attribute, and its result
+ * decides. */
 static WyctlTokenFileStatus
 wyctl_token_file_windows_discard_handle (HANDLE h,
     WyctlTokenFileStatus failed)
 {
-  FILE_BASIC_INFO basic;
-  memset (&basic, 0, sizeof basic);
-  basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-  (void) SetFileInformationByHandle (h, FileBasicInfo, &basic, sizeof basic);
+  (void) wyctl_token_file_windows_set_attributes (h, FILE_ATTRIBUTE_NORMAL);
   FILE_DISPOSITION_INFO disposition = { TRUE };
   /* A successful disposition means the name goes when the last handle to the
    * file closes, not that it is already removed: a handle another process of
@@ -1426,6 +1435,11 @@ wyctl_token_file_remove_protected (const gchar *path)
 #endif
 }
 
+/* Remove the first file of a pair whose second write failed, if PATH is
+ * still that file. On Windows it is read-only by now, which refuses the
+ * delete, so once its identity is known the attribute is cleared through
+ * the same handle (#1643). If the delete then fails, the attribute is put
+ * back: the file is complete, and stays a valid protected token. */
 static gboolean
 wyctl_token_file_remove_if_same_file (const gchar *path,
     guint64 file_id_a, guint64 file_id_b)
@@ -1435,8 +1449,9 @@ wyctl_token_file_remove_if_same_file (const gchar *path,
   if (!wyctl_token_file_windows_parent_anchor_open (path, &anchor))
     return FALSE;
   HANDLE handle = CreateFileW (anchor.child_path,
-          DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-          NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+          DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+          FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+          NULL);
   if (handle == INVALID_HANDLE_VALUE ||
       wyctl_token_file_windows_handle_is_reparse (handle)) {
     if (handle != INVALID_HANDLE_VALUE)
@@ -1449,9 +1464,16 @@ wyctl_token_file_remove_if_same_file (const gchar *path,
       && info.dwVolumeSerialNumber == (DWORD) file_id_a
       && (((guint64) info.nFileIndexHigh << 32) | info.nFileIndexLow)
       == file_id_b;
+  gboolean cleared_readonly = same
+      && (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0
+      && wyctl_token_file_windows_set_attributes (handle,
+          FILE_ATTRIBUTE_NORMAL);
   FILE_DISPOSITION_INFO disposition = { TRUE };
   gboolean removed = same && WYCTL_TOKEN_FILE_DISPOSE_FILE (handle,
           &disposition);
+  if (!removed && cleared_readonly)
+    (void) wyctl_token_file_windows_set_attributes (handle,
+        info.dwFileAttributes);
   CloseHandle (handle);
   wyctl_token_file_windows_parent_anchor_clear (&anchor);
   return removed;
@@ -1476,6 +1498,15 @@ wyctl_token_file_remove_if_same_file (const gchar *path,
   return removed && durable;
 #endif
 }
+
+#if defined (WYL_TEST_WYCTL_TOKEN_FILE_WINDOWS) && defined (G_OS_WIN32)
+gboolean
+wyctl_token_file_windows_test_remove_if_same_file (const gchar *path,
+    guint64 file_id_a, guint64 file_id_b)
+{
+  return wyctl_token_file_remove_if_same_file (path, file_id_a, file_id_b);
+}
+#endif
 
 WyctlTokenFileStatus
 wyctl_token_file_write_pair_protected (const gchar *refresh_path,
