@@ -357,12 +357,23 @@ if host_machine.system() != 'windows'
   test('posix-errno-capability', test_posix_errno_capability)
 endif
 
+# #1303: on macOS, interposes fstat, fstatat, stat and lstat so a test can
+# report a foreign owner for one inode without privileges.  Linked normally:
+# dyld applies a loaded image's __DATA,__interpose tuples to every other
+# image.  Empty elsewhere.
+darwin_foreign_owner = []
 if host_machine.system() == 'darwin'
+  darwin_foreign_owner = shared_library('darwin-foreign-owner',
+    'darwin-foreign-owner.c',
+    dependencies : [glib_dep],
+    install : false,
+  )
   test_fact_graph_locator_macos = executable(
     'test-fact-graph-locator-macos',
     'test-fact-graph-locator-macos.c',
     include_directories : include_directories('../wyrelog'),
     dependencies : [wyrelog_dep],
+    link_with : darwin_foreign_owner,
   )
   test('fact-graph-locator-macos', test_fact_graph_locator_macos)
 endif
@@ -2721,6 +2732,7 @@ if host_machine.system() == 'darwin'
     include_directories : include_directories('../wyrelog'),
     c_args : fact_test_support_c_args,
     dependencies : [wyrelog_dep] + fact_test_support_deps,
+    link_with : darwin_foreign_owner,
   )
   test('fact-artifact-transition-posix-lens',
     test_fact_artifact_transition_posix_lens)
