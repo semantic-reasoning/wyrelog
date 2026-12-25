@@ -43,13 +43,13 @@ skip off macOS; most also need `WYL_TEST_HANDLE_SEAMS`.
 | 9g  | tenant-replacement-reserve                 | partial   | message |
 | 9h  | tenant-companion-sync                      | partial   | message |
 | 9i  | tenant-replacement-select                  | partial   | message |
-| 10  | restore-unseal-recovery/published-receipt- | since:    | port    |
-|     | sealed-{since,open}                        | partial   |         |
-|     |                                            | open: gap |         |
+| 10  | restore-unseal-recovery/published-receipt- | covered   | ported  |
+|     | sealed-{since,open}                        |           |         |
 | 11  | restore-replacement-darwin-evidence-carry  | partial   | port    |
 
 Action "message": the skip message names the partial macOS coverage.
-Action "port": to be ported to macOS (#1303).
+Action "port": to be ported to macOS (#1303). Action "ported": ported to
+macOS; the row's entry names the macOS paths.
 
 ## Row 1: restore-daemon-http-lifecycle
 
@@ -413,22 +413,21 @@ One function registered under nine prefixes, all in suite main.
     OK at the same engine generation; a policy-only seal
     (`wyl_policy_store_seal_fact_graph`) leaves the runtime open; the replay
     gives POLICY and leaves the runtime closed and not queryable (#1569).
-- **macOS.** `test_graph_commit_published_macos`, suite main:
-  - `macos/commit-published-stale-replay`: a policy-only seal after a lost
-    response, on a runtime never opened; replay gives POLICY; runtime empty
-    and closed; SEALED with compatibility set.
-  - `macos/commit-published-seal-race`: a full-sequencer seal injected
-    before the unseal; POLICY; generation equal to the seal's; runtime
-    closed; receipt committed.
-- **Verdict.** `since` partial: the two cases cover the POLICY refusal, the
-  SEALED state with compatibility, and a closed runtime after both a full and
-  a policy-only seal. Missing: a full seal after a completed promotion, with
-  an opened runtime evicted by the seal, asserted before the replay. `open`
-  gap: no macOS case seals in policy only while the runtime is open, accepts
-  the early replay while ACTIVE, or asserts that the replay closes and evicts
-  the runtime.
-- **Action.** To be ported to macOS (#1303): `open` first; `since` also
-  becomes covered by the port.
+- **macOS.** Covered by
+  `restore-unseal-recovery/published-receipt-sealed-since` and
+  `restore-unseal-recovery/published-receipt-sealed-open`
+  (`fact-offline-restore-unseal-recovery`), which run the macOS published
+  proof on the same paths, with seams. After a completed promotion leaves
+  the graph READY, OPEN and queryable, `since` seals by
+  `wyl_fact_graph_seal` (runtime closed, not queryable) and `open` replays
+  while ACTIVE (OK at the same engine generation), then seals in policy
+  only (runtime still open). The replay gives POLICY with no output; the
+  graph stays SEALED with `sealed_compatibility` set at the seal's
+  generation, and the runtime is closed and not queryable (#1569). Related:
+  `macos/commit-published-stale-replay` and
+  `macos/commit-published-seal-race`, suite main.
+- **Verdict.** Covered.
+- **Action.** Ported to macOS (#1303).
 
 ## Row 11: restore-replacement-darwin-evidence-carry
 

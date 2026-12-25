@@ -15447,6 +15447,10 @@ restore_replacement_darwin_evidence_cases (BackupFixture *fixture,
   wyl_policy_offline_restore_record_free (published);
 }
 
+#if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+static void test_graph_commit_published_macos (gconstpointer data);
+#endif
+
 static void test_graph_restore_replacement_reservation(gconstpointer data) {
   gboolean ambiguous_commit = g_strcmp0(data, "commit-response") == 0;
   gboolean schema_transition = g_strcmp0(data, "schema-transition") == 0;
@@ -15462,7 +15466,14 @@ static void test_graph_restore_replacement_reservation(gconstpointer data) {
       == 0 || seal_open;
 #ifndef __linux__
   if (seal_replay) {
+#if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+    test_graph_commit_published_macos (data);
+#elif defined(__APPLE__)
+    g_test_skip ("the macOS published receipt replay needs "
+        "WYL_TEST_HANDLE_SEAMS");
+#else
     g_test_skip ("the Linux published proof replays a receipt");
+#endif
     return;
   }
 #endif
@@ -33120,8 +33131,26 @@ assert_published (BackupFixture *fixture, FinalizeProbe *probe,
  *     and before the unseal (#1303 U5-15a) | POLICY, still sealed at the
  *     seal's generation, the runtime as the seal left it, closed, and the
  *     receipt unchanged | unsealed again
+ *   published-receipt-sealed-since, published-receipt-sealed-open
+ *     promoted, zeta READY; sealed by the full sequencer, or in policy
+ *     only with the runtime open after a replay while ACTIVE (OK) (#1569)
+ *     | POLICY, still sealed at the seal's generation, the runtime closed
+ *     and not queryable | -
  *   published-quiescence-held
  *     zeta quiesced by another owner | BUSY | released */
+#if defined(__APPLE__) && defined(WYL_TEST_HANDLE_SEAMS)
+/* A builder for a graph whose lazy store does not exist yet. */
+static wyrelog_error_t
+published_build_absent (const WylFactGraphKey *key, WylEngine **out_engine,
+    gpointer data)
+{
+  (void) key;
+  (void) data;
+  *out_engine = NULL;
+  return WYRELOG_E_NOT_FOUND;
+}
+#endif
+
 static void
 test_graph_commit_published_macos (gconstpointer data)
 {
@@ -33475,6 +33504,105 @@ test_graph_commit_published_macos (gconstpointer data)
     g_assert_cmpint (wyl_policy_store_unseal_fact_graph (fixture.policy,
         "tenant-a", "zeta"), ==, WYRELOG_E_OK);
     assert_promote_policy (&fixture, &expect, NULL);
+  } else if (g_str_equal (mode, "published-receipt-sealed-since")
+      || g_str_equal (mode, "published-receipt-sealed-open")) {
+    /* The receipt outlives the graph's later lifecycle (#1569).  After a
+     * completed promotion leaves zeta READY, OPEN and queryable, a seal by
+     * the full sequencer evicts the runtime, and a seal in policy alone
+     * leaves it open.  Either way the replay of the published proof
+     * refuses the sealed graph and writes no authority, and the runtime is
+     * closed and not queryable afterwards.  With the runtime open, a replay
+     * while zeta is still ACTIVE keeps the early accept: OK, with no
+     * rebuild. */
+    gboolean seal_open = g_str_has_suffix (mode, "-open");
+    finalized_setup (&fixture, &probe, &expect, &finalized);
+    WylFactOfflineRestoreJournal promoted = { 0 };
+    g_assert_cmpint (promote_run (&fixture, &probe, operation,
+        finalized_revision, &promoted), ==, WYRELOG_E_OK);
+    assert_promote_applied (&fixture, &expect, &promoted);
+    wyl_fact_offline_restore_journal_clear (&promoted);
+    WylFactGraphKey key = { 0 };
+    g_assert_cmpint (wyl_fact_graph_key_init (&key, "tenant-a", "zeta"), ==,
+        WYRELOG_E_OK);
+    WylFactGraphRuntimeStatus status = { 0 };
+    if (seal_open) {
+      WylFactGraphRuntimeStatus ready = { 0 };
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &key, &ready), ==, WYRELOG_E_OK);
+      rc = published_run (&fixture, &probe, &finalized, &committed);
+      g_assert_cmpint (rc, ==, WYRELOG_E_OK);
+      assert_finalize_points (&probe, unsealed);
+      assert_promote_applied (&fixture, &expect, &committed);
+      wyl_fact_offline_restore_journal_clear (&committed);
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &key, &status), ==, WYRELOG_E_OK);
+      g_assert_cmpuint (status.engine_generation, ==,
+          ready.engine_generation);
+      wyl_fact_graph_runtime_status_clear (&status);
+      wyl_fact_graph_runtime_status_clear (&ready);
+      g_assert_cmpint (wyl_policy_store_seal_fact_graph (fixture.policy,
+          "tenant-a", "zeta"), ==, WYRELOG_E_OK);
+      assert_promote_runtime (&fixture, WYL_FACT_GRAPH_RUNTIME_READY,
+          WYL_FACT_GRAPH_ADMISSION_OPEN, TRUE);
+    } else {
+      wyl_policy_fact_graph_info_t info = {
+        .tenant_id = "tenant-a", .graph_id = "zeta",
+      };
+      g_auto (WylFactGraphSealOutcome) outcome = { 0 };
+      g_assert_cmpint (wyl_fact_graph_seal (fixture.policy, &info,
+          fixture.runtime, 0, &outcome), ==, WYRELOG_E_OK);
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &key, &status), ==, WYRELOG_E_OK);
+      g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+      g_assert_false (status.queryable);
+      wyl_fact_graph_runtime_status_clear (&status);
+    }
+    WylPolicyGraphAuthorityRecord *graph = NULL;
+    g_assert_cmpint (wyl_policy_store_read_graph_authority (fixture.policy,
+        "tenant-a", "zeta", &graph), ==, WYRELOG_E_OK);
+    g_assert_cmpint (graph->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+    const guint64 sealed_generation = graph->lifecycle_generation;
+    wyl_policy_graph_authority_record_free (graph);
+    /* A refusal clears the caller's output, even one left filled. */
+    committed.operation_uuid = g_strdup (operation);
+    rc = published_run (&fixture, &probe, &finalized, &committed);
+    g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
+    g_assert_null (committed.operation_uuid);
+    g_assert_null (committed.graphs);
+    g_assert_cmpint (wyl_policy_store_read_graph_authority (fixture.policy,
+        "tenant-a", "zeta", &graph), ==, WYRELOG_E_OK);
+    g_assert_cmpint (graph->lifecycle_state, ==,
+        WYL_POLICY_GRAPH_LIFECYCLE_SEALED);
+    g_assert_true (graph->sealed_compatibility);
+    g_assert_cmpuint (graph->lifecycle_generation, ==, sealed_generation);
+    wyl_policy_graph_authority_record_free (graph);
+    g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+          (fixture.runtime, &key, &status), ==, WYRELOG_E_OK);
+    g_assert_cmpint (status.admission, ==, WYL_FACT_GRAPH_ADMISSION_CLOSED);
+    g_assert_false (status.queryable);
+    if (seal_open)
+      g_assert_cmpint (status.state, ==, WYL_FACT_GRAPH_RUNTIME_EVICTED);
+    wyl_fact_graph_runtime_status_clear (&status);
+    if (!seal_open) {
+      /* After a restart, an entry published before its lazy store exists
+       * is EMPTY and may admit: the refusal closes and evicts it too. */
+      promote_restart (&fixture);
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_refresh
+            (fixture.runtime, &key, published_build_absent, NULL, NULL), ==,
+          WYRELOG_E_NOT_FOUND);
+      assert_promote_runtime (&fixture, WYL_FACT_GRAPH_RUNTIME_EMPTY,
+          WYL_FACT_GRAPH_ADMISSION_OPEN, FALSE);
+      rc = published_run (&fixture, &probe, &finalized, &committed);
+      g_assert_cmpint (rc, ==, WYRELOG_E_POLICY);
+      g_assert_cmpint (wyl_fact_graph_runtime_manager_get_status
+            (fixture.runtime, &key, &status), ==, WYRELOG_E_OK);
+      g_assert_cmpint (status.admission, ==,
+          WYL_FACT_GRAPH_ADMISSION_CLOSED);
+      wyl_fact_graph_runtime_status_clear (&status);
+    }
+    wyl_fact_graph_key_clear (&key);
+    retry = FALSE;
   } else if (g_str_equal (mode, "published-quiescence-held")) {
     /* A quiescence held elsewhere passes through from the unseal
      * sequencer, after the point, with the output cleared. */

@@ -94,6 +94,35 @@ restore_unseal_policy_active (RestoreUnsealContext *context,
   return WYRELOG_E_OK;
 }
 
+/* Closes the graph's runtime entry, drains it and evicts it: prepare, then
+ * drain, then evict.  Even if drain reports a timeout, the entry is made
+ * unavailable before the preparation is released.  The caller holds the
+ * root writer lease. */
+static wyrelog_error_t
+restore_evict_runtime (WylFactGraphRuntimeManager *runtime,
+    const WylFactGraphKey *key, gint64 drain_timeout_us)
+{
+  WylFactGraphUnsealPreparation preparation = { 0 };
+  wyrelog_error_t rc = wyl_fact_graph_runtime_unseal_prepare (runtime, key,
+          &preparation);
+  WylFactGraphRuntimeStatus drained = { 0 };
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_runtime_manager_drain (runtime, key,
+            drain_timeout_us, &drained);
+  wyl_fact_graph_runtime_status_clear (&drained);
+  if (preparation.entry != NULL) {
+    gboolean evicted = FALSE;
+    wyrelog_error_t evict_rc =
+        wyl_fact_graph_runtime_manager_evict_closed (runtime, key, &evicted);
+    if (evict_rc == WYRELOG_E_NOT_FOUND)
+      evict_rc = WYRELOG_E_OK;
+    if (rc == WYRELOG_E_OK)
+      rc = evict_rc;
+  }
+  wyl_fact_graph_runtime_unseal_preparation_clear (&preparation);
+  return rc;
+}
+
 static wyrelog_error_t
 restore_unseal_graph (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactGraphRuntimeManager *runtime, const gchar *tenant_id,
@@ -143,32 +172,11 @@ restore_unseal_graph (wyl_policy_store_t *policy, const gchar *fact_root,
     wyl_fact_graph_runtime_status_clear (&current);
     if (rc == WYRELOG_E_NOT_FOUND)
       rc = WYRELOG_E_OK;
-    if (rc == WYRELOG_E_OK && had_entry) {
-      WylFactGraphUnsealPreparation preparation = { 0 };
-      rc = wyl_fact_graph_runtime_unseal_prepare (runtime, &key,
-              &preparation);
-      WylFactGraphRuntimeStatus drained = { 0 };
-      if (rc == WYRELOG_E_OK)
-        rc = wyl_fact_graph_runtime_manager_drain (runtime, &key,
-                drain_timeout_us, &drained);
-      wyl_fact_graph_runtime_status_clear (&drained);
-      /* The restored file supersedes any engine retained by the closed
-       * runtime. Evict it before the normal unseal sequencer so an ACTIVE
-       * policy row is eligible for exact recovery and replay. Even if drain
-       * reports a timeout, make the entry unavailable before releasing the
-       * preparation. */
-      if (preparation.entry != NULL) {
-        gboolean evicted = FALSE;
-        wyrelog_error_t evict_rc =
-            wyl_fact_graph_runtime_manager_evict_closed (runtime, &key,
-                &evicted);
-        if (evict_rc == WYRELOG_E_NOT_FOUND)
-          evict_rc = WYRELOG_E_OK;
-        if (rc == WYRELOG_E_OK)
-          rc = evict_rc;
-      }
-      wyl_fact_graph_runtime_unseal_preparation_clear (&preparation);
-    }
+    /* The restored file supersedes any engine retained by the closed
+     * runtime. Evict it before the normal unseal sequencer so an ACTIVE
+     * policy row is eligible for exact recovery and replay. */
+    if (rc == WYRELOG_E_OK && had_entry)
+      rc = restore_evict_runtime (runtime, &key, drain_timeout_us);
     WylFactGraphUnsealOutcome outcome = { 0 };
     if (rc == WYRELOG_E_OK)
       rc = wyl_fact_graph_unseal_recovery_with_root_lease (policy, fact_root,
@@ -8435,6 +8443,38 @@ darwin_promote_selected (wyl_policy_store_t *policy, const gchar *fact_root,
   return rc;
 }
 
+/* A refused replay of a sealed graph: closes and evicts a live runtime
+ * under the root writer lease (#1569) and unseals nothing.  A missing
+ * entry, or an EMPTY entry whose admission is already closed, holds no
+ * engine and admits nothing, and is left as it is.  An EMPTY entry may be
+ * published open before its lazy store exists, so that one is evicted.
+ * POLICY, or the lease's or the eviction's error. */
+static wyrelog_error_t
+darwin_published_evict_sealed (const gchar *fact_root,
+    WylFactGraphRuntimeManager *runtime,
+    const WylFactOfflineRestoreJournal *finalized, gint64 drain_timeout_us)
+{
+  WylFactRootWriterLease *root_lease = NULL;
+  wyrelog_error_t rc = wyl_fact_root_writer_lease_acquire (fact_root,
+          &root_lease);
+  WylFactGraphKey key = { 0 };
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_key_init (&key, finalized->tenant_id,
+            finalized->selected_graph_id);
+  WylFactGraphRuntimeStatus current = { 0 };
+  if (rc == WYRELOG_E_OK)
+    rc = wyl_fact_graph_runtime_manager_get_status (runtime, &key, &current);
+  if (rc == WYRELOG_E_OK && (current.state != WYL_FACT_GRAPH_RUNTIME_EMPTY
+      || current.admission != WYL_FACT_GRAPH_ADMISSION_CLOSED))
+    rc = restore_evict_runtime (runtime, &key, drain_timeout_us);
+  wyl_fact_graph_runtime_status_clear (&current);
+  if (rc == WYRELOG_E_NOT_FOUND)
+    rc = WYRELOG_E_OK;
+  wyl_fact_graph_key_clear (&key);
+  g_clear_pointer (&root_lease, wyl_fact_root_writer_lease_release);
+  return rc == WYRELOG_E_OK ? WYRELOG_E_POLICY : rc;
+}
+
 /* The macOS published proof of a promoted graph restore (ADR 0006,
  * "Restore replacement evidence").  A direct caller must pass the current
  * FINALIZED journal: anything else is refused (POLICY) before the store is
@@ -8447,7 +8487,8 @@ darwin_promote_selected (wyl_policy_store_t *policy, const gchar *fact_root,
  * a receipt that does not match the journal is POLICY.  The receipt is
  * terminal and outlives the graph's later lifecycle, so the graph must
  * still be ACTIVE and unsealed in policy, as promotion left it: anything
- * else is a stale replay (POLICY) and nothing is unsealed.  This reads only
+ * else is a stale replay (POLICY) and nothing is unsealed, but a live
+ * runtime of the sealed graph is closed and evicted (#1569).  This reads only
  * the receipt and the graph authority before the unseal; the unseal reads
  * the ACTIVE evidence and opens the main by identity.  Nothing re-proves
  * TERMINAL or the main's bytes: the graph is live, and a WAL and writes are
@@ -8514,7 +8555,8 @@ darwin_published_prove_terminal (wyl_policy_store_t *policy,
   if (rc == WYRELOG_E_OK
       && (authority->lifecycle_state != WYL_POLICY_GRAPH_LIFECYCLE_ACTIVE
       || authority->sealed_compatibility))
-    rc = WYRELOG_E_POLICY;
+    rc = darwin_published_evict_sealed (fact_root, runtime, finalized,
+            drain_timeout_us);
   wyl_policy_graph_authority_record_free (authority);
   if (rc == WYRELOG_E_OK) {
     *out_committed = terminal;
