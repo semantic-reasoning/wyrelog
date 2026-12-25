@@ -14212,8 +14212,8 @@ static void
 test_graph_populated_schema_transition_roundtrip (gconstpointer data)
 {
   (void) data;
-#if !defined(__linux__)
-  g_test_skip ("offline restore is Linux-only");
+#if !defined(__linux__) && !defined(__APPLE__)
+  g_test_skip ("populated graph restore runs on Linux and macOS");
 #else
 #ifndef WYL_TEST_HANDLE_SEAMS
   if (data != NULL) {
@@ -14309,37 +14309,11 @@ test_graph_populated_schema_transition_roundtrip (gconstpointer data)
       TRUE, 2, FALSE, 0, "none", &mutation), ==, WYRELOG_E_OK);
   wyl_policy_relation_activation_record_free (active);
   g_autoptr (GError) error = NULL;
-  g_autofree gchar *bundle_root = g_dir_make_tmp
+  g_autofree gchar *bundle_root = wyl_test_make_secure_fact_root
         ("restore-populated-bundle-XXXXXX", &error);
   g_assert_no_error (error);
-  g_autofree gchar *manifest_path = g_build_filename (bundle_root,
-          "manifest", NULL);
-  gsize manifest_length = 0;
-  const guint8 *manifest_data = g_bytes_get_data (capture.manifest,
-          &manifest_length);
-  g_assert_true (g_file_set_contents (manifest_path,
-      (const gchar *) manifest_data, manifest_length, &error));
-  g_assert_no_error (error);
-  g_assert_cmpint (g_chmod (manifest_path, 0600), ==, 0);
-  for (guint i = 0; i < capture.completed_graphs->len; i++) {
-    const gchar *id = g_ptr_array_index (capture.completed_graphs, i);
-    GBytes *bytes = g_ptr_array_index (capture.artifact_bytes, i);
-    g_autofree gchar *component = NULL;
-    g_assert_cmpint (wyl_fact_graph_component_encode (id,
-        &component), ==, WYRELOG_E_OK);
-    g_autofree gchar *name = g_strdup_printf ("graph-%s.duckdb", component);
-    g_autofree gchar *path = g_build_filename (bundle_root, name, NULL);
-    gsize length = 0;
-    const gchar *data = g_bytes_get_data (bytes, &length);
-    g_assert_true (g_file_set_contents (path, data, length, &error));
-    g_assert_no_error (error);
-    g_assert_cmpint (g_chmod (path, 0600), ==, 0);
-  }
-  g_autoptr (GChecksum) checksum = g_checksum_new (G_CHECKSUM_SHA256);
-  g_checksum_update (checksum, manifest_data, manifest_length);
   guint8 digest[32];
-  gsize digest_length = sizeof digest;
-  g_checksum_get_digest (checksum, digest, &digest_length);
+  write_bundle_from_capture (bundle_root, &capture, digest);
   g_autoptr (WylFactOfflineBackupBundle) bundle = NULL;
   g_assert_cmpint (wyl_fact_offline_backup_bundle_open (bundle_root,
       digest, &bundle), ==, WYRELOG_E_OK);
@@ -14414,7 +14388,7 @@ test_graph_populated_schema_transition_roundtrip (gconstpointer data)
   g_assert_cmpint (g_rename (prebind_main_path, parked_main), ==, 0);
   g_assert_cmpint (wyl_fact_offline_restore_graph_bind_provisioned_old_run
         (fixture.policy, fixture.root, fixture.runtime, operation, "alpha",
-      revision, 0, &journal), !=, WYRELOG_E_OK);
+      revision, 0, &journal), ==, WYRELOG_E_NOT_FOUND);
   g_assert_null (journal.graphs);
   assert_restore_journal_matches (fixture.policy, operation, prepared_journal);
   g_assert_cmpint (g_rename (parked_main, prebind_main_path), ==, 0);
@@ -14426,9 +14400,10 @@ test_graph_populated_schema_transition_roundtrip (gconstpointer data)
   g_assert_cmpint (g_rename (stage_path, parked_stage), ==, 0);
   g_assert_true (g_file_set_contents (stage_path, "substituted stage", -1,
       NULL));
+  g_assert_cmpint (g_chmod (stage_path, 0600), ==, 0);
   g_assert_cmpint (wyl_fact_offline_restore_graph_bind_provisioned_old_run
         (fixture.policy, fixture.root, fixture.runtime, operation, "alpha",
-      revision, 0, &journal), !=, WYRELOG_E_OK);
+      revision, 0, &journal), ==, WYRELOG_E_POLICY);
   g_assert_null (journal.graphs);
   assert_restore_journal_matches (fixture.policy, operation, prepared_journal);
   g_assert_cmpint (g_remove (stage_path), ==, 0);
@@ -14445,7 +14420,7 @@ test_graph_populated_schema_transition_roundtrip (gconstpointer data)
       SQLITE_DBCONFIG_ENABLE_TRIGGER, triggers_enabled, NULL), ==, SQLITE_OK);
   g_assert_cmpint (wyl_fact_offline_restore_graph_bind_provisioned_old_run
         (fixture.policy, fixture.root, fixture.runtime, operation, "alpha",
-      revision, 0, &journal), !=, WYRELOG_E_OK);
+      revision, 0, &journal), ==, WYRELOG_E_POLICY);
   g_assert_null (journal.graphs);
   assert_restore_journal_matches (fixture.policy, operation, prepared_journal);
   g_assert_cmpint (sqlite3_db_config (policy_db,
@@ -14472,9 +14447,17 @@ test_graph_populated_schema_transition_roundtrip (gconstpointer data)
       ==, SQLITE_OK);
   g_assert_cmpint (sqlite3_db_config (policy_db,
       SQLITE_DBCONFIG_ENABLE_TRIGGER, triggers_enabled, NULL), ==, SQLITE_OK);
+#ifdef __APPLE__
+  /* Darwin refuses the row's operation against its stored evidence. */
   g_assert_cmpint (wyl_fact_offline_restore_graph_bind_provisioned_old_run
         (fixture.policy, fixture.root, fixture.runtime, operation, "alpha",
-      revision, 0, &journal), !=, WYRELOG_E_OK);
+      revision, 0, &journal), ==, WYRELOG_E_POLICY);
+#else
+  /* Linux trusts the row and finds no companion of that name. */
+  g_assert_cmpint (wyl_fact_offline_restore_graph_bind_provisioned_old_run
+        (fixture.policy, fixture.root, fixture.runtime, operation, "alpha",
+      revision, 0, &journal), ==, WYRELOG_E_NOT_FOUND);
+#endif
   g_assert_null (journal.graphs);
   assert_restore_journal_matches (fixture.policy, operation, prepared_journal);
   g_autofree gchar *restore_provisioning_sql = g_strdup_printf (
@@ -14701,7 +14684,7 @@ test_graph_populated_schema_transition_roundtrip (gconstpointer data)
   g_auto (WylFactOfflineRestoreJournal) selected_replay = { 0 };
   g_assert_cmpint (wyl_fact_offline_restore_graph_commit_select_resume_run
         (fixture.policy, fixture.root, fixture.runtime, operation,
-      revision, 0, &selected_replay), !=, WYRELOG_E_OK);
+      revision, 0, &selected_replay), ==, WYRELOG_E_POLICY);
   g_assert_null (selected_replay.graphs);
   g_assert_cmpint (g_remove (foreign_selection_path), ==, 0);
   g_assert_cmpint (wyl_fact_offline_restore_graph_commit_select_resume_run

@@ -532,6 +532,8 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/tenant-provisioned-binding',
             '-x', '/fact-offline-backup-source/tenant-bound-abort',
             '-x', '/fact-offline-backup-source/restore-unseal-recovery',
+            '-x', '/fact-offline-backup-source/restore-populated-graph-schema-transition',
+            '-x', '/fact-offline-backup-source/restore-reserved-graph-abort',
             '-x', '/fact-offline-backup-source/daemon-macos-commit',
             '-x', '/fact-offline-backup-source/daemon-macos-tenant-commit',
             '-x', '/fact-offline-backup-source/daemon-tenant-v8',
@@ -1068,6 +1070,25 @@ if get_option('enable_fact_store').allowed() and \
     args : ['--tap', '-r', '/fact-offline-backup-source/rollback'],
     protocol : 'tap',
     timeout : 300,
+  )
+  # A whole graph restore across a populated schema transition, and its
+  # reserved-replacement abort, on Linux and, since #1303, on macOS.  The
+  # main run above has no time left for whole restores.  One -p each: GLib
+  # prints a TAP plan after every -p path, and meson rejects a second plan.
+  # Each took 3.5 to 4.8 seconds alone and 6.0 seconds run as a pair on
+  # one Apple M2 Max; the timeout leaves room for a loaded runner.
+  test('fact-offline-restore-graph-schema-transition',
+    test_offline_backup_source,
+    args : ['--tap', '-p',
+            '/fact-offline-backup-source/restore-populated-graph-schema-transition'],
+    protocol : 'tap',
+    timeout : 120,
+  )
+  test('fact-offline-restore-graph-reserved-abort', test_offline_backup_source,
+    args : ['--tap', '-p',
+            '/fact-offline-backup-source/restore-reserved-graph-abort'],
+    protocol : 'tap',
+    timeout : 120,
   )
   # The Windows secure-bridge row names its suites explicitly and cannot run
   # the whole binary (its POSIX cases have never run there), so the Windows
