@@ -1704,6 +1704,13 @@ def validate_workflow(path: str, workflow: str) -> None:
     fact_sanitizer = section(
         workflow,
         "  fact-mutation-focused-sanitizer:",
+        "  offline-restore-sanitizer:",
+    )
+    # #1641 put the offline restore job after the fact mutation job; the same
+    # reasoning as for the leak job above.
+    offline_sanitizer = section(
+        workflow,
+        "  offline-restore-sanitizer:",
         "  daemon-http-shared-fact-audit-disabled:",
     )
     windows = section(workflow, "  build-windows:", None)
@@ -1724,6 +1731,11 @@ def validate_workflow(path: str, workflow: str) -> None:
     )
     validate_job_profile(
         fact_sanitizer,
+        "E_INVENTORY_CI_SANITIZER",
+        ("name", "runs-on", "timeout-minutes", "env", "steps"),
+    )
+    validate_job_profile(
+        offline_sanitizer,
         "E_INVENTORY_CI_SANITIZER",
         ("name", "runs-on", "timeout-minutes", "env", "steps"),
     )

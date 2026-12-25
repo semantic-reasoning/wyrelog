@@ -1455,6 +1455,175 @@ jobs:
           path: build-fact-mutation-sanitizer/meson-logs/
           if-no-files-found: ignore
 
+  # #1633 leaked a DuckDB provider in the POSIX orphan rollback path, and no
+  # job could see it: build-posix runs these suites uninstrumented, and the
+  # other sanitizer jobs use the prebuilt DuckDB, which cannot carry the
+  # secure bridge these suites need. This job builds the bridge from source
+  # under ASan and UBSan. It runs on every pull request and every push to
+  # main, like the other sanitizer jobs, so a leak is reported before merge;
+  # the two workflows carry the same job body.
+  #
+  # The library is static: a shared libwyrelog re-exports DuckDB while the
+  # test binary also links it, and ASan aborts on the duplicated globals.
+  # DuckDB itself stays uninstrumented (its packagefile pins b_sanitize=none
+  # on the archive); instrumented, the rollback suite ran 16 of its 56 cases
+  # inside its timeout. Uninstrumented code still allocates through the
+  # sanitizer's malloc, so leak detection still covers it.
+  #
+  # The catch-all fact-offline-backup-source suite is left out: about a
+  # thousand cases took 84 minutes under ASan locally. The macOS suites are
+  # left out because they skip on Linux.
+  offline-restore-sanitizer:
+    name: offline-restore-sanitizer-ubuntu
+    runs-on: ubuntu-latest
+    # The secure DuckDB source build took 826 s uninstrumented on
+    # ubuntu-latest; the suites below took about 7.5 minutes there
+    # uninstrumented and four to five times that under ASan locally.
+    timeout-minutes: 75
+    env:
+      # detect_leaks is deliberately left at its default (on). #1059 forbids
+      # reaching green by turning it off or by a blanket suppression file;
+      # the guard step below and tests/test-secure-duckdb-ci-wiring.py
+      # reject both.
+      ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1
+      UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1
+    steps:
+      - name: Verify GitHub-hosted runner contract
+        shell: bash
+        run: |
+          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
+            echo '::error::this job requires a GitHub-hosted runner'
+            exit 1
+          fi
+
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config patch time \
+            libglib2.0-dev libsqlite3-dev libsoup-3.0-dev libsodium-dev
+
+      - name: Restore meson packagecache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: subprojects/packagecache
+          key: Linux-packagecache-${{ hashFiles('subprojects/*.wrap') }}
+          restore-keys: |
+            Linux-packagecache-
+
+      - name: Provision secure DuckDB compile swap
+        run: |
+          bash .github/scripts/duckdb-compile-swap.sh provision secure
+
+      # Native compilers, as for every DuckDB source build: no sccache.
+      - name: Configure offline restore sanitizer build
+        run: |
+          CC=cc CXX=c++ meson setup build-offline-restore-sanitizer \
+            -Ddefault_library=static \
+            -Denable_tpm=disabled \
+            -Denable_client=enabled \
+            -Denable_fact_store=enabled \
+            -Denable_audit=enabled \
+            -Dduckdb_source=subproject \
+            -Denable_secure_duckdb_bridge=enabled \
+            -Db_sanitize=address,undefined
+
+      # If DuckDB were instrumented after all, the suites would run out of
+      # time with no clear cause; if wyrelog were not, nothing would be
+      # checked. Fail here, before the compile, on either.
+      - name: Verify only wyrelog is instrumented
+        shell: python3 {0}
+        run: |
+          import json
+          with open("build-offline-restore-sanitizer/compile_commands.json",
+                    encoding="utf-8") as handle:
+              commands = json.load(handle)
+          duckdb = [entry for entry in commands
+                    if entry["output"].startswith("subprojects/duckdb-")
+                    and "/libduckdb.a.p/" in entry["output"]]
+          wyrelog = [entry for entry in commands
+                     if entry["file"].startswith(("../wyrelog/", "../tests/"))]
+          if not duckdb or not wyrelog:
+              raise SystemExit("compile database lacks DuckDB or wyrelog units")
+          if any("-fsanitize=" in entry["command"] for entry in duckdb):
+              raise SystemExit("source DuckDB is instrumented")
+          for entry in wyrelog:
+              if "-fsanitize=address,undefined" not in entry["command"].split():
+                  raise SystemExit(f"{entry['file']} is not instrumented")
+          print(f"{len(duckdb)} DuckDB units plain, "
+                f"{len(wyrelog)} wyrelog units instrumented")
+
+      - name: Compile offline restore sanitizer targets
+        run: |
+          /usr/bin/time -v meson compile -C build-offline-restore-sanitizer \
+            -j 3 \
+            test-fact-offline-backup-manifest \
+            test-fact-offline-backup-bundle \
+            test-fact-offline-restore-journal \
+            test-fact-offline-restore-journal-store \
+            test-fact-offline-restore-journal-stage \
+            test-fact-offline-restore-validation \
+            test-fact-offline-restore-stage \
+            test-fact-offline-restore-stage-metadata \
+            test-fact-offline-restore-stage-replay \
+            test-fact-offline-backup-source \
+            wyctl
+
+      # The half that keeps this job honest (#1059). wyctl is listed because
+      # the daemon suites spawn it. The tests spawn it with a fixed
+      # environment, so it runs with the sanitizer defaults: a leak fails the
+      # case through its exit status, but a UBSan report only reaches the
+      # captured stderr.
+      - name: Verify leak detection is active
+        run: |
+          sh tools/check-leak-detection-active.sh \
+            build-offline-restore-sanitizer/tests/test-fact-offline-backup-source \
+            build-offline-restore-sanitizer/wyrelog/wyctl
+
+      - name: Run offline restore tests under sanitizers
+        run: |
+          meson test -C build-offline-restore-sanitizer --no-rebuild \
+            fact-offline-backup-manifest \
+            fact-offline-backup-bundle \
+            fact-offline-restore-journal \
+            fact-offline-restore-journal-store \
+            fact-offline-restore-journal-stage \
+            fact-offline-restore-validation \
+            fact-offline-restore-stage \
+            fact-offline-restore-stage-metadata \
+            fact-offline-restore-stage-replay \
+            fact-offline-restore-tenant-old-binding \
+            fact-offline-restore-tenant-bound-abort \
+            fact-offline-restore-unseal-recovery \
+            fact-offline-restore-daemon-tenant-v8 \
+            fact-offline-restore-daemon-tenant-force \
+            fact-offline-restore-daemon-tenant-force-busy-raced \
+            fact-offline-restore-daemon-tenant-force-graph-restores \
+            fact-offline-restore-daemon-tenant-force-tenant-restore \
+            fact-offline-restore-force-recovery \
+            fact-offline-restore-graph-coordinator \
+            fact-offline-restore-graph-import \
+            fact-offline-restore-graph-rollback \
+            --num-processes 2 \
+            --timeout-multiplier 5 \
+            --print-errorlogs
+
+      - name: Remove secure DuckDB compile swap
+        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        run: |
+          bash .github/scripts/duckdb-compile-swap.sh cleanup secure
+
+      - name: Upload offline restore sanitizer logs on failure
+        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: offline-restore-sanitizer-logs-ubuntu
+          path: build-offline-restore-sanitizer/meson-logs/
+          if-no-files-found: ignore
+
   daemon-http-shared-fact-audit-disabled:
     name: daemon-http-shared-fact-audit-disabled-ubuntu-fact-${{ matrix.fact_store }}
     runs-on: ubuntu-latest

@@ -28,6 +28,7 @@ CI_JOBS = (
     "policy-write-focused-sanitizer",
     "leak-detection",
     "fact-mutation-focused-sanitizer",
+    "offline-restore-sanitizer",
     "daemon-http-shared-fact-audit-disabled",
     "build-windows",
 )
@@ -85,6 +86,9 @@ EXPECTED_JOB_KEYS = {
     "fact-mutation-focused-sanitizer": (
         "name", "runs-on", "timeout-minutes", "env", "steps"
     ),
+    "offline-restore-sanitizer": (
+        "name", "runs-on", "timeout-minutes", "env", "steps"
+    ),
     "daemon-http-shared-fact-audit-disabled": (
         "name", "runs-on", "timeout-minutes", "strategy", "steps"
     ),
@@ -106,6 +110,7 @@ EXPECTED_RUNS_ON = {
     "policy-write-focused-sanitizer": "ubuntu-latest",
     "leak-detection": "ubuntu-latest",
     "fact-mutation-focused-sanitizer": "ubuntu-latest",
+    "offline-restore-sanitizer": "ubuntu-latest",
     "daemon-http-shared-fact-audit-disabled": "ubuntu-latest",
     "build-windows": "${{ matrix.runner }}",
     "actionlint": "ubuntu-latest",
@@ -157,6 +162,16 @@ EXPECTED_JOB_ENV = {
     "fact-mutation-focused-sanitizer": (
         ("SCCACHE_GHA_ENABLED", '"true"'),
         ("SCCACHE_BASEDIRS", "${{ github.workspace }}"),
+        (
+            "ASAN_OPTIONS",
+            "halt_on_error=1:abort_on_error=1:print_summary=1",
+        ),
+        (
+            "UBSAN_OPTIONS",
+            "halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1",
+        ),
+    ),
+    "offline-restore-sanitizer": (
         (
             "ASAN_OPTIONS",
             "halt_on_error=1:abort_on_error=1:print_summary=1",
@@ -262,6 +277,10 @@ COMMON_CI_STATUS_HANDLERS = {
         ("Show sccache statistics", STATUS_ALWAYS),
         ("Upload fact mutation sanitizer logs on failure", STATUS_FAILURE),
     ),
+    "offline-restore-sanitizer": (
+        ("Remove secure DuckDB compile swap", STATUS_ALWAYS),
+        ("Upload offline restore sanitizer logs on failure", STATUS_FAILURE),
+    ),
     "daemon-http-shared-fact-audit-disabled": (
         (
             "Upload audit-disabled daemon HTTP meson logs on failure",
@@ -355,6 +374,11 @@ COMMON_ACTIONS = {
         ("Set up sccache", SCCACHE_ACTION),
         ("Upload recursive sanitizer evidence", UPLOAD_ACTION),
         ("Upload fact mutation sanitizer logs on failure", UPLOAD_ACTION),
+    ),
+    "offline-restore-sanitizer": actions(
+        ("Check out source", CHECKOUT_ACTION),
+        ("Restore meson packagecache", CACHE_RESTORE_ACTION),
+        ("Upload offline restore sanitizer logs on failure", UPLOAD_ACTION),
     ),
     "daemon-http-shared-fact-audit-disabled": actions(
         ("Check out source", CHECKOUT_ACTION),
