@@ -4272,14 +4272,15 @@ The inode stands for the file ID because the anchor requires the two to be
 equal for the directory on that volume. A substituted file has another inode
 and is refused as without a remount.
 
-The mapping is one-to-one. `wyl_fact_graph_darwin_lens_to_live` turns R into
-N, and `wyl_fact_graph_darwin_lens_to_recorded` turns N into R. After a
+The mapping is one-to-one. `wyl_fact_graph_darwin_lens_to_live_exact` turns R
+into N, and `wyl_fact_graph_darwin_lens_to_recorded` turns N into R. After a
 remount another volume can hold the number R. Passing its device through would
 make a foreign object look recorded, so the second function refuses a live
-device equal to R; it does not map it to some other value.
-`wyl_fact_graph_darwin_lens_to_live_exact` is the fallible form: with an
-active lens it refuses with `WYRELOG_E_POLICY` any value other than R, the
-live device N included, rather than passing it through.
+device equal to R; it does not map it to some other value. The first is
+fallible the other way: with an active lens it refuses with `WYRELOG_E_POLICY`
+any value other than R, the live device N included, rather than passing it
+through. The loose form that mapped R and passed every other value through is
+gone; its mapping lives only inside the exact form.
 
 ### One space per comparison
 
@@ -4294,16 +4295,18 @@ import of `prepare` compares the journal's main with a backup source that
 knows no journal, so there too the recorded main becomes a live copy
 (`import_darwin_live_main`).
 
-The restore inventory and its pre-stage form, the stage reader, the restore
-witness, the replacement main proof, the post-publish inventory and the import
-translate through the exact form. Under an active lens a caller identity in any
-space but R, live included, is refused with `WYRELOG_E_POLICY` on entry, and the
-inventory's result stays zeroed. The import translates a present main only; an
-absent one stays all-zero and the compare refuses it, and a refused one leaves
-the output zeroed. The import runs only with no stage bound, so its anchor takes
-R from that same main and the refusal cannot fire there today: no runtime test
-reaches it, and tests/test-darwin-device-lens-wiring.py pins the exact form
-there statically.
+Every Darwin consumer translates through the exact form: the restore inventory
+and its pre-stage form, the stage reader, the restore witness, the replacement
+main proof, the post-publish inventory and the import. Under an active lens a
+caller identity in any space but R, live included, is refused with
+`WYRELOG_E_POLICY` on entry, and the inventory's result stays zeroed. The
+import translates a present main only; an absent one stays all-zero and the
+compare refuses it, and a refused one leaves the output zeroed. The import runs
+only with no stage bound, so its anchor takes R from that same main and the
+refusal cannot fire there today: no runtime test reaches it, and
+tests/test-darwin-device-lens-wiring.py pins the exact form there statically.
+The same guard fails any production source or header that names the loose form
+again, outside a static helper in the lens file.
 
 Identities that the journal will bind, or that the transition model compares
 with journal values, go the other way and are minted in recorded space: the
