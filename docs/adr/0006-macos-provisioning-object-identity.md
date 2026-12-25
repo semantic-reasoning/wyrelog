@@ -3494,8 +3494,8 @@ Current limits of the macOS tenant commit path:
 - The macos-latest CI runner has not measured the U6-12 suites.
 - The 21 restart-step modes of `tenant-commit-v5-dispatch` pass on macOS (139
   seconds alone) but run on Linux only: on macOS they skip at run time, for the
-  main suite's time budget
-  (`tests/test-fact-offline-backup-source.c:9719-9729`).
+  main suite's time budget (`test_tenant_commit_v5_dispatch_restart_step` in
+  `tests/test-fact-offline-backup-source.c`).
 - The commit gates' `G_OS_WIN32` comments that are false for macOS (see "Commit
   admission (macOS)"; C2-6, critique F10) stay byte-identical; #1304 owns them.
 - No daemon or `wyctl` request returns a `DEGRADED` graph to `ACTIVE`. The
