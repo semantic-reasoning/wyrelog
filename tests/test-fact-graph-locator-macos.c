@@ -977,8 +977,8 @@ test_provisioned_restore_witness_evidence (void)
   g_assert_cmpint (unlinkat (f.graph.graph_fd, case_alias, 0), ==, 0);
   wyl_fact_graph_provisioned_restore_witness_free (witness);
 
-  /* Mode: 0644 is refused at open and after open.  An owner mismatch is not
-   * testable without privileges; the same check covers it. */
+  /* Mode: 0644 is refused at open and after open.  A foreign owner is
+   * foreign-owner/ready-main-witness, through an interposed stat. */
   g_assert_cmpint (fchmodat (f.graph.graph_fd, "facts.duckdb", 0644,
       AT_SYMLINK_NOFOLLOW), ==, 0);
   assert_witness_open_refused (&f, &f.evidence, &f.old_main,
@@ -1227,8 +1227,8 @@ test_provisioned_restore_witness_rollback (void)
         (witness, &foreign.graph), ==, WYRELOG_E_POLICY);
   wyl_fact_graph_provisioned_restore_witness_free (witness);
   witness_fixture_clear (&foreign);
-  /* An owner mismatch is not testable without privileges; the same check
-   * covers it. */
+  /* A foreign owner is foreign-owner/rollback-witness, through an
+   * interposed stat. */
   witness_fixture_clear (&f);
 }
 
@@ -3966,6 +3966,223 @@ test_remount_consumers_live_space (void)
   shape_fixture_clear (&s);
 }
 
+/* ------------------------------------------------------------------ */
+/* foreign owner (#1303)                                              */
+/* ------------------------------------------------------------------ */
+
+/* Included here, after the _exit site tests/test-exit-status-sites.json
+ * pins by line, so that site does not move. */
+#include "darwin-foreign-owner.h"
+#include "fact/graph-artifact-transition-names-private.h"
+
+/* An unprivileged test cannot chown a file away.  darwin-foreign-owner
+ * interposes the stat calls instead, so these entry points refuse a foreign
+ * owner reported by stat, both before and after open; the owner is
+ * simulated at the syscall boundary, not on disk. */
+static void
+foreign_owner_arm_at (gint directory_fd, const gchar *name)
+{
+  struct stat status;
+  g_assert_cmpint (fstatat (directory_fd, name, &status,
+      AT_SYMLINK_NOFOLLOW), ==, 0);
+  wyl_test_foreign_owner_arm ((guint64) status.st_dev,
+      (guint64) status.st_ino);
+}
+
+/* Fails, never skips: without the interposer every case below would pass
+ * for the wrong reason. */
+static void
+test_foreign_owner_interposer_active (void)
+{
+  g_autofree gchar *root = make_resolver_root ("wyl-macos-foreign-XXXXXX");
+  g_autofree gchar *path = g_build_filename (root, "owned", NULL);
+  g_autofree gchar *other = g_build_filename (root, "other", NULL);
+  g_assert_true (g_file_set_contents (path, "x", 1, NULL));
+  g_assert_true (g_file_set_contents (other, "y", 1, NULL));
+  gint root_fd = open (root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  g_assert_cmpint (root_fd, >=, 0);
+  gint fd = open (path, O_RDONLY | O_CLOEXEC);
+  g_assert_cmpint (fd, >=, 0);
+  const uid_t self = geteuid ();
+  struct stat status;
+  g_assert_cmpint (fstatat (root_fd, "owned", &status, AT_SYMLINK_NOFOLLOW),
+      ==, 0);
+  g_assert_cmpuint (status.st_uid, ==, self);
+
+  foreign_owner_arm_at (root_fd, "owned");
+  g_assert_cmpint (fstatat (root_fd, "owned", &status, AT_SYMLINK_NOFOLLOW),
+      ==, 0);
+  if (status.st_uid == self)
+    g_error ("darwin-foreign-owner is not interposing fstatat");
+  g_assert_cmpuint (status.st_uid, ==, self + 1);
+  g_assert_cmpint (fstat (fd, &status), ==, 0);
+  g_assert_cmpuint (status.st_uid, ==, self + 1);
+  g_assert_cmpint (stat (path, &status), ==, 0);
+  g_assert_cmpuint (status.st_uid, ==, self + 1);
+  g_assert_cmpint (lstat (path, &status), ==, 0);
+  g_assert_cmpuint (status.st_uid, ==, self + 1);
+  /* Another inode is untouched. */
+  g_assert_cmpint (stat (other, &status), ==, 0);
+  g_assert_cmpuint (status.st_uid, ==, self);
+
+  wyl_test_foreign_owner_disarm ();
+  g_assert_cmpint (fstat (fd, &status), ==, 0);
+  g_assert_cmpuint (status.st_uid, ==, self);
+  g_assert_cmpint (close (fd), ==, 0);
+  g_assert_cmpint (close (root_fd), ==, 0);
+  remove_tree (root);
+}
+
+/* The evidence pair: refused at open against geteuid (), and after open
+ * against the owner it pinned. */
+static void
+test_foreign_owner_evidence_pair (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-foreign-pair", operation_uuid);
+  WylFactGraphProvisionedPair *pair = NULL;
+
+  g_test_message ("before open");
+  foreign_owner_arm_at (f.graph.graph_fd, "facts.duckdb");
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_POLICY);
+  g_assert_null (pair);
+  wyl_test_foreign_owner_disarm ();
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_OK);
+
+  /* After open both the pair's own check against its pinned owner and the
+   * named main's stat_matches (owner against geteuid ()) refuse; this case
+   * pins neither alone. */
+  g_test_message ("after open");
+  foreign_owner_arm_at (f.graph.graph_fd, "facts.duckdb");
+  g_assert_cmpint (wyl_fact_graph_provisioned_pair_revalidate (pair), ==,
+      WYRELOG_E_POLICY);
+  wyl_test_foreign_owner_disarm ();
+  g_assert_cmpint (wyl_fact_graph_provisioned_pair_revalidate (pair), ==,
+      WYRELOG_E_OK);
+  wyl_fact_graph_provisioned_pair_free (pair);
+  witness_fixture_clear (&f);
+}
+
+/* The provisioned restore witness in SLOT, over the old main at NAME. */
+static void
+foreign_owner_witness (WitnessFixture *f, const gchar *name,
+    WylFactGraphProvisionedRestoreSlot slot)
+{
+  g_test_message ("before open");
+  foreign_owner_arm_at (f->graph.graph_fd, name);
+  assert_witness_open_refused (f, &f->evidence, &f->old_main, slot,
+      WYRELOG_E_POLICY);
+  wyl_test_foreign_owner_disarm ();
+  WylFactGraphProvisionedRestoreWitness *witness = NULL;
+  g_assert_cmpint (witness_open (f, &f->evidence, &f->old_main, slot,
+      &witness), ==, WYRELOG_E_OK);
+
+  g_test_message ("after open");
+  foreign_owner_arm_at (f->graph.graph_fd, name);
+  g_assert_cmpint (wyl_fact_graph_provisioned_restore_witness_revalidate
+        (witness, &f->graph), ==, WYRELOG_E_POLICY);
+  wyl_test_foreign_owner_disarm ();
+  g_assert_cmpint (wyl_fact_graph_provisioned_restore_witness_revalidate
+        (witness, &f->graph), ==, WYRELOG_E_OK);
+  wyl_fact_graph_provisioned_restore_witness_free (witness);
+}
+
+static void
+test_foreign_owner_ready_main_witness (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-foreign-ready", operation_uuid);
+  foreign_owner_witness (&f, "facts.duckdb",
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_READY_MAIN);
+  witness_fixture_clear (&f);
+}
+
+static void
+test_foreign_owner_rollback_witness (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-foreign-rollback", operation_uuid);
+  g_autofree gchar *rollback = g_strdup_printf ("restore-%s.duckdb.superseded",
+          witness_restore_uuid);
+  witness_rename (&f, "facts.duckdb", rollback);
+  foreign_owner_witness (&f, rollback,
+      WYL_FACT_GRAPH_PROVISIONED_RESTORE_RETAINED_ROLLBACK);
+  witness_fixture_clear (&f);
+}
+
+/* The restore inventory over an open evidence pair: a foreign main falls to
+ * the pair's revalidation against its pinned owner, a foreign stage or
+ * lock to the capture's own check against geteuid (). */
+static void
+test_foreign_owner_restore_inventory (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-foreign-inventory", operation_uuid);
+  WylFactRootWriterLease *lease = NULL;
+  g_assert_cmpint (wyl_fact_root_writer_lease_acquire (f.root, &lease), ==,
+      WYRELOG_E_OK);
+  const WylFactArtifactInventoryIdentity stage = live_space_stage (&f);
+  witness_create_extra_file (&f, "facts.duckdb.lock", 0600);
+  WylFactArtifactTransitionNames names = { 0 };
+  g_assert_cmpint (wyl_fact_artifact_transition_names_derive
+        (witness_restore_uuid, &names), ==, WYRELOG_E_OK);
+  WylFactGraphProvisionedPair *pair = NULL;
+  g_assert_cmpint
+    (wyl_fact_graph_directory_open_darwin_provisioned_pair_exact_with_evidence
+        (&f.graph, operation_uuid, &f.evidence, &pair), ==, WYRELOG_E_OK);
+  assert_restore_inventory_ok (&f, lease, pair, &stage, &f.old_main);
+  const gchar *const entries[] = {
+    "facts.duckdb", names.stage, "facts.duckdb.lock",
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS (entries); i++) {
+    foreign_owner_arm_at (f.graph.graph_fd, entries[i]);
+    assert_restore_inventory_refused (&f, lease, pair, &stage, &f.old_main,
+        entries[i]);
+    wyl_test_foreign_owner_disarm ();
+    assert_restore_inventory_ok (&f, lease, pair, &stage, &f.old_main);
+  }
+  wyl_fact_artifact_transition_names_clear (&names);
+  wyl_fact_graph_provisioned_pair_free (pair);
+  wyl_fact_root_writer_lease_release (lease);
+  witness_fixture_clear (&f);
+}
+
+/* The graph directory: refused at open, and after open by the revalidation
+ * every directory operation starts with (here the anchor's). */
+static void
+test_foreign_owner_graph_directory (void)
+{
+  WitnessFixture f;
+  witness_fixture_init (&f, "graph-foreign-directory", operation_uuid);
+  struct stat status;
+  g_assert_cmpint (fstat (f.graph.graph_fd, &status), ==, 0);
+  const guint64 device = (guint64) status.st_dev;
+  const guint64 inode = (guint64) status.st_ino;
+  WylFactGraphDirectory again = WYL_FACT_GRAPH_DIRECTORY_INIT;
+
+  g_test_message ("before open");
+  wyl_test_foreign_owner_arm (device, inode);
+  g_assert_cmpint (wyl_fact_graph_resolver_open_directory (&f.resolver,
+      &f.locator, FALSE, &again), ==, WYRELOG_E_POLICY);
+  wyl_test_foreign_owner_disarm ();
+  g_assert_cmpint (wyl_fact_graph_resolver_open_directory (&f.resolver,
+      &f.locator, FALSE, &again), ==, WYRELOG_E_OK);
+  wyl_fact_graph_directory_clear (&again);
+
+  g_test_message ("after open");
+  wyl_test_foreign_owner_arm (device, inode);
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, device), ==, WYRELOG_E_POLICY);
+  wyl_test_foreign_owner_disarm ();
+  g_assert_cmpint (wyl_fact_graph_directory_darwin_anchor (&f.graph,
+      operation_uuid, &f.evidence, device), ==, WYRELOG_E_OK);
+  witness_fixture_clear (&f);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -3993,6 +4210,18 @@ main (int argc, char **argv)
   g_test_add_func (
     "/fact/macos-object-identity/remount/consumers-live-space",
     test_remount_consumers_live_space);
+  g_test_add_func ("/fact/macos-object-identity/foreign-owner/"
+      "interposer-active", test_foreign_owner_interposer_active);
+  g_test_add_func ("/fact/macos-object-identity/foreign-owner/evidence-pair",
+      test_foreign_owner_evidence_pair);
+  g_test_add_func ("/fact/macos-object-identity/foreign-owner/"
+      "ready-main-witness", test_foreign_owner_ready_main_witness);
+  g_test_add_func ("/fact/macos-object-identity/foreign-owner/"
+      "rollback-witness", test_foreign_owner_rollback_witness);
+  g_test_add_func ("/fact/macos-object-identity/foreign-owner/"
+      "restore-inventory", test_foreign_owner_restore_inventory);
+  g_test_add_func ("/fact/macos-object-identity/foreign-owner/"
+      "graph-directory", test_foreign_owner_graph_directory);
   g_test_add_func ("/fact/macos-object-identity/restore-inventory-refusals",
       test_restore_inventory_refusals);
   g_test_add_func ("/fact/macos-object-identity/stability-and-replacement",

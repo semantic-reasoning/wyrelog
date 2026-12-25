@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "darwin-foreign-owner.h"
 #include "fact-test-support.h"
 #include "fact/graph-artifact-inventory-posix-private.h"
 #include "fact/graph-artifact-main-transition-private.h"
@@ -340,6 +341,65 @@ test_old_pair_refused_under_lens (void)
   fixture_clear (&f);
 }
 
+/* The capture and admit of an unanchored graph whose stage stat reports a
+ * foreign owner.  An unprivileged test cannot chown, so the owner comes from
+ * darwin-foreign-owner's interposed stat; it is not attempted on Linux.
+ * fact-artifact-transition-posix keeps the mode cases: its closure is pinned
+ * by test-fact-artifact-transition-driver-wiring.py. */
+static wyrelog_error_t
+admit_stage (WylFactArtifactTransitionPosix *provider, const Identity *main,
+    const Identity *stage, Observation *out_before,
+    WylFactArtifactMainTransitionResult *out_result)
+{
+  WylFactArtifactTransitionPosixLifecycle lifecycle = { .sealed = TRUE };
+  g_autoptr (WylFactArtifactInventorySnapshot) snapshot = NULL;
+  wyrelog_error_t rc = wyl_fact_artifact_transition_posix_capture (provider,
+          &lifecycle, &snapshot, out_before);
+  if (rc != WYRELOG_E_OK)
+    return rc;
+  WylFactArtifactMainTransitionRequest request = {
+    .operation_uuid = operation_uuid,
+    .directory_identity = out_before->directory_identity,
+    .lease_identity = out_before->lease_identity,
+    .expected_main_identity = *main,
+    .staged_main_identity = *stage,
+    .resume_forbidden = TRUE,
+  };
+  g_autoptr (WylFactArtifactMainTransition) transition = NULL;
+  rc = wyl_fact_artifact_main_transition_admit (&request, snapshot,
+          out_before, out_result, &transition);
+  g_assert_true (rc == WYRELOG_E_OK ? transition != NULL : transition == NULL);
+  return rc;
+}
+
+static void
+test_ownership_foreign_owner (void)
+{
+  Fixture f;
+  fixture_init (&f, "transition-lens-foreign-owner-XXXXXX");
+  (void) stage_create (&f);
+  const Identity stage = live_stage (&f);
+  WylFactArtifactTransitionPosix *provider = provider_open (&f);
+  Observation before = { 0 };
+  WylFactArtifactMainTransitionResult result = { 0 };
+
+  wyl_test_foreign_owner_arm (stage.domain, stage.object);
+  g_assert_cmpint (admit_stage (provider, &f.live_main, &stage, &before,
+      &result), ==, WYRELOG_E_POLICY);
+  wyl_test_foreign_owner_disarm ();
+  g_assert_cmpint (before.entries[MT (SLOT_STAGE)].owner_state, ==,
+      MT (OWNER_WRONG_PRINCIPAL));
+  g_assert_cmpint (result.refusal, ==, MT (REFUSAL_OWNERSHIP));
+
+  result = (WylFactArtifactMainTransitionResult) { 0 };
+  g_assert_cmpint (admit_stage (provider, &f.live_main, &stage, &before,
+      &result), ==, WYRELOG_E_OK);
+  g_assert_cmpint (before.entries[MT (SLOT_STAGE)].owner_state, ==,
+      MT (OWNER_CONFORMING));
+  wyl_fact_artifact_transition_posix_free (provider);
+  fixture_clear (&f);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -352,5 +412,8 @@ main (int argc, char **argv)
       test_entry_lens_bypass_unknown);
   g_test_add_func ("/fact/artifact-transition-posix-lens/old-pair-refused",
       test_old_pair_refused_under_lens);
+  g_test_add_func
+    ("/fact/artifact-transition-posix-lens/ownership-foreign-owner",
+      test_ownership_foreign_owner);
   return wyl_test_normalize_exit_status (g_test_run ());
 }

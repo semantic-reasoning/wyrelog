@@ -1,3 +1,5 @@
+tests/darwin-foreign-owner.c
+tests/darwin-foreign-owner.h
 tests/fact-artifact-transition-driver-fixture.c
 tests/fact-artifact-transition-driver-fixture.h
 tests/fact-restore-predecessor-test.h
