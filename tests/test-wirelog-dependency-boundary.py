@@ -154,6 +154,15 @@ def source_api_name(name):
             "wirelog_easy_source_" + name)
 
 
+def source_return_type(kind, name):
+    # The wrong type must not be an integer: C lets an enum be compatible with
+    # an integer type that the implementation chooses.  With int, clang-cl 22
+    # accepts the "wrong" header.  No enum is compatible with a pointer.
+    if kind == "wrong_source_signature" and name == "count":
+        return "void *"
+    return "wirelog_source_query_status_t"
+
+
 def source_header(kind):
     macro = ("" if kind == "missing_source_macro" else
              "#define WIRELOG_SOURCE_QUERY_VERSION " +
@@ -163,8 +172,7 @@ def source_header(kind):
               "typedef enum { WIRELOG_SOURCE_QUERY_OK = 0 } "
               "wirelog_source_query_status_t;\n")
     for name, (args, _) in SOURCE_APIS.items():
-        result += ("int" if kind == "wrong_source_signature" and name == "count"
-                   else "wirelog_source_query_status_t")
+        result += source_return_type(kind, name)
         result += " " + source_api_name(name) + "(wirelog_easy_session_t *s, " + args + ");\n"
     return result
 
@@ -184,8 +192,7 @@ def source_definitions(kind):
     for name, (args, unused) in SOURCE_APIS.items():
         if kind == "missing_source_" + name:
             continue
-        result += ("int" if kind == "wrong_source_signature" and name == "count"
-                   else "wirelog_source_query_status_t")
+        result += source_return_type(kind, name)
         result += (" " + source_api_name(name) + "(wirelog_easy_session_t *s, " + args +
                    ") { (void)s; (void)" + unused + "; return 0; }\n")
     return result
