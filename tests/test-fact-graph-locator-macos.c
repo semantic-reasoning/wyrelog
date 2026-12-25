@@ -729,6 +729,60 @@ test_descriptor_stability_and_replacement (void)
   fixture_clear (&fixture);
 }
 
+/* #1303: "/" on macOS 11 and later is the sealed system volume, a
+ * read-only snapshot mount.  The anchor observer reports both flags from a
+ * real mount, and the classifier refuses each one alone while accepting the
+ * same observation with both cleared, so the evidence is not what refuses.
+ * A restore onto a native snapshot mount is not exercised: creating or
+ * mounting an APFS snapshot needs superuser and an Apple entitlement. */
+static void
+test_native_snapshot_mount (void)
+{
+  gint root_fd = open ("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  g_assert_cmpint (root_fd, >=, 0);
+
+  WylFactGraphDarwinAnchorObservation observation = { 0 };
+  wyrelog_error_t observed = wyl_fact_graph_darwin_anchor_observe (root_fd,
+          &observation);
+  struct statfs filesystem = { 0 };
+  gint statfs_rc = fstatfs (root_fd, &filesystem);
+  g_assert_cmpint (close (root_fd), ==, 0);
+  g_assert_cmpint (statfs_rc, ==, 0);
+  g_assert_cmpint (observed, ==, WYRELOG_E_OK);
+  if (!observation.snapshot || !observation.read_only)
+    g_test_message ("/ statfs f_flags=0x%08x snapshot=%d read_only=%d",
+        (guint) filesystem.f_flags, observation.snapshot,
+        observation.read_only);
+  g_assert_true (observation.snapshot);
+  g_assert_true (observation.read_only);
+
+  /* The encoder wants a distinct artifact file ID; the classifier reads
+   * only the volume UUID and the graph file ID. */
+  WylFactGraphDarwinOperationEvidence evidence = { 0 };
+  g_assert_cmpint (wyl_fact_graph_darwin_evidence_encode (operation_uuid,
+      observation.volume.volume_uuid, observation.graph_file_id.file_id,
+      observation.graph_file_id.file_id + 1, &evidence), ==, WYRELOG_E_OK);
+  guint64 recorded_device = observation.graph_device;
+  WylFactGraphDarwinDeviceLens lens = { 0 };
+
+  WylFactGraphDarwinAnchorObservation cleared = observation;
+  cleared.snapshot = FALSE;
+  cleared.read_only = FALSE;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&cleared, &evidence,
+      recorded_device, &lens), ==, WYRELOG_E_OK);
+  g_assert_false (lens.active);
+
+  WylFactGraphDarwinAnchorObservation snapshot_only = cleared;
+  snapshot_only.snapshot = TRUE;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&snapshot_only,
+      &evidence, recorded_device, &lens), ==, WYRELOG_E_POLICY);
+
+  WylFactGraphDarwinAnchorObservation read_only_only = cleared;
+  read_only_only.read_only = TRUE;
+  g_assert_cmpint (wyl_fact_graph_darwin_lens_classify (&read_only_only,
+      &evidence, recorded_device, &lens), ==, WYRELOG_E_POLICY);
+}
+
 /* ------------------------------------------------------------------ */
 /* provisioned restore witness (#1303 U3)                             */
 /* ------------------------------------------------------------------ */
@@ -4191,6 +4245,8 @@ main (int argc, char **argv)
       test_hosted_volume_contract);
   g_test_add_func ("/fact/macos-object-identity/anchor-observation",
       test_anchor_observation);
+  g_test_add_func ("/fact/macos-object-identity/native-snapshot-mount",
+      test_native_snapshot_mount);
   g_test_add_func ("/fact/macos-object-identity/remount/anchor",
       test_remount_anchor);
   g_test_add_func ("/fact/macos-object-identity/remount/witness",
