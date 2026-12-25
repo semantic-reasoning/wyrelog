@@ -220,6 +220,23 @@ for workflow_name in ("ci-pr.yml", "ci-main.yml"):
             f"{workflow_name} checkpoint seam does not reuse swap cleanup"
         )
 
+# A sanitized build must leave the source DuckDB archive uninstrumented,
+# and the pin must sit on the target: -Dduckdb-source:b_sanitize=none is
+# inert on meson 1.3.2, the ubuntu-latest apt version (#1641).
+package = (
+    root / "subprojects" / "packagefiles" / "duckdb-source" / "meson.build"
+).read_text(encoding="utf-8")
+library_start = package.index("duckdb_lib = static_library('duckdb',\n")
+library_end = package.index("\n)\n", library_start)
+library_code = "\n".join(
+    line.split("#", 1)[0]
+    for line in package[library_start:library_end].splitlines()
+)
+override_start = library_code.index("override_options : [")
+override_end = library_code.index("]", override_start)
+if "'b_sanitize=none'" not in library_code[override_start:override_end]:
+    raise SystemExit("source DuckDB archive inherits the parent sanitizer")
+
 runtime_registration = """if host_machine.system() == 'linux'
   test('duckdb-compile-swap', python3,
     args : [files('test-duckdb-compile-swap.py'),

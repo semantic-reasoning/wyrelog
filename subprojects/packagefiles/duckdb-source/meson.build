@@ -159,7 +159,16 @@ duckdb_lib = static_library('duckdb',
   # them and fails meson's option validation before the compiler is ever
   # invoked. The GNU dialect is safe to keep everywhere else (native
   # gcc/clang), so pin it back on per-target rather than in project().
-  override_options : ['optimization=2', 'debug=false', 'b_lto=false']
+  # A sanitized wyrelog build leaves this archive uninstrumented: when it was
+  # instrumented, the offline restore rollback suite finished only 16 of its 56
+  # cases inside its 300 s timeout (#1641). The parent's b_sanitize would
+  # otherwise reach it, and -Dduckdb-source:b_sanitize=none is inert on 1.3.2
+  # for the reason above. Uninstrumented code still allocates through the
+  # sanitizer's malloc, so leak detection covers DuckDB's allocations; only its
+  # own memory accesses go unchecked. The test seam archive below is not pinned:
+  # no sanitizer job builds it.
+  override_options : ['optimization=2', 'debug=false', 'b_lto=false',
+      'b_sanitize=none']
     + (host_machine.system() != 'windows' ? ['cpp_std=gnu++17'] : []),
   dependencies : duckdb_deps,
   cpp_args : duckdb_compile_args + duckdb_library_args,
