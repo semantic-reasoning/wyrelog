@@ -228,6 +228,14 @@ inequality with the old object is load-bearing: a rename of the rollback name
 onto `facts.duckdb` between the two name lookups keeps one link, and within a
 pass only that comparison refuses it.
 
+An unprivileged test cannot give a file another owner, so the foreign-owner
+refusals are proven by interposing `fstat`, `fstatat`, `stat` and `lstat` from
+a linked dylib (`tests/darwin-foreign-owner.c`): the
+`/fact/macos-object-identity/foreign-owner/` cases in fact-graph-locator-macos
+and `/fact/artifact-transition-posix-lens/ownership-foreign-owner` in
+fact-artifact-transition-posix-lens. The owner is read only from `st_uid`; an
+owner reported only through `getattrlist` `ATTR_CMN_OWNERID` is not simulated.
+
 One Windows reason does not transfer. macOS checks the rollback name by a
 lookup of that name, not by a correlated capture of the whole directory, and
 the restore volume is usually case-insensitive. A case variant of the rollback
@@ -4308,6 +4316,13 @@ tests/test-darwin-device-lens-wiring.py pins the exact form there statically.
 The same guard fails any production source or header that names the loose form
 again, outside a static helper in the lens file.
 
+A second defence covers a journal written without the lens: a `COMMIT` journal
+whose identities span two devices, as a binary without the device lens could
+leave after a remount, is refused at the journal's recorded-domain check
+(`wyl_fact_offline_restore_journal_graph_recorded_domain`) with 403
+`restore_refused`, the journal and the graph's namespace unchanged
+(`remount/recover/graph-mixed-device-commit`).
+
 Identities that the journal will bind, or that the transition model compares
 with journal values, go the other way and are minted in recorded space: the
 finalized stage, the provisioned main and every entry the transition provider
@@ -4435,10 +4450,25 @@ another volume another UUID, and is refused. Read-only and snapshot mounts are
 refused because a restore step has to write, and a snapshot is a past state of
 the volume.
 
-The remount tests cover a remount, a second remount, a copy on another
-volume, a real read-only mount and substituted files. Clone acceptance, a
-real reboot, a native snapshot mount and a journal with two devices decided
-`COMMIT` follow from the code above but are not tested.
+The remount tests cover a remount, a second remount, a copy on another volume,
+a real read-only mount, substituted files and a journal with two devices
+decided `COMMIT`, which is refused
+(`remount/recover/graph-mixed-device-commit`). A remount presents the same
+volume UUID and file IDs under a new `st_dev`, which is what a block-level
+clone presents. Clone acceptance follows from the remount tests but is not
+tested, since a block-level clone is not reproduced on a hosted runner; nor are
+two clones mounted at once.
+
+The snapshot and read-only flags come from the kernel:
+`/fact/macos-object-identity/native-snapshot-mount` reads the `fstatfs`
+`f_flags` of `/`, a sealed snapshot of the system volume, through the anchor
+observer. Its precondition is macOS 11 or later with authenticated root
+enabled, and without it the test fails rather than skips. The classifier
+accepts that observation only with both `MNT_SNAPSHOT` and `MNT_RDONLY` clear,
+and refuses either one alone with `WYRELOG_E_POLICY`. A restore on a native
+snapshot mount is not tested, since creating or mounting an APFS snapshot needs
+superuser and an Apple entitlement. A real reboot is not tested; it is left to
+a manual check.
 
 ### Out of scope
 
