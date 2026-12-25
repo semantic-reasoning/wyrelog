@@ -409,8 +409,10 @@ wyl_fact_offline_restore_import_set_checkpoint_for_test
 /* #1303: GRAPH's recorded main as the live volume names it.  A backup source
  * knows no journal and mints its main on the live device, so the import
  * compares both sides there.  The anchor proves this is the graph's
- * directory on its volume before the device is translated; a main on any
- * other device stays as recorded and is refused by the compare. */
+ * directory on its volume before the device is translated, through the
+ * exact form: under an active lens a main on any device but the recorded
+ * one, the live one included, is refused here.  An absent main stays
+ * all-zero and is refused by the compare. */
 static wyrelog_error_t
 import_darwin_live_main (wyl_policy_store_t *policy, const gchar *fact_root,
     WylFactRootWriterLease *lease, const gchar *tenant_id,
@@ -433,8 +435,13 @@ import_darwin_live_main (wyl_policy_store_t *policy, const gchar *fact_root,
             tenant_id, graph, &directory);
   if (rc == WYRELOG_E_OK) {
     *out_main = graph->expected_main_identity;
-    out_main->domain = wyl_fact_graph_darwin_lens_to_live
-          (&directory.darwin_lens, out_main->domain);
+    if (!identity_is_zero (out_main)
+        && wyl_fact_graph_darwin_lens_to_live_exact (&directory.darwin_lens,
+        graph->expected_main_identity.domain, &out_main->domain)
+        != WYRELOG_E_OK) {
+      *out_main = (WylFactArtifactInventoryIdentity) { 0 };
+      rc = WYRELOG_E_POLICY;
+    }
   }
   wyl_fact_graph_directory_clear (&directory);
   wyl_fact_graph_locator_clear (&locator);

@@ -4295,10 +4295,15 @@ knows no journal, so there too the recorded main becomes a live copy
 (`import_darwin_live_main`).
 
 The restore inventory and its pre-stage form, the stage reader, the restore
-witness, the replacement main proof and the post-publish inventory translate
-through the exact form. Under an active lens a caller identity in any space
-but R, live included, is refused with `WYRELOG_E_POLICY` on entry, and the
-inventory's result stays zeroed.
+witness, the replacement main proof, the post-publish inventory and the import
+translate through the exact form. Under an active lens a caller identity in any
+space but R, live included, is refused with `WYRELOG_E_POLICY` on entry, and the
+inventory's result stays zeroed. The import translates a present main only; an
+absent one stays all-zero and the compare refuses it, and a refused one leaves
+the output zeroed. The import runs only with no stage bound, so its anchor takes
+R from that same main and the refusal cannot fire there today: no runtime test
+reaches it, and tests/test-darwin-device-lens-wiring.py pins the exact form
+there statically.
 
 Identities that the journal will bind, or that the transition model compares
 with journal values, go the other way and are minted in recorded space: the
