@@ -59,10 +59,6 @@ void wyl_fact_offline_restore_graph_rollback_set_checkpoint_for_test
     gpointer user_data);
 wyrelog_error_t wyl_fact_offline_restore_recover_unbound_callback_for_test
   (const WylFactOfflineRestoreJournal *journal, guint selected_index);
-/* Transition providers this file has opened and freed since the process
- * started.  Compare the change across one call. */
-void wyl_fact_offline_restore_rollback_provider_counts_for_test
-  (guint *out_opened, guint *out_freed);
 #endif
 
 G_END_DECLS

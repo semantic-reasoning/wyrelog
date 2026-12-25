@@ -32,17 +32,6 @@ run_checkpoint (WylFactOfflineRestoreRollbackCheckpoint point)
   return rollback_checkpoint == NULL ? WYRELOG_E_OK
     : rollback_checkpoint (point, rollback_checkpoint_data);
 }
-
-static gint rollback_providers_opened;
-static gint rollback_providers_freed;
-
-void
-wyl_fact_offline_restore_rollback_provider_counts_for_test
-  (guint *out_opened, guint *out_freed)
-{
-  *out_opened = (guint) g_atomic_int_get (&rollback_providers_opened);
-  *out_freed = (guint) g_atomic_int_get (&rollback_providers_freed);
-}
 #endif
 
 typedef struct
@@ -86,19 +75,9 @@ identity_zero (const WylFactArtifactInventoryIdentity *identity)
 }
 
 static void
-close_provider (GraphRollback *rollback)
-{
-#ifdef WYL_TEST_HANDLE_SEAMS
-  if (rollback->provider != NULL)
-    g_atomic_int_inc (&rollback_providers_freed);
-#endif
-  g_clear_pointer (&rollback->provider, wyl_fact_artifact_transition_free);
-}
-
-static void
 rollback_graph_resources_clear (GraphRollback *rollback)
 {
-  close_provider (rollback);
+  g_clear_pointer (&rollback->provider, wyl_fact_artifact_transition_free);
   g_clear_pointer (&rollback->pair, wyl_fact_graph_provisioned_pair_free);
   g_clear_pointer (&rollback->provisioning_uuid, g_free);
   wyl_fact_graph_directory_clear (&rollback->directory);
@@ -508,9 +487,6 @@ wyl_fact_offline_restore_recover_unbound_callback_for_test
 static wyrelog_error_t
 open_provider (GraphRollback *rollback)
 {
-  /* An admitted orphan already holds one, and the open below overwrites the
-   * pointer without freeing it (#1633). */
-  close_provider (rollback);
   WylFactArtifactTransitionCapability capability = { 0 };
   wyrelog_error_t rc = wyl_fact_artifact_transition_probe_capability
         (&rollback->directory, rollback->journal.operation_uuid,
@@ -520,10 +496,6 @@ open_provider (GraphRollback *rollback)
             &rollback->directory, rollback->lease,
             rollback->journal.operation_uuid, &capability,
             &rollback->provider);
-#ifdef WYL_TEST_HANDLE_SEAMS
-  if (rc == WYRELOG_E_OK)
-    g_atomic_int_inc (&rollback_providers_opened);
-#endif
   return rc;
 }
 #ifdef __APPLE__
@@ -758,7 +730,7 @@ darwin_prove_undecided (GraphRollback *rollback)
       rc = darwin_prove_retire (rollback);
   }
   rollback->darwin_proving = FALSE;
-  close_provider (rollback);
+  g_clear_pointer (&rollback->provider, wyl_fact_artifact_transition_free);
   return rc;
 }
 #endif
