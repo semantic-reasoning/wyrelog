@@ -2,7 +2,8 @@
 /* Windows-only tests of the token file. The parent anchor (#1626) must keep
  * its directory from being renamed or removed while it is open, and every
  * protected operation must still work under it. In enable_fault_injection
- * builds the failure paths of the protected writes run too (#1559). */
+ * builds the failure paths of the protected writes run too (#1559). A pair
+ * whose second write fails must not leave the first file (#1643). */
 #include "test-exit-status.h"
 
 #include <glib.h>
@@ -64,6 +65,26 @@ expect_token (const gchar *path, const gchar *expected)
       WYCTL_TOKEN_FILE_OK);
   g_assert_cmpstr (token, ==, expected);
   wyctl_token_file_free_sensitive (token, 0);
+}
+
+/* A scanner that holds a file being deleted keeps its name, and answers
+ * ERROR_ACCESS_DENIED for it, until it lets go; that is retried for about
+ * two seconds. */
+static gboolean
+file_exists (const gchar *path)
+{
+  g_autofree wchar_t *w = wide (path);
+  DWORD error = ERROR_SUCCESS;
+  for (guint attempt = 0; attempt < 100; attempt++) {
+    if (GetFileAttributesW (w) != INVALID_FILE_ATTRIBUTES)
+      return TRUE;
+    error = GetLastError ();
+    if (error != ERROR_ACCESS_DENIED)
+      break;
+    Sleep (20);
+  }
+  g_assert_cmpuint (error, ==, ERROR_FILE_NOT_FOUND);
+  return FALSE;
 }
 
 /* While the anchor is open, its directory can be neither renamed nor, once
@@ -382,6 +403,138 @@ test_readonly_file_refuses_deletion (void)
   g_assert_true (RemoveDirectoryW (wroot));
 }
 
+/* A pair whose second write is refused reports that refusal and removes the
+ * read-only first file, so the same call can be made again (#1643). */
+static void
+test_pair_rollback_removes_first_file (void)
+{
+  g_autofree gchar *root = make_long_tmp_dir ();
+  g_autofree gchar *refresh_path = g_build_filename (root, "refresh", NULL);
+  g_autofree gchar *access_path = g_build_filename (root, "access", NULL);
+  g_assert_cmpint (wyctl_token_file_write_protected (access_path,
+      "preexisting", 11), ==, WYCTL_TOKEN_FILE_OK);
+
+  for (guint attempt = 0; attempt < 2; attempt++) {
+    const gchar *failed_path = NULL;
+    g_assert_cmpint (wyctl_token_file_write_pair_protected (refresh_path,
+        "refresh-1", 9, access_path, "access-1", 8, &failed_path), ==,
+        WYCTL_TOKEN_FILE_ALREADY_EXISTS);
+    g_assert_true (failed_path == access_path);
+    g_assert_false (file_exists (refresh_path));
+    expect_token (access_path, "preexisting");
+  }
+
+  remove_file (access_path);
+  g_autofree wchar_t *wroot = wide (root);
+  g_assert_true (RemoveDirectoryW (wroot));
+}
+
+static void
+file_id (const gchar *path, guint64 *id_a, guint64 *id_b)
+{
+  g_autofree wchar_t *w = wide (path);
+  HANDLE h = CreateFileW (w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ
+          | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+  g_assert_true (h != INVALID_HANDLE_VALUE);
+  BY_HANDLE_FILE_INFORMATION info;
+  g_assert_true (GetFileInformationByHandle (h, &info));
+  g_assert_true (CloseHandle (h));
+  *id_a = info.dwVolumeSerialNumber;
+  *id_b = ((guint64) info.nFileIndexHigh << 32) | info.nFileIndexLow;
+}
+
+static FILE_BASIC_INFO
+file_basic_info (const gchar *path)
+{
+  g_autofree wchar_t *w = wide (path);
+  HANDLE h = CreateFileW (w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ
+          | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+  g_assert_true (h != INVALID_HANDLE_VALUE);
+  FILE_BASIC_INFO basic;
+  g_assert_true (GetFileInformationByHandleEx (h, FileBasicInfo, &basic,
+      sizeof basic));
+  g_assert_true (CloseHandle (h));
+  return basic;
+}
+
+/* The rollback deletes only the file it wrote, and one it cannot delete
+ * stays a valid token. */
+static void
+test_rollback_same_file_only (void)
+{
+  g_autofree gchar *root = make_long_tmp_dir ();
+  g_autofree gchar *path = g_build_filename (root, "token", NULL);
+  g_autofree gchar *other_path = g_build_filename (root, "other", NULL);
+  g_assert_cmpint (wyctl_token_file_write_protected (path, "refresh-1", 9),
+      ==, WYCTL_TOKEN_FILE_OK);
+  g_assert_cmpint (wyctl_token_file_write_protected (other_path, "other", 5),
+      ==, WYCTL_TOKEN_FILE_OK);
+  guint64 id_a = 0, id_b = 0, other_a = 0, other_b = 0;
+  file_id (path, &id_a, &id_b);
+  file_id (other_path, &other_a, &other_b);
+  g_assert_cmpuint (id_b, !=, other_b);
+
+  /* Another file's id: PATH is not touched. Clearing and restoring its
+   * attribute would show in the change time, which an open and close leave
+   * alone; the sleep makes a change visible. */
+  FILE_BASIC_INFO before = file_basic_info (path);
+  g_assert_cmpuint (before.FileAttributes & FILE_ATTRIBUTE_READONLY, !=, 0);
+  Sleep (50);
+  g_assert_false (wyctl_token_file_windows_test_remove_if_same_file (path,
+      other_a, other_b));
+  g_assert_cmpint (file_basic_info (path).ChangeTime.QuadPart, ==,
+      before.ChangeTime.QuadPart);
+  expect_token (path, "refresh-1");
+
+  /* Without the attribute Windows would delete PATH, so only the identity
+   * check, of index and of volume, keeps it. */
+  g_autofree wchar_t *w = wide (path);
+  g_assert_true (SetFileAttributesW (w, FILE_ATTRIBUTE_NORMAL));
+  g_assert_false (wyctl_token_file_windows_test_remove_if_same_file (path,
+      other_a, other_b));
+  g_assert_true (file_exists (path));
+  g_assert_false (wyctl_token_file_windows_test_remove_if_same_file (path,
+      id_a + 1, id_b));
+  g_assert_true (file_exists (path));
+  g_assert_true (SetFileAttributesW (w, before.FileAttributes));
+
+  /* A holder that does not share deletion: the file cannot be opened. */
+  HANDLE h = CreateFileW (w, GENERIC_READ, FILE_SHARE_READ, NULL,
+          OPEN_EXISTING, 0, NULL);
+  g_assert_true (h != INVALID_HANDLE_VALUE);
+  g_assert_false (wyctl_token_file_windows_test_remove_if_same_file (path,
+      id_a, id_b));
+  g_assert_true (CloseHandle (h));
+  expect_token (path, "refresh-1");
+
+  /* A mapped file can be opened, but Windows refuses to delete it. The
+   * attribute that was cleared for the attempt is back afterwards. */
+  h = CreateFileW (w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE
+          | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+  g_assert_true (h != INVALID_HANDLE_VALUE);
+  HANDLE mapping = CreateFileMappingW (h, NULL, PAGE_READONLY, 0, 0, NULL);
+  g_assert_nonnull (mapping);
+  void *view = MapViewOfFile (mapping, FILE_MAP_READ, 0, 0, 0);
+  g_assert_nonnull (view);
+  g_assert_false (wyctl_token_file_windows_test_remove_if_same_file (path,
+      id_a, id_b));
+  g_assert_true (UnmapViewOfFile (view));
+  g_assert_true (CloseHandle (mapping));
+  g_assert_true (CloseHandle (h));
+  g_assert_cmpuint (file_basic_info (path).FileAttributes, ==,
+      before.FileAttributes);
+  expect_token (path, "refresh-1");
+
+  g_assert_true (wyctl_token_file_windows_test_remove_if_same_file (path,
+      id_a, id_b));
+  g_assert_false (file_exists (path));
+  expect_token (other_path, "other");
+
+  remove_file (other_path);
+  g_autofree wchar_t *wroot = wide (root);
+  g_assert_true (RemoveDirectoryW (wroot));
+}
+
 #ifdef WYL_ENABLE_FAULT_INJECTION
 typedef struct
 {
@@ -413,26 +566,6 @@ fault_fixture_clear (FaultFixture *fixture)
   g_free (fixture->root);
   g_free (fixture->path);
   g_free (fixture->second_path);
-}
-
-/* A scanner that holds a file being deleted keeps its name, and answers
- * ERROR_ACCESS_DENIED for it, until it lets go; that is retried for about
- * two seconds. */
-static gboolean
-file_exists (const gchar *path)
-{
-  g_autofree wchar_t *w = wide (path);
-  DWORD error = ERROR_SUCCESS;
-  for (guint attempt = 0; attempt < 100; attempt++) {
-    if (GetFileAttributesW (w) != INVALID_FILE_ATTRIBUTES)
-      return TRUE;
-    error = GetLastError ();
-    if (error != ERROR_ACCESS_DENIED)
-      break;
-    Sleep (20);
-  }
-  g_assert_cmpuint (error, ==, ERROR_FILE_NOT_FOUND);
-  return FALSE;
 }
 
 /* PATH holds exactly EXPECTED and nobody has it open: the open shares
@@ -755,7 +888,8 @@ test_cleanup_fault_not_reached_on_success (void)
 }
 
 /* A pair whose first write leaves an incomplete file reports it and never
- * makes the second. */
+ * makes the second. When the second write leaves one, that is reported and
+ * the first file is still rolled back. */
 static void
 test_pair_incomplete_remains (void)
 {
@@ -771,16 +905,45 @@ test_pair_incomplete_remains (void)
   g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
   expect_leftover (fixture.path, "refresh-1");
   g_assert_false (file_exists (fixture.second_path));
+  remove_file (fixture.path);
+
+  wyctl_token_file_fault_skip_protected_writes (1);
+  wyctl_token_file_arm_faults_once (WYCTL_TOKEN_FILE_FAULT_FILE_SYNC
+      | WYCTL_TOKEN_FILE_FAULT_CLEANUP_UNLINK);
+  g_assert_cmpint (wyctl_token_file_write_pair_protected (fixture.path,
+      "refresh-1", 9, fixture.second_path, "access-1", 8, &failed_path), ==,
+      WYCTL_TOKEN_FILE_INCOMPLETE_REMAINS);
+  g_assert_true (failed_path == fixture.second_path);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+  g_assert_false (file_exists (fixture.path));
+  expect_leftover (fixture.second_path, "access-1");
+  fault_fixture_clear (&fixture);
+}
+
+/* A pair whose second write fails and is cleaned up leaves neither file. */
+static void
+test_pair_second_write_fault_is_io (void)
+{
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  wyctl_token_file_fault_skip_protected_writes (1);
+  wyctl_token_file_arm_faults_once (WYCTL_TOKEN_FILE_FAULT_FILE_SYNC);
+  const gchar *failed_path = NULL;
+  g_assert_cmpint (wyctl_token_file_write_pair_protected (fixture.path,
+      "refresh-1", 9, fixture.second_path, "access-1", 8, &failed_path), ==,
+      WYCTL_TOKEN_FILE_IO);
+  g_assert_true (failed_path == fixture.second_path);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+  g_assert_false (file_exists (fixture.path));
+  g_assert_false (file_exists (fixture.second_path));
   fault_fixture_clear (&fixture);
 }
 
 /* A pair whose second write fails and whose first file cannot be rolled
- * back: DURABILITY_UNCERTAIN, with the first file left. The status alone
- * does not show that the fault caused it: the rollback does not clear the
- * first file's read-only attribute, so today its delete is refused without
- * a fault too. The armed set shows that the rollback reached the delete:
- * CLEANUP_UNLINK is consumed, and CLEANUP_ENOENT, which a delete by handle
- * cannot honour, is not. */
+ * back: DURABILITY_UNCERTAIN, with the first file left as a valid token,
+ * read-only again. The armed set shows that the rollback reached the
+ * delete: CLEANUP_UNLINK is consumed, and CLEANUP_ENOENT, which a delete by
+ * handle cannot honour, is not. */
 static void
 test_pair_rollback_fault_is_durability_uncertain (void)
 {
@@ -798,6 +961,7 @@ test_pair_rollback_fault_is_durability_uncertain (void)
   g_assert_cmpuint (wyctl_token_file_armed_faults (), ==,
       WYCTL_TOKEN_FILE_FAULT_CLEANUP_ENOENT);
   expect_contents (fixture.path, "refresh-1");
+  expect_token (fixture.path, "refresh-1");
   expect_token (fixture.second_path, "preexisting");
   fault_fixture_clear (&fixture);
 }
@@ -839,6 +1003,10 @@ main (int argc, char **argv)
       test_files_owned_by_user_under_admin_default_owner);
   g_test_add_func ("/wyctl/token-file/windows/readonly-refuses-deletion",
       test_readonly_file_refuses_deletion);
+  g_test_add_func ("/wyctl/token-file/windows/pair-rollback-removes-first-file",
+      test_pair_rollback_removes_first_file);
+  g_test_add_func ("/wyctl/token-file/windows/rollback-same-file-only",
+      test_rollback_same_file_only);
 #ifdef WYL_ENABLE_FAULT_INJECTION
   g_test_add_func ("/wyctl/token-file/windows/fault-spec-parse",
       test_fault_spec_parse);
@@ -858,6 +1026,8 @@ main (int argc, char **argv)
       test_cleanup_fault_not_reached_on_success);
   g_test_add_func ("/wyctl/token-file/windows/pair-incomplete-remains",
       test_pair_incomplete_remains);
+  g_test_add_func ("/wyctl/token-file/windows/pair-second-write-fault-is-io",
+      test_pair_second_write_fault_is_io);
   g_test_add_func ("/wyctl/token-file/windows/pair-rollback-fault-is-durability-uncertain",
       test_pair_rollback_fault_is_durability_uncertain);
   g_test_add_func ("/wyctl/token-file/windows/fault-skip-protected-writes",

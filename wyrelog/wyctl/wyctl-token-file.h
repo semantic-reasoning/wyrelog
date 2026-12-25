@@ -307,6 +307,12 @@ WyctlTokenFileWindowsTestAnchor *wyctl_token_file_windows_test_anchor_open (
   const gchar * path);
 void wyctl_token_file_windows_test_anchor_close (
   WyctlTokenFileWindowsTestAnchor * anchor);
+
+/* Test-only (#1643): the removal a failed pair write makes of its first
+ * file. PATH is deleted only if it is still the file with volume serial
+ * number FILE_ID_A and file index FILE_ID_B; TRUE when it was. */
+gboolean wyctl_token_file_windows_test_remove_if_same_file (
+  const gchar * path, guint64 file_id_a, guint64 file_id_b);
 #endif
 
 /* Human-readable diagnostic string for a status code. The returned
