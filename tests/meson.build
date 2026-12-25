@@ -560,7 +560,8 @@ if get_option('enable_fact_store').allowed() and \
   # runner drain first and then start a dozen of the long restore suites
   # below at once, which slowed them.  25 cases took 192 seconds,
   # calibration included, on one Apple M2 Max; with the 14 tenant commit
-  # cases of #1303 C8, 39 took 518 seconds there.
+  # cases of #1303 C8, 39 took 518 seconds there, and with a journal of two
+  # devices decided COMMIT, 40 took 549.
   if host_machine.system() == 'darwin' and \
       get_option('enable_darwin_remount_tests').enabled()
     test('fact-offline-restore-darwin-remount', find_program('sh'),

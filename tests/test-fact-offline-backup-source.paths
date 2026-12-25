@@ -635,6 +635,7 @@
 /fact-offline-backup-source/remount/lens/retire-stage
 /fact-offline-backup-source/remount/recover/graph-aborting
 /fact-offline-backup-source/remount/recover/graph-mixed-device
+/fact-offline-backup-source/remount/recover/graph-mixed-device-commit
 /fact-offline-backup-source/remount/recover/graph-not-applied
 /fact-offline-backup-source/remount/recover/graph-retired
 /fact-offline-backup-source/remount/recover/tenant-aborting

@@ -35197,22 +35197,23 @@ daemon_commit_decide (DaemonCommit *d)
   return daemon_commit_replacement_uuid (d);
 }
 
-/* The committed restore: the receipt at 22 and nothing else left, alpha's
- * only provisioning record ACTIVE as the replacement with its evidence, a
- * new main at alpha's main name, alpha READY and queryable, and zeta as it
- * was before begin.  22 is the decision (5), the v2 steps to
- * PUBLISHED_DURABLE (+12), selection (+1), FINALIZE (+2) and promotion
- * (+2). */
+/* The committed restore: the receipt at FINAL_REVISION and nothing else
+ * left, alpha's only provisioning record ACTIVE as the replacement with its
+ * evidence, a new main at alpha's main name, alpha READY and queryable, and
+ * zeta as it was before begin.  daemon_commit_assert_completed expects 22:
+ * the decision (5), the v2 steps to PUBLISHED_DURABLE (+12), selection (+1),
+ * FINALIZE (+2) and promotion (+2). */
 static void
-daemon_commit_assert_completed (DaemonCommit *d, const gchar *replacement)
+daemon_commit_assert_completed_at (DaemonCommit *d, const gchar *replacement,
+    guint64 final_revision)
 {
-  daemon_commit_expect_state (d, "status", 0, "committed", 22);
+  daemon_commit_expect_state (d, "status", 0, "committed", final_revision);
   daemon_commit_assert_rows (d);
   WylPolicyOfflineRestoreReceipt *receipt = NULL;
   g_assert_cmpint (wyl_policy_store_offline_restore_receipt_lookup
         (d->policy, daemon_commit_operation, &receipt), ==, WYRELOG_E_OK);
   g_assert_cmpstr (receipt->terminal_state, ==, "committed");
-  g_assert_cmpuint (receipt->final_revision, ==, 22);
+  g_assert_cmpuint (receipt->final_revision, ==, final_revision);
   g_assert_cmpstr (receipt->selected_graph_id, ==, "alpha");
   g_assert_cmpuint (receipt->graph_count, ==, 1);
   wyl_policy_offline_restore_receipt_free (receipt);
@@ -35246,6 +35247,12 @@ daemon_commit_assert_completed (DaemonCommit *d, const gchar *replacement)
   wyl_fact_graph_runtime_status_clear (&status);
   assert_dry_run_graph_namespace_unchanged (&d->f.fixture, "zeta",
       d->zeta_before);
+}
+
+static void
+daemon_commit_assert_completed (DaemonCommit *d, const gchar *replacement)
+{
+  daemon_commit_assert_completed_at (d, replacement, 22);
 }
 #endif
 #endif
@@ -38988,6 +38995,89 @@ test_remount_refuse_other_volume (void)
 #endif
 }
 
+#ifdef __APPLE__
+/* Writes JOURNAL as the row's next revision, its own revision with it,
+ * bypassing the store's writer, which refuses two devices; the row's update
+ * guard admits only the next revision.  Returns the encoded journal. */
+static GBytes *
+remount_journal_overwrite (wyl_policy_store_t *policy,
+    WylFactOfflineRestoreJournal *journal)
+{
+  journal->revision++;
+  GBytes *blob = NULL;
+  g_assert_cmpint (wyl_fact_offline_restore_journal_encode (journal, &blob),
+      ==, WYRELOG_E_OK);
+  gsize length = 0;
+  const guint8 *bytes = g_bytes_get_data (blob, &length);
+  sqlite3 *db = wyl_policy_store_get_db (policy);
+  sqlite3_stmt *update = NULL;
+  g_assert_cmpint (sqlite3_prepare_v2 (db,
+      "UPDATE fact_offline_restore_journals SET revision=?3,journal_blob=?1 "
+      "WHERE operation_uuid=?2 AND revision=?3-1;", -1, &update, NULL), ==,
+      SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_blob (update, 1, bytes, (gint) length,
+      SQLITE_TRANSIENT), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_text (update, 2, daemon_commit_operation, -1,
+      SQLITE_STATIC), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_bind_int64 (update, 3,
+      (sqlite3_int64) journal->revision), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_step (update), ==, SQLITE_DONE);
+  g_assert_cmpint (sqlite3_finalize (update), ==, SQLITE_OK);
+  g_assert_cmpint (sqlite3_changes (db), ==, 1);
+  return blob;
+}
+#endif
+
+/* #1303: decided COMMIT (5), then after the remount the journal is
+ * rewritten (6) so the staged main carries the live device while the main
+ * keeps the recorded one, as a binary without the lens could leave it.  Two
+ * devices in one journal are refused, with the journal and alpha's
+ * namespace unchanged.  The journal as decided back (7), it commits, two
+ * revisions after the 22 of an unrewritten commit. */
+static void
+test_remount_recover_graph_mixed_device_commit (void)
+{
+#ifndef __APPLE__
+  g_test_skip ("macOS disk-image remount");
+#else
+  if (remount_unhooked ())
+    return;
+  DaemonCommit d = { 0 };
+  daemon_commit_init (&d);
+  g_autofree gchar *replacement = daemon_commit_decide (&d);
+  g_autoptr (GBytes) decided = daemon_commit_journal_bytes (&d, 5);
+  remount_daemon_restart (&d);
+  g_auto (WylFactOfflineRestoreJournal) journal = { 0 };
+  g_assert_cmpint (wyl_fact_offline_restore_journal_decode (decided,
+      &journal), ==, WYRELOG_E_OK);
+  g_assert_cmpuint (journal.revision, ==, 5);
+  WylFactOfflineRestoreJournalGraph *graph =
+      g_ptr_array_index (journal.graphs, 0);
+  const WylFactArtifactInventoryIdentity live = darwin_file_identity
+        (d.stage);
+  g_assert_cmpuint (live.object, ==, graph->staged_main_identity.object);
+  g_assert_cmpuint (live.domain, !=, graph->staged_main_identity.domain);
+  g_assert_cmpuint (graph->expected_main_identity.domain, ==,
+      graph->staged_main_identity.domain);
+  const guint64 recorded = graph->staged_main_identity.domain;
+  graph->staged_main_identity.domain = live.domain;
+  g_autoptr (GBytes) mixed = remount_journal_overwrite (d.policy, &journal);
+  g_autoptr (GHashTable) alpha_before = capture_dry_run_graph_namespace
+        (&d.f.fixture, "alpha");
+  daemon_commit_expect (&d, "resume", 6, 403, "restore_refused");
+  assert_restore_journal_unchanged (d.policy, daemon_commit_operation, mixed,
+      6);
+  assert_dry_run_graph_namespace_unchanged (&d.f.fixture, "alpha",
+      alpha_before);
+  graph->staged_main_identity.domain = recorded;
+  g_autoptr (GBytes) restored = remount_journal_overwrite (d.policy,
+          &journal);
+  daemon_commit_expect_state (&d, "resume", 7, "committed", 24);
+  daemon_commit_assert_completed_at (&d, replacement, 24);
+  daemon_commit_clear (&d);
+#endif
+}
+
 /* #1303: a restore undecided at the remount aborts after it.
  *   graph   prepared (3): decided, begun, retired (6)
  *   tenant  bound (7) with admission refused: decided, and each graph begun
@@ -41527,6 +41617,9 @@ main (int argc, char **argv)
   g_test_add_data_func
     ("/fact-offline-backup-source/remount/recover/graph-mixed-device",
       "mixed", test_remount_graph_orphan);
+  g_test_add_func
+    ("/fact-offline-backup-source/remount/recover/graph-mixed-device-commit",
+      test_remount_recover_graph_mixed_device_commit);
   /* Its own meson test, as the main run has no time left
    * (tests/meson.build). */
   const gchar *daemon_macos_commit_modes[] = {
