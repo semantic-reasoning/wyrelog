@@ -220,6 +220,120 @@ for workflow_name in ("ci-pr.yml", "ci-main.yml"):
             f"{workflow_name} checkpoint seam does not reuse swap cleanup"
         )
 
+# The offline restore suites run under ASan and UBSan with the secure bridge
+# built from source (#1641). Pin what makes the job able to see a leak.
+def active_commands(step):
+    return [
+        command for command in logical_commands(step)
+        if command and not command.startswith("#")
+    ]
+
+
+offline_suites = (
+    "fact-offline-backup-manifest",
+    "fact-offline-backup-bundle",
+    "fact-offline-restore-journal",
+    "fact-offline-restore-journal-store",
+    "fact-offline-restore-journal-stage",
+    "fact-offline-restore-validation",
+    "fact-offline-restore-stage",
+    "fact-offline-restore-stage-metadata",
+    "fact-offline-restore-stage-replay",
+    "fact-offline-restore-tenant-old-binding",
+    "fact-offline-restore-tenant-bound-abort",
+    "fact-offline-restore-unseal-recovery",
+    "fact-offline-restore-daemon-tenant-v8",
+    "fact-offline-restore-daemon-tenant-force",
+    "fact-offline-restore-daemon-tenant-force-busy-raced",
+    "fact-offline-restore-daemon-tenant-force-graph-restores",
+    "fact-offline-restore-daemon-tenant-force-tenant-restore",
+    "fact-offline-restore-force-recovery",
+    "fact-offline-restore-graph-coordinator",
+    "fact-offline-restore-graph-import",
+    # The orphan rollback cases, graph and tenant, that #1633 leaked in.
+    "fact-offline-restore-graph-rollback",
+)
+offline_jobs = {}
+for workflow_name in ("ci-pr.yml", "ci-main.yml"):
+    workflow = (
+        root / ".github" / "workflows" / workflow_name
+    ).read_text(encoding="utf-8")
+    offline = job(
+        workflow,
+        "offline-restore-sanitizer",
+        "daemon-http-shared-fact-audit-disabled",
+    )
+    offline_jobs[workflow_name] = offline
+    setup = active_commands(named_step(
+        offline, "      - name: Configure offline restore sanitizer build"
+    ))
+    if setup != [
+        "CC=cc CXX=c++ meson setup build-offline-restore-sanitizer "
+        "-Ddefault_library=static -Denable_tpm=disabled "
+        "-Denable_client=enabled -Denable_fact_store=enabled "
+        "-Denable_audit=enabled -Dduckdb_source=subproject "
+        "-Denable_secure_duckdb_bridge=enabled "
+        "-Db_sanitize=address,undefined"
+    ]:
+        raise SystemExit(
+            f"{workflow_name} offline restore sanitizer setup drifted"
+        )
+    if active_commands(named_step(offline, provision_secure_name)) != [
+        "bash .github/scripts/duckdb-compile-swap.sh provision secure"
+    ] or active_commands(named_step(offline, remove_secure_name)) != [
+        "bash .github/scripts/duckdb-compile-swap.sh cleanup secure"
+    ]:
+        raise SystemExit(
+            f"{workflow_name} offline restore swap lifecycle drifted"
+        )
+    leak_check = active_commands(
+        named_step(offline, "      - name: Verify leak detection is active")
+    )
+    if leak_check != [
+        "sh tools/check-leak-detection-active.sh "
+        "build-offline-restore-sanitizer/tests/test-fact-offline-backup-source "
+        "build-offline-restore-sanitizer/wyrelog/wyctl"
+    ]:
+        raise SystemExit(f"{workflow_name} offline restore leak check drifted")
+    instrumented = named_step(
+        offline, "      - name: Verify only wyrelog is instrumented"
+    )
+    if (
+        'raise SystemExit("source DuckDB is instrumented")' not in instrumented
+        or '"-fsanitize=address,undefined" not in' not in instrumented
+    ):
+        raise SystemExit(f"{workflow_name} offline restore lost its flag check")
+    tests = active_commands(named_step(
+        offline, "      - name: Run offline restore tests under sanitizers"
+    ))
+    # The whole command: a suite name alone would survive --no-suite.
+    if tests != [" ".join((
+        "meson test -C build-offline-restore-sanitizer --no-rebuild",
+        *offline_suites,
+        "--num-processes 2 --timeout-multiplier 5 --print-errorlogs",
+    ))]:
+        raise SystemExit(
+            f"{workflow_name} offline restore test command drifted"
+        )
+    if not (
+        offline.index("Verify leak detection is active")
+        < offline.index("Run offline restore tests under sanitizers")
+    ):
+        raise SystemExit(
+            f"{workflow_name} offline restore leak check runs late"
+        )
+    for token in ("detect_leaks", "suppressions", "LSAN_OPTIONS",
+                  "continue-on-error:", "|| true"):
+        if token in offline.replace(
+            "# detect_leaks is deliberately left at its default (on).", ""
+        ):
+            raise SystemExit(
+                f"{workflow_name} offline restore weakened leak "
+                f"detection: {token}"
+            )
+if offline_jobs["ci-pr.yml"] != offline_jobs["ci-main.yml"]:
+    raise SystemExit("offline restore sanitizer job differs between workflows")
+
 # A sanitized build must leave the source DuckDB archive uninstrumented,
 # and the pin must sit on the target: -Dduckdb-source:b_sanitize=none is
 # inert on meson 1.3.2, the ubuntu-latest apt version (#1641).
