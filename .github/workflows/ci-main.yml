@@ -372,6 +372,8 @@ jobs:
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \
+            fact-offline-restore-graph-schema-transition \
+            fact-offline-restore-graph-reserved-abort \
             fact-offline-restore-stage-metadata \
             fact-offline-restore-stage-replay \
             fact-restore-replay-provider-parity \
