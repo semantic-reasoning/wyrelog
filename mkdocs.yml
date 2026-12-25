@@ -62,3 +62,4 @@ nav:
       - DuckDB AFTER_WAL_START seam: duckdb-after-walstart-test-seam.md
       - DuckDB fixed-WAL evidence: duckdb-fixed-wal-lifecycle-evidence.md
       - DuckDB transaction aborts: duckdb-transaction-abort-inventory.md
+      - Offline restore macOS test coverage: fact-offline-restore-macos-coverage.md
