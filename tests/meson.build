@@ -601,9 +601,10 @@ if get_option('enable_fact_store').allowed() and \
   # before #1569 added a graph case and eleven tenant cases, each tenant
   # case a whole tenant restore and promotion; with them, 82.30 seconds for
   # thirteen cases there.  #1594 adds a fourteenth, a tenant forced clear,
-  # not yet measured there.  The two graph receipt cases run on macOS too
-  # since #1303, the rest skipped there: 4.38 seconds alone on one Apple M2
-  # Max, 0.06 before.
+  # not yet measured there.  The two graph receipt cases and the tenant
+  # published-sealed-open case run on macOS too since #1303, the rest
+  # skipped there: 6.94 seconds alone on one Apple M2 Max (4.38 for the two
+  # graph cases alone, 0.06 before).
   test('fact-offline-restore-unseal-recovery', test_offline_backup_source,
     args : ['--tap',
             '-r', '/fact-offline-backup-source/restore-unseal-recovery'],
