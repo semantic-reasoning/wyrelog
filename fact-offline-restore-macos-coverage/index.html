@@ -1,0 +1,2352 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Access-control and Datalog fact-store service">
+      
+      
+      
+        <link rel="canonical" href="https://semantic-reasoning.github.io/wyrelog/fact-offline-restore-macos-coverage/">
+      
+      
+        <link rel="prev" href="../duckdb-transaction-abort-inventory/">
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Offline restore macOS test coverage - wyrelog</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#offline-restore-macos-test-coverage" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="wyrelog" class="md-header__button md-logo" aria-label="wyrelog" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            wyrelog
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Offline restore macOS test coverage
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/semantic-reasoning/wyrelog" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    semantic-reasoning/wyrelog
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="wyrelog" class="md-nav__button md-logo" aria-label="wyrelog" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    wyrelog
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/semantic-reasoning/wyrelog" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    semantic-reasoning/wyrelog
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Operations
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Operations
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operator-runbook/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Operator runbook
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fact-offline-restore-runbook/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline restore runbook
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../offline-restore-daemon-api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline restore daemon API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fact-offline-restore-abort-recovery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline restore abort recovery
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fact-offline-restore-schema-transition/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline restore schema transitions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ga-hardening-gates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    GA hardening gates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Design
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../auth-session-restart-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Auth restart and JWT keys
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../lobac-v0-tenant-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tenant lifecycle contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../engine-session-publication/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Engine-session publication
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fact-admission-enum-evolution/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fact admission enum evolution
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../recursive-engine-qualification/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recursive engine qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../secure-duckdb-backend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Secure DuckDB backend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../service-credential-threat-model/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service credential threat model
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../service-credential-platform-support/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service credential platform support
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../service-credential-traceability/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service credential traceability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../windows-artifact-handle-verifier/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Windows artifact handle verifier
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer-formatting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Formatting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../developer-lifecycle/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle constraints
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../duckdb-after-walstart-test-seam/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DuckDB AFTER_WAL_START seam
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../duckdb-fixed-wal-lifecycle-evidence/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DuckDB fixed-WAL evidence
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../duckdb-transaction-abort-inventory/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DuckDB transaction aborts
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline restore macOS test coverage
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline restore macOS test coverage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#summary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Summary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-1-restore-daemon-http-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 1: restore-daemon-http-lifecycle
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-2-restore-daemon-http-graph-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 2: restore-daemon-http-graph-lifecycle
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-3-tenant-provisioned-binding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 3: tenant-provisioned-binding
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-4-tenant-commit-v5-dispatchfull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 4: tenant-commit-v5-dispatch/{full,...}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-5-tenant-replacements-dispatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 5: tenant-replacements-dispatch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-6a-tenant-selected-cleanup-dispatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 6a: tenant-selected-cleanup-dispatch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-6b-restore-unseal-recoverytenant-published-" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 6b: restore-unseal-recovery/tenant-published-*
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-6c-restore-unseal-recoverytenant-published-sealed-open" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 6c: restore-unseal-recovery/tenant-published-sealed-open
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-7-tenant-commit-v5-dispatchstep-point" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 7: tenant-commit-v5-dispatch/{step}-{point}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-8-tenant-commit-sync-stagedfresh" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 8: tenant-commit-sync-staged/{fresh,...}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rows-9a-9i-test_tenant_commit_sync_staged_both" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rows 9a-9i: test_tenant_commit_sync_staged_both
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Rows 9a-9i: test_tenant_commit_sync_staged_both">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#9a-tenant-commit-sync-stagedboth" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9a: tenant-commit-sync-staged/both
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9b-tenant-commit-retain" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9b: tenant-commit-retain
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9c-tenant-commit-sync-rollback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9c: tenant-commit-sync-rollback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9d-tenant-commit-sync-retain-dir" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9d: tenant-commit-sync-retain-dir
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9e-tenant-commit-publish" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9e: tenant-commit-publish
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9f-tenant-commit-sync-publish-dir" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9f: tenant-commit-sync-publish-dir
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9g-tenant-replacement-reserve" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9g: tenant-replacement-reserve
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9h-tenant-companion-sync" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9h: tenant-companion-sync
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9i-tenant-replacement-select" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9i: tenant-replacement-select
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-10-restore-unseal-recoverypublished-receipt-sealed-sinceopen" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 10: restore-unseal-recovery/published-receipt-sealed-{since,open}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-11-restore-replacement-darwin-evidence-carry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 11: restore-replacement-darwin-evidence-carry
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#summary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Summary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-1-restore-daemon-http-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 1: restore-daemon-http-lifecycle
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-2-restore-daemon-http-graph-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 2: restore-daemon-http-graph-lifecycle
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-3-tenant-provisioned-binding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 3: tenant-provisioned-binding
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-4-tenant-commit-v5-dispatchfull" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 4: tenant-commit-v5-dispatch/{full,...}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-5-tenant-replacements-dispatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 5: tenant-replacements-dispatch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-6a-tenant-selected-cleanup-dispatch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 6a: tenant-selected-cleanup-dispatch
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-6b-restore-unseal-recoverytenant-published-" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 6b: restore-unseal-recovery/tenant-published-*
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-6c-restore-unseal-recoverytenant-published-sealed-open" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 6c: restore-unseal-recovery/tenant-published-sealed-open
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-7-tenant-commit-v5-dispatchstep-point" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 7: tenant-commit-v5-dispatch/{step}-{point}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-8-tenant-commit-sync-stagedfresh" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 8: tenant-commit-sync-staged/{fresh,...}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rows-9a-9i-test_tenant_commit_sync_staged_both" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rows 9a-9i: test_tenant_commit_sync_staged_both
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Rows 9a-9i: test_tenant_commit_sync_staged_both">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#9a-tenant-commit-sync-stagedboth" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9a: tenant-commit-sync-staged/both
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9b-tenant-commit-retain" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9b: tenant-commit-retain
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9c-tenant-commit-sync-rollback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9c: tenant-commit-sync-rollback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9d-tenant-commit-sync-retain-dir" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9d: tenant-commit-sync-retain-dir
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9e-tenant-commit-publish" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9e: tenant-commit-publish
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9f-tenant-commit-sync-publish-dir" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9f: tenant-commit-sync-publish-dir
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9g-tenant-replacement-reserve" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9g: tenant-replacement-reserve
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9h-tenant-companion-sync" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9h: tenant-companion-sync
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#9i-tenant-replacement-select" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9i: tenant-replacement-select
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-10-restore-unseal-recoverypublished-receipt-sealed-sinceopen" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 10: restore-unseal-recovery/published-receipt-sealed-{since,open}
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#row-11-restore-replacement-darwin-evidence-carry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Row 11: restore-replacement-darwin-evidence-carry
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="offline-restore-macos-test-coverage">Offline restore macOS test coverage<a class="headerlink" href="#offline-restore-macos-test-coverage" title="Permanent link">&para;</a></h1>
+<p>This page compares every Linux test family in
+<code>tests/test-fact-offline-backup-source.c</code> that still skips on macOS with the
+macOS tests that run instead. The comparison is by assertion, not by name.
+It is the record behind the macOS skip messages (#1303).</p>
+<p>Verdicts:</p>
+<ul>
+<li><strong>covered</strong>: every assertion of the Linux body has a macOS equivalent.</li>
+<li><strong>partial</strong>: some do; the missing assertions are listed.</li>
+<li><strong>gap</strong>: no macOS test serves the purpose of the Linux body.</li>
+</ul>
+<p>A skip message claims no more macOS coverage than this page records. When
+a row is ported to macOS, its entry becomes "covered by <path> (<suite>)".</p>
+<p>Paths are relative to <code>/fact-offline-backup-source/</code>. Suite names are meson
+test names from <code>tests/meson.build</code>; "main" is <code>fact-offline-backup-source</code>.
+The <code>macos/tenant/...</code> suites are registered on every host and their bodies
+skip off macOS; most also need <code>WYL_TEST_HANDLE_SEAMS</code>.</p>
+<h2 id="summary">Summary<a class="headerlink" href="#summary" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Row</th>
+<th>Linux path prefix</th>
+<th>Verdict</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>restore-daemon-http-lifecycle</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>2</td>
+<td>restore-daemon-http-graph-lifecycle</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>3</td>
+<td>tenant-provisioned-binding</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>4</td>
+<td>tenant-commit-v5-dispatch/{full,...}</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>5</td>
+<td>tenant-replacements-dispatch</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>6a</td>
+<td>tenant-selected-cleanup-dispatch</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>6b</td>
+<td>restore-unseal-recovery/tenant-published-*</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>6c</td>
+<td>restore-unseal-recovery/tenant-published-</td>
+<td>covered</td>
+<td>ported</td>
+</tr>
+<tr>
+<td></td>
+<td>sealed-open</td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>7</td>
+<td>tenant-commit-v5-dispatch/{step}-{point}</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>8</td>
+<td>tenant-commit-sync-staged/{fresh,...}</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9a</td>
+<td>tenant-commit-sync-staged/both</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9b</td>
+<td>tenant-commit-retain</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9c</td>
+<td>tenant-commit-sync-rollback</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9d</td>
+<td>tenant-commit-sync-retain-dir</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9e</td>
+<td>tenant-commit-publish</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9f</td>
+<td>tenant-commit-sync-publish-dir</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9g</td>
+<td>tenant-replacement-reserve</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9h</td>
+<td>tenant-companion-sync</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>9i</td>
+<td>tenant-replacement-select</td>
+<td>partial</td>
+<td>message</td>
+</tr>
+<tr>
+<td>10</td>
+<td>restore-unseal-recovery/published-receipt-</td>
+<td>covered</td>
+<td>ported</td>
+</tr>
+<tr>
+<td></td>
+<td>sealed-{since,open}</td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>11</td>
+<td>restore-replacement-darwin-evidence-carry</td>
+<td>covered</td>
+<td>ported</td>
+</tr>
+</tbody>
+</table>
+<p>Action "message": the skip message names the partial macOS coverage.
+Action "port": to be ported to macOS (#1303). Action "ported": ported to
+macOS; the row's entry names the macOS paths.</p>
+<h2 id="row-1-restore-daemon-http-lifecycle">Row 1: restore-daemon-http-lifecycle<a class="headerlink" href="#row-1-restore-daemon-http-lifecycle" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_restore_daemon_http_lifecycle</code>, suite main. The only
+  test, with row 2, that drives the <code>wyctl</code> CLI and the HTTP fault proxy.
+  CLI dry-run is ELIGIBLE and redacts bundle path, digest and token. HTTP
+  begin with a wrong digest gives 403 <code>restore_refused</code>. A begin parked
+  behind a read lease counts as a waiting writer, is cancelled on client
+  disconnect and leaves no journal row. Begin then abort gives aborted with
+  <code>graph_count</code> 2. CLI exit codes: missing confirm 2, wrong digest 4,
+  begin 8 (PREPARING); JSON and text status. Through the fault proxy: a lost
+  prepare response exits 9 then PREPARED; a stale abort exits 7; a rollback
+  decision shows ABORTING; a lost abort response exits 9 then ABORTED; a lost
+  begin response needs <code>--retry-begin</code>; a lost begin request gives
+  <code>restore_not_found</code> (exit 4).</li>
+<li><strong>macOS.</strong> <code>test_restore_daemon_http_stateful_refusal</code> (main): HTTP
+  dry-run, begin, status, prepare, abort and a stale commit 409.
+  <code>test_restore_daemon_http_graph_commit_macos</code>
+  (<code>fact-offline-restore-daemon-macos-commit</code>),
+  <code>test_restore_daemon_http_tenant_commit_macos</code>
+  (<code>fact-offline-restore-daemon-macos-tenant-commit</code>), and the
+  <code>test_remount_*</code> begin and abort cases
+  (<code>fact-offline-restore-darwin-remount</code>, opt-in). Related HTTP coverage
+  on macOS, not counted against the list below:
+  <code>fact-offline-restore-daemon-tenant-v8</code> and the
+  <code>fact-offline-restore-daemon-tenant-force*</code> suites.</li>
+<li><strong>Verdict.</strong> Partial. Missing: every CLI assertion (exit codes 2, 4, 7, 8,
+  9, output redaction, text status), the parked-request cancel, the fault
+  proxy's lost prepare, abort and begin responses, <code>--retry-begin</code>, the
+  ABORTING state and the wrong-digest 403.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-2-restore-daemon-http-graph-lifecycle">Row 2: restore-daemon-http-graph-lifecycle<a class="headerlink" href="#row-2-restore-daemon-http-graph-lifecycle" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_restore_daemon_http_graph_lifecycle</code>, suite main. CLI and
+  HTTP dry-run at graph scope (<code>graph_count</code> 1); with the permission revoked,
+  403 <code>restore_denied</code>. CLI begin exits 8; a concurrent prepare through a
+  second server exits 8 or 7, then PREPARED. Commit with an admission fault
+  gives 500 and stays prepared; CLI status shows PREPARED_RESERVED; CLI
+  abort gives ABORTED. A fresh restore: stale commit 409, commit 200,
+  committed with <code>graph_count</code> 1; journal row gone, receipt committed,
+  status 404, CLI <code>restore_not_found</code> (exit 4).</li>
+<li><strong>macOS.</strong> <code>test_restore_daemon_http_graph_commit_macos</code>, all modes
+  (<code>fact-offline-restore-daemon-macos-commit</code>): <code>admit-refused-retry</code> gives
+  500 with the row reserved, then prepared; <code>busy-conflict</code> gives 409; every
+  mode checks the receipt and journal through
+  <code>daemon_commit_assert_completed</code>.</li>
+<li><strong>Verdict.</strong> Partial. Missing: every CLI assertion (including
+  PREPARED_RESERVED), the graph-scope <code>restore_denied</code> 403, the concurrent
+  second-server prepare, and abort after the admission fault.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-3-tenant-provisioned-binding">Row 3: tenant-provisioned-binding<a class="headerlink" href="#row-3-tenant-provisioned-binding" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_provisioned_binding</code>, suite
+  <code>fact-offline-restore-tenant-old-binding</code> (excluded from main). Binding by
+  companion: preflight reaches revision 5; alpha at revision 4 gives
+  <code>WYRELOG_E_BUSY</code>; at 5 gives OK, TENANT_BOUND, revision 6, old UUID set.
+  After a store reopen alpha at 6 gives <code>WYRELOG_E_POLICY</code>; zeta at 6 gives
+  OK, revision 7. Alpha's old UUID is unchanged after zeta's bind.</li>
+<li><strong>macOS.</strong> <code>test_tenant_bind_macos</code>, <code>macos/tenant/bind</code> and
+  <code>macos/tenant/bind-restart</code> (<code>fact-offline-restore-macos-tenant</code>): binding
+  by evidence; stale gives BUSY with the journal byte-identical; bind gives
+  OK, TENANT_BOUND, revision plus one, UUID equal to the ACTIVE record;
+  after reopen a rebind gives POLICY; zeta OK, then POLICY.
+  <code>test_tenant_provisioned_binding_all</code> runs on macOS too.</li>
+<li><strong>Verdict.</strong> Partial (the binding mechanism differs by design). Missing:
+  alpha's old UUID unchanged after the sibling's bind.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-4-tenant-commit-v5-dispatchfull">Row 4: tenant-commit-v5-dispatch/{full,...}<a class="headerlink" href="#row-4-tenant-commit-v5-dispatchfull" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_commit_v5_dispatch</code>, modes <code>full</code>, <code>mixed</code>,
+  <code>restart</code>, <code>sync-fsync</code>, <code>foreign-terminal</code>, <code>missing-rollback</code>,
+  <code>inode-swap</code>; suite main. A run at revision minus one gives BUSY. <code>mixed</code>
+  stage-syncs alpha only before the run. <code>sync-fsync</code> injects
+  <code>EXECUTE_SYNC_STAGED_FSYNC</code> into the dispatcher; <code>restart</code> loses a commit
+  response (<code>WYRELOG_E_IO</code>) and reopens. After OK: TENANT_BOUND,
+  <code>policy_generation_published</code> false, every graph PUBLISHED_DURABLE. At
+  terminal a foreign file gives POLICY and a parked rollback or a replaced
+  main is refused, both through the dispatcher. A rerun keeps the revision.</li>
+<li><strong>macOS.</strong> <code>test_tenant_commit_v5_dispatch_macos</code>,
+  <code>macos/tenant/v5/dispatch/*</code>
+  (<code>fact-offline-restore-macos-tenant-v5-dispatch</code>);
+  <code>test_tenant_commit_v5_prove_macos</code>, <code>macos/tenant/v5/prove/*</code>
+  (<code>fact-offline-restore-macos-tenant-v5-prove</code>);
+  <code>test_tenant_resume_one_macos</code>
+  (<code>fact-offline-restore-macos-tenant-resume-one</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the stage-sync fsync fault inside the
+  dispatcher; a split with only alpha stage-synced; the missing rollback and
+  inode swap at terminal through the dispatcher (macOS checks them only on
+  the proof directly); the TENANT_BOUND and
+  <code>policy_generation_published</code> false checks.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-5-tenant-replacements-dispatch">Row 5: tenant-replacements-dispatch<a class="headerlink" href="#row-5-tenant-replacements-dispatch" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_replacements_dispatch</code>, modes <code>normal</code>,
+  <code>foreign-companion</code>, <code>missing-sibling</code>, <code>stale-active</code>,
+  <code>duplicate-reservation</code>, and with seams <code>reservation-response</code>,
+  <code>companion-response</code>, <code>selection-response</code>; suite main. A run at revision
+  minus one gives BUSY. A planted sibling companion, a parked sibling
+  rollback, or a TEMP trigger blocking the active-row delete (2 active rows,
+  0 selected) is refused by the dispatcher; a duplicate reservation gives
+  BUSY. A lost commit response at reservation, companion or selection gives
+  IO inside the dispatcher, then reopen. Final state: v7 TENANT_SELECTED,
+  <code>policy_generation_published</code> false, 2 <code>restore_selected</code> rows, rollback
+  and old companion files present, a rerun keeps the revision.</li>
+<li><strong>macOS.</strong> <code>test_tenant_replacements_macos</code>,
+  <code>macos/tenant/replacements/*</code>
+  (<code>fact-offline-restore-macos-tenant-replacements</code>); step-level cases in
+  <code>test_tenant_reserve_macos</code>, <code>test_tenant_companion_macos</code> and
+  <code>test_tenant_select_macos</code> (suites <code>fact-offline-restore-macos-tenant-</code>
+  <code>reserve</code>, <code>-companion</code>, <code>-select</code>, <code>-select-namespace</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: lost responses at reservation and companion
+  through the dispatcher (macOS has them per step; selection resumes through
+  the dispatcher); foreign file, missing sibling and stale active row through
+  the dispatcher; the <code>policy_generation_published</code> false check.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-6a-tenant-selected-cleanup-dispatch">Row 6a: tenant-selected-cleanup-dispatch<a class="headerlink" href="#row-6a-tenant-selected-cleanup-dispatch" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_selected_cleanup_dispatch</code>, modes <code>normal</code>,
+  <code>foreign-survivor</code>, <code>missing-companion</code>, <code>sibling-policy-drift</code>, and with
+  seams <code>finalize-response</code>, <code>finalize-complete-response</code>,
+  <code>promotion-response</code>, <code>unlink-restart</code>; suite main. A parked sibling
+  companion, a rewritten sibling <code>old_provisioning_uuid</code>, or a foreign
+  survivor is refused by the dispatcher. Lost responses at FINALIZE begin,
+  FINALIZE complete and promotion give IO, then reopen (TENANT_SELECTED,
+  TENANT_PUBLISHED). <code>unlink-restart</code> fails the checkpoint after the
+  companion unlink (UNKNOWN, FINALIZE, companion gone). Final state:
+  TENANT_PUBLISHED, <code>policy_generation_published</code> true, then NOT_FOUND and a
+  committed receipt with <code>graph_count</code> 2.</li>
+<li><strong>macOS.</strong> <code>test_tenant_selected_cleanup_macos</code>,
+  <code>macos/tenant/selected-cleanup/*</code>
+  (<code>fact-offline-restore-macos-tenant-selected-cleanup</code>); step-level cases in
+  <code>test_tenant_finalize_macos</code> (<code>-finalize</code>, <code>-finalize-recovery</code>,
+  <code>-finalize-evidence</code>, <code>-finalize-namespace</code>) and
+  <code>test_tenant_promote_macos</code> (<code>-promote</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the lost FINALIZE begin and the unlink
+  restart through the dispatcher with a store reopen (macOS has them per
+  step); the foreign survivor and the sibling row drift through the
+  dispatcher (macOS has stray and evidence analogs); the
+  <code>policy_generation_published</code> true check.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-6b-restore-unseal-recoverytenant-published-">Row 6b: restore-unseal-recovery/tenant-published-*<a class="headerlink" href="#row-6b-restore-unseal-recoverytenant-published-" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_selected_cleanup_dispatch</code>, eleven modes from
+  <code>tenant_v8_modes</code> (<code>published-sealed</code>, <code>-seal-unseal</code>,
+  <code>-seal-unseal-write</code>, <code>-wal-no-engine</code>, <code>-sealed-wal</code>,
+  <code>-terminalize-retry</code>, <code>-seal-in-window</code>, <code>-seal-before-terminalize</code>,
+  <code>-degraded</code>, <code>-graph-create</code>, <code>-force-substituted</code>), with seams; suite
+  <code>fact-offline-restore-unseal-recovery</code>. Per graph: history, lifecycle
+  state, <code>lifecycle_generation</code>, runtime open or closed, no WAL; a third
+  graph is refused with BUSY, then created. <code>terminalize-retry</code> gives IO at
+  the same revision. <code>force-substituted</code>: proof POLICY, forced clear,
+  journal NOT_FOUND, forced receipt, both graphs SEALED.</li>
+<li><strong>macOS.</strong> <code>test_tenant_v8_macos</code>, <code>macos/tenant/v8/step/*</code> and
+  <code>macos/tenant/v8/recovery/*</code> (<code>fact-offline-restore-macos-tenant-v8</code>,
+  <code>-v8-recovery</code>): equivalents of <code>wal-no-engine</code>, <code>terminalize-retry</code>,
+  <code>seal-in-window</code> and <code>force-substituted</code>. Related v8 terminal coverage
+  over HTTP, not counted against the list below:
+  <code>fact-offline-restore-daemon-tenant-v8</code> and the
+  <code>fact-offline-restore-daemon-tenant-force*</code> suites.</li>
+<li><strong>Verdict.</strong> Partial. Missing: <code>published-sealed</code>, <code>-seal-unseal</code>,
+  <code>-seal-unseal-write</code>, <code>-sealed-wal</code>, <code>-seal-before-terminalize</code>,
+  <code>-degraded</code>, <code>-graph-create</code>; history and <code>lifecycle_generation</code> checks.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-6c-restore-unseal-recoverytenant-published-sealed-open">Row 6c: restore-unseal-recovery/tenant-published-sealed-open<a class="headerlink" href="#row-6c-restore-unseal-recoverytenant-published-sealed-open" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_selected_cleanup_dispatch</code>, data
+  <code>published-sealed-open</code>; suite <code>fact-offline-restore-unseal-recovery</code>.
+  Reopens a graph's runtime READY and OPEN, seals in policy only, and
+  asserts the tenant replay closes and evicts the runtime (#1569).</li>
+<li><strong>macOS.</strong> Covered by
+  <code>restore-unseal-recovery/tenant-published-sealed-open</code>
+  (<code>fact-offline-restore-unseal-recovery</code>), which runs the macOS tenant v8
+  tail on the same path, with seams. Before the unseal, alpha's runtime is
+  reopened READY and OPEN and alpha is sealed in policy only; the tail
+  answers OK, alpha stays SEALED with <code>sealed_compatibility</code> set and its
+  runtime EVICTED, closed and not queryable, zeta reopens, the journal is
+  gone, the receipt is committed, and terminal history records alpha
+  sealed and zeta active (#1569).</li>
+<li><strong>Verdict.</strong> Covered.</li>
+<li><strong>Action.</strong> Ported to macOS (#1303).</li>
+</ul>
+<h2 id="row-7-tenant-commit-v5-dispatchstep-point">Row 7: tenant-commit-v5-dispatch/{step}-{point}<a class="headerlink" href="#row-7-tenant-commit-v5-dispatchstep-point" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_commit_v5_dispatch_restart_step</code>, 21 modes with
+  seams: <code>sync-complete</code> and <code>{begin,effect,cas,complete}</code> for each of the
+  <code>retain</code>, <code>rollback</code>, <code>retain-dir</code>, <code>publish</code> and <code>publish-dir</code> steps;
+  suite main. Drives <code>resume_one</code> to the step, makes the dispatcher fail
+  inside it (checkpoint IO, a lost first commit response, or a lost
+  COMPLETE response), asserts IO with no graphs, reopens the store, and
+  asserts the dispatcher finishes: OK, TENANT_BOUND, both graphs
+  PUBLISHED_DURABLE.</li>
+<li><strong>macOS.</strong> <code>test_tenant_commit_v5_dispatch_macos</code> modes <code>restart</code> (lost
+  first begin at the stage sync, reopen, resume) and <code>unknown</code> (publish
+  begun, no reopen); <code>test_tenant_resume_one_macos</code>;
+  <code>test_tenant_commit_resume_v5</code> (main, runs on macOS); the per-step crash
+  and response cases under <code>macos/tenant/retain</code>, <code>publish/rename</code>,
+  <code>publish/dir</code> and <code>commit-sync-staged-*</code>.</li>
+<li><strong>Verdict.</strong> Partial. Missing: a dispatcher failure inside each of the
+  retain, rollback, retain-dir, publish and publish-dir steps followed by a
+  store reopen and a dispatcher resume.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="row-8-tenant-commit-sync-stagedfresh">Row 8: tenant-commit-sync-staged/{fresh,...}<a class="headerlink" href="#row-8-tenant-commit-sync-stagedfresh" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_tenant_commit_sync_staged_first</code>, modes <code>fresh</code>,
+  <code>pending</code>, <code>sibling-unknown</code>, <code>begin-response</code>, <code>complete-response</code>,
+  <code>sibling-schema</code>, <code>sibling-foreign</code>; suite main. From revision 8, alpha's
+  sync reaches revision 10 (READY, RETAIN next, COMPLETED). <code>pending</code>
+  checks the store BEGIN as APPLIED with one effect call. With alpha
+  UNKNOWN, zeta gives POLICY. Lost begin or complete responses give IO, then
+  revision 10 after reopen. A zeta namespace visibility flip or a foreign
+  file in zeta's directory gives POLICY at revision 8.</li>
+<li><strong>macOS.</strong> <code>test_tenant_commit_sync_staged_macos</code>,
+  <code>macos/tenant/commit-sync-staged*</code> (<code>fact-offline-restore-macos-tenant</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: <code>sibling-unknown</code>, <code>sibling-schema</code>,
+  <code>sibling-foreign</code>, and the store-level APPLIED check of <code>pending</code>.</li>
+<li><strong>Action.</strong> The skip message names the partial macOS coverage.</li>
+</ul>
+<h2 id="rows-9a-9i-test_tenant_commit_sync_staged_both">Rows 9a-9i: test_tenant_commit_sync_staged_both<a class="headerlink" href="#rows-9a-9i-test_tenant_commit_sync_staged_both" title="Permanent link">&para;</a></h2>
+<p>One function registered under nine prefixes, all in suite main.</p>
+<h3 id="9a-tenant-commit-sync-stagedboth">9a: tenant-commit-sync-staged/both<a class="headerlink" href="#9a-tenant-commit-sync-stagedboth" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Both graphs reach revision 12, READY, RETAIN next, COMPLETED;
+  <code>pending-second</code>, <code>restart-second</code> (runtime restart before the second
+  step), <code>completed-sibling-foreign</code> and <code>completed-sibling-stage-content</code>
+  (POLICY), <code>stale-second</code> (BUSY).</li>
+<li><strong>macOS.</strong> <code>commit-sync-staged-both-forward</code>, <code>-both-reverse</code>,
+  <code>-restart-pending-second</code>, <code>-stale</code> (<code>fact-offline-restore-macos-tenant</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: <code>restart-second</code>,
+  <code>completed-sibling-foreign</code>, <code>completed-sibling-stage-content</code>, a stale
+  revision on the second graph.</li>
+</ul>
+<h3 id="9b-tenant-commit-retain">9b: tenant-commit-retain<a class="headerlink" href="#9b-tenant-commit-retain" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Revisions 14 and 16, both RETAINED; <code>after-begin</code> (IO, reopen,
+  runtime restart, retry) and <code>after-rename</code> (IO, a foreign rollback file
+  refused, retry).</li>
+<li><strong>macOS.</strong> <code>test_tenant_commit_retain_macos</code>,
+  <code>macos/tenant/retain/commit-retain/*</code>
+  (<code>fact-offline-restore-macos-tenant-retain</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the runtime restart before the retry after
+  a pending begin.</li>
+</ul>
+<h3 id="9c-tenant-commit-sync-rollback">9c: tenant-commit-sync-rollback<a class="headerlink" href="#9c-tenant-commit-sync-rollback" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Revisions 18 and 20 in both orders; <code>after-begin</code> (IO, foreign
+  rollback refused), <code>after-fsync</code> (IO, reopen, retry).</li>
+<li><strong>macOS.</strong> <code>macos/tenant/retain/commit-sync-rollback/*</code>
+  (<code>fact-offline-restore-macos-tenant-retain</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the reverse two-graph order.</li>
+</ul>
+<h3 id="9d-tenant-commit-sync-retain-dir">9d: tenant-commit-sync-retain-dir<a class="headerlink" href="#9d-tenant-commit-sync-retain-dir" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Revisions 22 and 24 in both orders; <code>after-begin</code> (IO, foreign
+  rollback refused, then a directory fsync fault on the pending retry),
+  <code>after-fsync</code>.</li>
+<li><strong>macOS.</strong> <code>macos/tenant/retain/commit-sync-retain-dir/*</code>
+  (<code>fact-offline-restore-macos-tenant-retain</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the reverse order, a pending begin, a
+  foreign rollback while pending, and the fsync fault on a pending retry.</li>
+</ul>
+<h3 id="9e-tenant-commit-publish">9e: tenant-commit-publish<a class="headerlink" href="#9e-tenant-commit-publish" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Revisions 26 and 28, both PUBLISHED; <code>after-begin</code> (plus a
+  fault on the pending retry), <code>after-rename</code> (foreign main refused),
+  <code>after-fsync</code>, <code>sibling-foreign</code>.</li>
+<li><strong>macOS.</strong> <code>test_tenant_commit_publish_macos</code>,
+  <code>macos/tenant/publish/rename/*</code>
+  (<code>fact-offline-restore-macos-tenant-publish</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the publish step's pending-after-fsync and
+  the fault on the pending retry after begin.</li>
+</ul>
+<h3 id="9f-tenant-commit-sync-publish-dir">9f: tenant-commit-sync-publish-dir<a class="headerlink" href="#9f-tenant-commit-sync-publish-dir" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Revisions 30 and 32, PUBLISHED_DURABLE; <code>after-begin</code> (plus a
+  fault on the pending retry), <code>after-fsync</code>, and <code>interleaved</code>: five
+  premature steps refused with POLICY and the journal unchanged, then the
+  retry order.</li>
+<li><strong>macOS.</strong> <code>macos/tenant/publish/dir/*</code>
+  (<code>fact-offline-restore-macos-tenant-publish-dir</code>); <code>rollback-closes-retain</code>
+  (<code>-macos-tenant-retain</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the pending begin with the fault on the
+  retry; four of the five premature-step refusals; the retry-order check.</li>
+</ul>
+<h3 id="9g-tenant-replacement-reserve">9g: tenant-replacement-reserve<a class="headerlink" href="#9g-tenant-replacement-reserve" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Store-level: a TEMP trigger fails the second insert (0 rows,
+  revision 32), retry APPLIED with two effect calls, replay STALE, row guard
+  triggers, POLICY from the schema check on a missing row; driver: a
+  reservation after a runtime restart, then a BUSY rerun after a store
+  reopen, intruder POLICY with the journal at v5, lost commit response.</li>
+<li><strong>macOS.</strong> <code>test_tenant_reserve_macos</code>, <code>macos/tenant/reserve/*</code>
+  (<code>fact-offline-restore-macos-tenant-reserve</code>). The BUSY rerun from the old
+  revision is asserted by <code>reserve/applied</code> and, after a store reopen, by
+  <code>reserve/lost-response</code>; the intruder by <code>reserve/intruder</code> and
+  <code>reserve/second-pass</code>; the lost commit response by <code>reserve/lost-response</code>.</li>
+<li><strong>Verdict.</strong> Partial. Missing: the partial-insert atomicity, the
+  store-level STALE replay (macOS replays only through the run: POLICY at the
+  reserved revision, BUSY at the old one), the row guard triggers, POLICY
+  from the schema check on a missing row, and a runtime restart before the
+  reservation.</li>
+</ul>
+<h3 id="9h-tenant-companion-sync">9h: tenant-companion-sync<a class="headerlink" href="#9h-tenant-companion-sync" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Stale revisions give BUSY with no provision file; rows reach
+  <code>companion_synced</code> in either order, a revert hits the guard trigger;
+  <code>restart</code>, <code>restart-drift</code>, <code>selected-schema</code>, <code>selected-schema-phase</code>,
+  <code>foreign</code>, <code>sibling-foreign</code>, <code>symlink</code>, <code>phase-fail</code>, <code>after-link</code>,
+  <code>before-dir-fsync</code>, <code>commit-response</code>.</li>
+<li><strong>macOS.</strong> <code>test_tenant_companion_macos</code>, <code>macos/tenant/companion/*</code>
+  (<code>fact-offline-restore-macos-tenant-companion</code>). Zeta before alpha is
+  asserted by <code>companion/refuse/foreign-evidence</code>; a provisioning name in the
+  synced graph's directory by <code>companion/refuse/intruder</code>; a failure after
+  the evidence is stored by <code>companion/step/resume-after-evidence</code>; lost
+  commit responses by <code>companion/step/lost-setter-response</code> and
+  <code>-lost-sync-response</code>.</li>
+<li><strong>Verdict.</strong> Partial. Missing: the guard trigger refusing a revert,
+  <code>restart</code>, <code>restart-drift</code>, <code>selected-schema</code>, <code>selected-schema-phase</code>,
+  <code>sibling-foreign</code>, <code>symlink</code>, <code>phase-fail</code>, and <code>before-dir-fsync</code> (the
+  Darwin step writes no provisioning file to flush).</li>
+</ul>
+<h3 id="9i-tenant-replacement-select">9i: tenant-replacement-select<a class="headerlink" href="#9i-tenant-replacement-select" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Linux.</strong> Selection (<code>both</code>, <code>restart</code>), promotion (<code>promote-policy</code>,
+  <code>promote-driver*</code>: successor chains, forged, mixed, fork, stale, foreign,
+  six injected failures, commit response), the <code>published-schema*</code> family,
+  TEMP-trigger failures (<code>delete-fail</code>, <code>insert-fail</code>, <code>phase-fail</code>),
+  <code>foreign</code>, <code>stale</code>, <code>commit-response</code>, and the <code>finalize-*</code> modes.</li>
+<li><strong>macOS.</strong> <code>test_tenant_select_macos</code>, <code>test_tenant_replacements_macos</code>,
+  <code>test_tenant_promote_macos</code>, <code>test_tenant_finalize_macos</code>,
+  <code>test_tenant_selected_cleanup_macos</code>, <code>test_tenant_v7_macos</code>,
+  <code>test_tenant_v8_macos</code> (the <code>fact-offline-restore-macos-tenant-select*</code>,
+  <code>-replacements</code>, <code>-promote*</code>, <code>-finalize*</code>, <code>-selected-cleanup</code>, <code>-v7</code>,
+  <code>-v8*</code> suites). <code>finalize-terminal</code> is covered by
+  <code>macos/tenant/finalize/recovery/crash-after-unlink</code>
+  (<code>fact-offline-restore-macos-tenant-finalize-recovery</code>) and
+  <code>finalize-stale</code> by <code>macos/tenant/finalize/step/applied</code>
+  (<code>fact-offline-restore-macos-tenant-finalize</code>).</li>
+<li><strong>Verdict.</strong> Partial. Missing: the <code>published-schema*</code> family; promotion
+  successor, chain, forged, mixed, fork and selected; <code>restart-drift</code>; the
+  six injected promotion failures; the select delete, insert and phase
+  triggers; selection after a runtime restart (<code>restart</code>); in <code>finalize-both</code>
+  the store reopen between graphs and the refusal of a published journal by
+  the generic journal and policy CAS; <code>finalize-reverse</code> step by step
+  (<code>macos/tenant/selected-cleanup/unknown-first</code> finishes zeta first but
+  checks only the end state).</li>
+</ul>
+<p><strong>Action for 9a-9i.</strong> The skip messages name the partial macOS coverage.</p>
+<h2 id="row-10-restore-unseal-recoverypublished-receipt-sealed-sinceopen">Row 10: restore-unseal-recovery/published-receipt-sealed-{since,open}<a class="headerlink" href="#row-10-restore-unseal-recoverypublished-receipt-sealed-sinceopen" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_graph_restore_replacement_reservation</code>; suite
+  <code>fact-offline-restore-unseal-recovery</code>.</li>
+<li><code>since</code>: after a full promotion, <code>wyl_fact_graph_seal</code> gives SEALED with
+    the runtime closed and not queryable; the published-proof replay gives
+    <code>WYRELOG_E_POLICY</code> with no output; still SEALED,
+    <code>sealed_compatibility</code> set, lifecycle generation unchanged.</li>
+<li><code>open</code>: runtime READY, OPEN and queryable; a replay while ACTIVE gives
+    OK at the same engine generation; a policy-only seal
+    (<code>wyl_policy_store_seal_fact_graph</code>) leaves the runtime open; the replay
+    gives POLICY and leaves the runtime closed and not queryable (#1569).</li>
+<li><strong>macOS.</strong> Covered by
+  <code>restore-unseal-recovery/published-receipt-sealed-since</code> and
+  <code>restore-unseal-recovery/published-receipt-sealed-open</code>
+  (<code>fact-offline-restore-unseal-recovery</code>), which run the macOS published
+  proof on the same paths, with seams. After a completed promotion leaves
+  the graph READY, OPEN and queryable, <code>since</code> seals by
+  <code>wyl_fact_graph_seal</code> (runtime closed, not queryable) and <code>open</code> replays
+  while ACTIVE (OK at the same engine generation), then seals in policy
+  only (runtime still open). The replay gives POLICY with no output; the
+  graph stays SEALED with <code>sealed_compatibility</code> set at the seal's
+  generation, and the runtime is closed and not queryable (#1569). Related:
+  <code>macos/commit-published-stale-replay</code> and
+  <code>macos/commit-published-seal-race</code>, suite main.</li>
+<li><strong>Verdict.</strong> Covered.</li>
+<li><strong>Action.</strong> Ported to macOS (#1303).</li>
+</ul>
+<h2 id="row-11-restore-replacement-darwin-evidence-carry">Row 11: restore-replacement-darwin-evidence-carry<a class="headerlink" href="#row-11-restore-replacement-darwin-evidence-carry" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Linux.</strong> <code>test_graph_restore_replacement_reservation</code>, data
+  <code>darwin-evidence-carry</code>; suite
+  <code>fact-offline-restore-replacement-evidence-carry</code>. Sets synthetic,
+  never-decoded Darwin evidence bytes on the reserved row (APPLIED); after
+  the Linux companion select the RESTORE_SELECTED row and the pending
+  replacement carry the exact bytes; after a reopen the promote resume
+  gives OK at finalized plus two and the ACTIVE row carries them.</li>
+<li><strong>macOS.</strong> Covered by <code>restore-replacement-darwin-evidence-carry</code>
+  (<code>fact-offline-restore-replacement-evidence-carry</code>), which runs the macOS
+  promotion test on the same path, with seams. Real evidence captured at
+  the companion sync is carried through the macOS selection, FINALIZE and
+  promotion, and the store is reopened after each: the pending replacement
+  and RESTORE_SELECTED rows, and then the ACTIVE row, hold the captured
+  bytes. An SQL rewrite of either stored carry is refused by its guard
+  (<code>restore selection is recovery owned</code>, <code>invalid restore replacement
+  update</code>). Past the guards, a RESTORE_SELECTED evidence forged before
+  FINALIZE and a pending replacement evidence forged before promotion are
+  each refused with <code>WYRELOG_E_POLICY</code> before the namespace is read,
+  leaving the journal and rows as they were; with the bytes restored the
+  step passes, and promotion commits at the FINALIZED revision plus two.
+  Carrying opaque, never-decoded bytes is a property of the Linux drivers;
+  macOS decodes the evidence, so it does not check that. Related, suite
+  main: <code>macos/commit-select*</code>, <code>macos/commit-finalize*</code> and
+  <code>macos/commit-promote*</code>, which forge one carry each in a single step.</li>
+<li><strong>Verdict.</strong> Covered.</li>
+<li><strong>Action.</strong> Ported to macOS (#1303).</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "content.code.copy"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
