@@ -572,7 +572,12 @@ if get_option('enable_fact_store').allowed() and \
   # below at once, which slowed them.  25 cases took 192 seconds,
   # calibration included, on one Apple M2 Max; with the 14 tenant commit
   # cases of #1303 C8, 39 took 518 seconds there, and with a journal of two
-  # devices decided COMMIT, 40 took 549.
+  # devices decided COMMIT, 40 took 549.  On hosted macos-latest runners,
+  # 13 runs of 39 or 40 cases from 2026-12-23 to 2026-12-26 took 422 to 621
+  # seconds (#1655), and CI passes --timeout-multiplier 2: about six times
+  # the slowest.  On a local host at load averages of 276 to 300, the suite
+  # took 1638 and 1681 seconds and once ran out with no failing case; pass
+  # --timeout-multiplier on such a host.
   if host_machine.system() == 'darwin' and \
       get_option('enable_darwin_remount_tests').enabled()
     test('fact-offline-restore-darwin-remount', find_program('sh'),
