@@ -1584,6 +1584,75 @@ test_fault_skip_protected_writes (void)
   g_assert_false (g_file_test (fixture.second_path, G_FILE_TEST_EXISTS));
   fault_fixture_clear (&fixture);
 }
+
+/* The pair runs the identity hook after the refresh file is written and
+ * before the access write, standing in for a concurrent replacement. A
+ * rollback of the failed access write then finds another file at the
+ * refresh path and leaves it alone (#1646): the identity it compares was
+ * taken from the descriptor that wrote the refresh file, not looked up by
+ * path after the hook. */
+static void
+test_pair_rollback_spares_replaced_refresh (void)
+{
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  TargetSwap swap;
+  target_swap_init (&swap, &fixture);
+  wyctl_token_file_fault_skip_protected_writes (1);
+  wyctl_token_file_arm_faults_once (WYCTL_TOKEN_FILE_FAULT_FILE_SYNC);
+  const gchar *failed_path = NULL;
+  WyctlTokenFileStatus status = wyctl_token_file_write_pair_protected
+        (fixture.path, "refresh-1", 9, fixture.second_path, "access-1", 8,
+          &failed_path);
+  g_assert_cmpuint (swap.calls, ==, 1);
+  assert_swapped_target (&swap);
+  g_assert_cmpint (status, ==, WYCTL_TOKEN_FILE_DURABILITY_UNCERTAIN);
+  g_assert_true (failed_path == fixture.second_path);
+  g_assert_cmpuint (wyctl_token_file_armed_faults (), ==, 0);
+  g_assert_false (g_file_test (fixture.second_path, G_FILE_TEST_EXISTS));
+  target_swap_clear (&swap);
+  fault_fixture_clear (&fixture);
+}
+
+static void
+lock_parent (gpointer user_data)
+{
+  g_assert_cmpint (g_chmod (user_data, 0000), ==, 0);
+}
+
+/* When the refresh file's parent becomes unreachable after the refresh
+ * write, the access write and the rollback both fail: the pair returns
+ * DURABILITY_UNCERTAIN, names the access path and leaves the refresh token
+ * intact, never a bare IO for the refresh path that leaves a complete token
+ * behind unreported (#1646). */
+static void
+test_pair_unreachable_parent_is_reported (void)
+{
+  FaultFixture fixture;
+  fault_fixture_init (&fixture);
+  g_assert_cmpint (g_chmod (fixture.dir, 0000), ==, 0);
+  int probe = open (fixture.dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  g_assert_cmpint (g_chmod (fixture.dir, 0700), ==, 0);
+  if (probe >= 0) {
+    close (probe);
+    fault_fixture_clear (&fixture);
+    g_test_skip ("this process can open a directory with mode 0000");
+    return;
+  }
+  wyctl_token_file_fault_set_identity_hook (lock_parent, fixture.dir);
+  const gchar *failed_path = NULL;
+  WyctlTokenFileStatus status = wyctl_token_file_write_pair_protected
+        (fixture.path, "refresh-1", 9, fixture.second_path, "access-1", 8,
+          &failed_path);
+  /* Restored before any assertion, so the fixture can always be cleared. */
+  gint restored = g_chmod (fixture.dir, 0700);
+  g_assert_cmpint (restored, ==, 0);
+  g_assert_cmpint (status, ==, WYCTL_TOKEN_FILE_DURABILITY_UNCERTAIN);
+  g_assert_true (failed_path == fixture.second_path);
+  assert_protected_file (fixture.path, "refresh-1");
+  g_assert_false (g_file_test (fixture.second_path, G_FILE_TEST_EXISTS));
+  fault_fixture_clear (&fixture);
+}
 #endif
 
 int
@@ -1699,6 +1768,10 @@ main (int argc, char **argv)
       test_pair_dir_close_fault_is_ok);
   g_test_add_func ("/wyctl/token-file/fault-skip-protected-writes",
       test_fault_skip_protected_writes);
+  g_test_add_func ("/wyctl/token-file/pair-rollback-spares-replaced-refresh",
+      test_pair_rollback_spares_replaced_refresh);
+  g_test_add_func ("/wyctl/token-file/pair-unreachable-parent-is-reported",
+      test_pair_unreachable_parent_is_reported);
 #endif
   return wyl_test_normalize_exit_status (g_test_run ());
 }
