@@ -1044,6 +1044,19 @@ test_template_artifact_rejects_reserved_namespace_violation (void)
   return 0;
 }
 
+/* A budget refusal is an out-of-memory condition, not an internal error:
+ * Wirelog reports some allocation failures as one and some as the other. */
+static gint
+test_engine_maps_memory_budget_to_nomem (void)
+{
+  if (wyl_engine_map_wirelog_error (WIRELOG_ERR_MEMORY) != WYRELOG_E_NOMEM)
+    return 196;
+  if (wyl_engine_map_wirelog_error (WIRELOG_ERR_MEMORY_BUDGET)
+      != WYRELOG_E_NOMEM)
+    return 197;
+  return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
@@ -1126,6 +1139,9 @@ main (void)
 
   if ((rc =
       test_template_artifact_rejects_reserved_namespace_violation ()) != 0)
+    return wyl_test_normalize_exit_status (rc);
+
+  if ((rc = test_engine_maps_memory_budget_to_nomem ()) != 0)
     return wyl_test_normalize_exit_status (rc);
 
   return wyl_test_normalize_exit_status (0);
