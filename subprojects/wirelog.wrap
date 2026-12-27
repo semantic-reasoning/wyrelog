@@ -1,5 +1,5 @@
 [wrap-git]
 url = https://github.com/semantic-reasoning/wirelog.git
-revision = ab4ca8f5c7110acd897b60bc9da16ea6faf911d3
+revision = 2baaa42ac0fbfb815682b3fb607aee1624d2978c
 depth = 1
 diff_files = wirelog/0001-optional-benchmarks.patch
