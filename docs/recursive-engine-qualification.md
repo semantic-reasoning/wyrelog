@@ -8,11 +8,11 @@ subset; unsafe negative cycles remain refused.
 The original qualification baseline was Wyrelog `c462944d` and Wirelog
 `9cb295ad49280c2562e29148796d1ac7ec69c2ef` with a downstream snapshot patch.
 
-The current provider is Wirelog `0.73.0`, pinned to commit
-`ab4ca8f5c7110acd897b60bc9da16ea6faf911d3` with the optional-benchmarks overlay.
-This release includes the fix for partial recursive snapshots from
+The current provider is Wirelog `0.74.0`, pinned to commit
+`2baaa42ac0fbfb815682b3fb607aee1624d2978c` with the optional-benchmarks overlay.
+The `0.73.0` release added the fix for partial recursive snapshots from
 [Wirelog #2345](https://github.com/semantic-reasoning/wirelog/issues/2345).
-Dependency selection requires at least `0.73.0` and checks the parser,
+Dependency selection requires at least `0.74.0` and checks the parser,
 source inspection, and iteration-limit capabilities. Re-run the qualification
 commands below whenever the provider pin changes.
 
