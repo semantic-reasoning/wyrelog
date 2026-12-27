@@ -994,6 +994,7 @@ wyl_engine_map_wirelog_error (wirelog_error_t wl_err)
     case WIRELOG_ERR_ITERATION_LIMIT:
       return WYRELOG_E_EXEC;
     case WIRELOG_ERR_MEMORY:
+    case WIRELOG_ERR_MEMORY_BUDGET:
       return WYRELOG_E_NOMEM;
     case WIRELOG_ERR_IO:
       return WYRELOG_E_IO;
