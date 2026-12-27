@@ -380,6 +380,12 @@ jobs:
             fact-restore-replay-provider-parity \
             --timeout-multiplier 2 \
             --print-errorlogs
+          # Only macOS skips these cases: each must skip with the message
+          # docs/fact-offline-restore-macos-coverage.md records (#1656).
+          if [ "$RUNNER_OS" = macOS ]; then
+            meson test -C build-secure-duckdb --no-rebuild \
+              fact-offline-backup-source-macos-skips --print-errorlogs
+          fi
 
       # The macOS remount cases (#1303) attach APFS disk images and remount
       # them under a new st_dev, so they run serially in their own test.

@@ -14,6 +14,24 @@ Verdicts:
 A skip message claims no more macOS coverage than this page records. When
 a row is ported to macOS, its entry becomes "covered by <path> (<suite>)".
 
+Each row ends with a block that lists its cases. A `skip` block also holds
+the exact message they skip with on macOS, wrapped at spaces; a `runs`
+block marks a row ported to macOS. `tools/check-macos-skip-coverage.py`
+holds the page to the code (#1656):
+
+- on every host (`check-macos-skip-coverage-self-test`), each message is a
+  string in `tests/test-fact-offline-backup-source.c`, every string there
+  that says "covered" is a row's message, and every case registered to a
+  function that holds such a string, or calls one that does, is on the
+  page (a path built at run time: in the suite of a `skip` row);
+- on macOS (`fact-offline-backup-source-macos-skips`), every case of a
+  `skip` row skips with its row's message, and a suite that holds a case
+  of a `skip` row holds no case missing from the page.
+
+So a new mode of one of these families goes on a row, with its message,
+before the checks pass. Whether a message names no more than the row's
+macOS entry lists is left to review.
+
 Paths are relative to `/fact-offline-backup-source/`. Suite names are meson
 test names from `tests/meson.build`; "main" is `fact-offline-backup-source`.
 The `macos/tenant/...` suites are registered on every host and their bodies
@@ -82,6 +100,16 @@ macOS; the row's entry names the macOS paths.
   ABORTING state and the wrong-digest 403.
 - **Action.** The skip message names the partial macOS coverage.
 
+```skip
+path: restore-daemon-http-lifecycle
+
+offline restore is Linux-only; partially covered on macOS by daemon-macos-commit
+and daemon-macos-tenant-commit (fact-offline-restore-daemon-macos-commit,
+-tenant-commit) and restore-daemon-http-stateful-refusal (main); not covered:
+the wyctl CLI, the fault proxy, the parked-request cancel, ABORTING, the
+wrong-digest 403
+```
+
 ## Row 2: restore-daemon-http-graph-lifecycle
 
 - **Linux.** `test_restore_daemon_http_graph_lifecycle`, suite main. CLI and
@@ -102,6 +130,15 @@ macOS; the row's entry names the macOS paths.
   second-server prepare, and abort after the admission fault.
 - **Action.** The skip message names the partial macOS coverage.
 
+```skip
+path: restore-daemon-http-graph-lifecycle
+
+offline restore is Linux-only; partially covered on macOS by daemon-macos-commit
+(fact-offline-restore-daemon-macos-commit); not covered: the wyctl CLI, the
+graph-scope restore_denied 403, a second-server prepare, abort after an
+admission fault
+```
+
 ## Row 3: tenant-provisioned-binding
 
 - **Linux.** `test_tenant_provisioned_binding`, suite
@@ -119,6 +156,15 @@ macOS; the row's entry names the macOS paths.
 - **Verdict.** Partial (the binding mechanism differs by design). Missing:
   alpha's old UUID unchanged after the sibling's bind.
 - **Action.** The skip message names the partial macOS coverage.
+
+```skip
+path: tenant-provisioned-binding
+
+tenant provisioned binding by companion is Linux-only; partially covered on
+macOS by binding by evidence, macos/tenant/bind
+(fact-offline-restore-macos-tenant); not covered: alpha's old UUID after the
+sibling's bind
+```
 
 ## Row 4: tenant-commit-v5-dispatch/{full,...}
 
@@ -145,6 +191,23 @@ macOS; the row's entry names the macOS paths.
   `policy_generation_published` false checks.
 - **Action.** The skip message names the partial macOS coverage.
 
+```skip
+path: tenant-commit-v5-dispatch/full
+path: tenant-commit-v5-dispatch/mixed
+path: tenant-commit-v5-dispatch/restart
+path: tenant-commit-v5-dispatch/sync-fsync
+path: tenant-commit-v5-dispatch/foreign-terminal
+path: tenant-commit-v5-dispatch/missing-rollback
+path: tenant-commit-v5-dispatch/inode-swap
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/v5/dispatch, macos/tenant/v5/prove and macos/tenant/resume-one
+(fact-offline-restore-macos-tenant-v5-dispatch, -v5-prove, -resume-one); not
+covered: the dispatcher's stage-sync fsync fault and alpha-only split, the
+missing rollback and inode swap at terminal through the dispatcher, the
+TENANT_BOUND and unpublished-generation checks
+```
+
 ## Row 5: tenant-replacements-dispatch
 
 - **Linux.** `test_tenant_replacements_dispatch`, modes `normal`,
@@ -169,6 +232,23 @@ macOS; the row's entry names the macOS paths.
   the dispatcher); foreign file, missing sibling and stale active row through
   the dispatcher; the `policy_generation_published` false check.
 - **Action.** The skip message names the partial macOS coverage.
+
+```skip
+path: tenant-replacements-dispatch/normal
+path: tenant-replacements-dispatch/foreign-companion
+path: tenant-replacements-dispatch/missing-sibling
+path: tenant-replacements-dispatch/stale-active
+path: tenant-replacements-dispatch/duplicate-reservation
+path: tenant-replacements-dispatch/reservation-response
+path: tenant-replacements-dispatch/companion-response
+path: tenant-replacements-dispatch/selection-response
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/replacements (fact-offline-restore-macos-tenant-replacements) and
+the reserve, companion and select suites; not covered: lost reservation and
+companion responses, a foreign file, a missing sibling and a stale active row
+through the dispatcher, the unpublished-generation check
+```
 
 ## Row 6a: tenant-selected-cleanup-dispatch
 
@@ -196,6 +276,24 @@ macOS; the row's entry names the macOS paths.
   `policy_generation_published` true check.
 - **Action.** The skip message names the partial macOS coverage.
 
+```skip
+path: tenant-selected-cleanup-dispatch/normal
+path: tenant-selected-cleanup-dispatch/foreign-survivor
+path: tenant-selected-cleanup-dispatch/missing-companion
+path: tenant-selected-cleanup-dispatch/sibling-policy-drift
+path: tenant-selected-cleanup-dispatch/finalize-response
+path: tenant-selected-cleanup-dispatch/finalize-complete-response
+path: tenant-selected-cleanup-dispatch/promotion-response
+path: tenant-selected-cleanup-dispatch/unlink-restart
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/selected-cleanup
+(fact-offline-restore-macos-tenant-selected-cleanup) and the finalize and
+promote suites; not covered: the lost FINALIZE begin and the unlink restart
+through the dispatcher, the foreign survivor, the sibling row drift, the
+published-generation check
+```
+
 ## Row 6b: restore-unseal-recovery/tenant-published-*
 
 - **Linux.** `test_tenant_selected_cleanup_dispatch`, eleven modes from
@@ -220,6 +318,26 @@ macOS; the row's entry names the macOS paths.
   `-degraded`, `-graph-create`; history and `lifecycle_generation` checks.
 - **Action.** The skip message names the partial macOS coverage.
 
+```skip
+path: restore-unseal-recovery/tenant-published-sealed
+path: restore-unseal-recovery/tenant-published-seal-unseal
+path: restore-unseal-recovery/tenant-published-seal-unseal-write
+path: restore-unseal-recovery/tenant-published-wal-no-engine
+path: restore-unseal-recovery/tenant-published-sealed-wal
+path: restore-unseal-recovery/tenant-published-terminalize-retry
+path: restore-unseal-recovery/tenant-published-seal-in-window
+path: restore-unseal-recovery/tenant-published-seal-before-terminalize
+path: restore-unseal-recovery/tenant-published-degraded
+path: restore-unseal-recovery/tenant-published-graph-create
+path: restore-unseal-recovery/tenant-published-force-substituted
+
+offline restore is Linux-only; partially covered on macOS by macos/tenant/v8
+(fact-offline-restore-macos-tenant-v8, -v8-recovery); not covered:
+published-sealed, -seal-unseal, -seal-unseal-write, -sealed-wal,
+-seal-before-terminalize, -degraded, -graph-create, the history and generation
+checks
+```
+
 ## Row 6c: restore-unseal-recovery/tenant-published-sealed-open
 
 - **Linux.** `test_tenant_selected_cleanup_dispatch`, data
@@ -237,6 +355,10 @@ macOS; the row's entry names the macOS paths.
   sealed and zeta active (#1569).
 - **Verdict.** Covered.
 - **Action.** Ported to macOS (#1303).
+
+```runs
+path: restore-unseal-recovery/tenant-published-sealed-open
+```
 
 ## Row 7: tenant-commit-v5-dispatch/{step}-{point}
 
@@ -259,6 +381,37 @@ macOS; the row's entry names the macOS paths.
   store reopen and a dispatcher resume.
 - **Action.** The skip message names the partial macOS coverage.
 
+```skip
+path: tenant-commit-v5-dispatch/sync-complete
+path: tenant-commit-v5-dispatch/retain-begin
+path: tenant-commit-v5-dispatch/retain-effect
+path: tenant-commit-v5-dispatch/retain-cas
+path: tenant-commit-v5-dispatch/retain-complete
+path: tenant-commit-v5-dispatch/rollback-begin
+path: tenant-commit-v5-dispatch/rollback-effect
+path: tenant-commit-v5-dispatch/rollback-cas
+path: tenant-commit-v5-dispatch/rollback-complete
+path: tenant-commit-v5-dispatch/retain-dir-begin
+path: tenant-commit-v5-dispatch/retain-dir-effect
+path: tenant-commit-v5-dispatch/retain-dir-cas
+path: tenant-commit-v5-dispatch/retain-dir-complete
+path: tenant-commit-v5-dispatch/publish-begin
+path: tenant-commit-v5-dispatch/publish-effect
+path: tenant-commit-v5-dispatch/publish-cas
+path: tenant-commit-v5-dispatch/publish-complete
+path: tenant-commit-v5-dispatch/publish-dir-begin
+path: tenant-commit-v5-dispatch/publish-dir-effect
+path: tenant-commit-v5-dispatch/publish-dir-cas
+path: tenant-commit-v5-dispatch/publish-dir-complete
+
+these 21 restart modes pass on macOS but skip for the main suite's time budget;
+the restart steps are partially covered by
+fact-offline-restore-macos-tenant-resume-one,
+fact-offline-restore-macos-tenant-v5-dispatch (restart, unknown) and
+tenant-commit-resume-v5 (main); not covered: a dispatcher failure inside each
+step followed by a store reopen and a dispatcher resume
+```
+
 ## Row 8: tenant-commit-sync-staged/{fresh,...}
 
 - **Linux.** `test_tenant_commit_sync_staged_first`, modes `fresh`,
@@ -274,6 +427,21 @@ macOS; the row's entry names the macOS paths.
 - **Verdict.** Partial. Missing: `sibling-unknown`, `sibling-schema`,
   `sibling-foreign`, and the store-level APPLIED check of `pending`.
 - **Action.** The skip message names the partial macOS coverage.
+
+```skip
+path: tenant-commit-sync-staged/fresh
+path: tenant-commit-sync-staged/pending
+path: tenant-commit-sync-staged/sibling-unknown
+path: tenant-commit-sync-staged/begin-response
+path: tenant-commit-sync-staged/complete-response
+path: tenant-commit-sync-staged/sibling-schema
+path: tenant-commit-sync-staged/sibling-foreign
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/commit-sync-staged* (fact-offline-restore-macos-tenant); not
+covered: sibling-unknown, sibling-schema, sibling-foreign, the store-level
+APPLIED check of pending
+```
 
 ## Rows 9a-9i: test_tenant_commit_sync_staged_both
 
@@ -291,6 +459,22 @@ One function registered under nine prefixes, all in suite main.
   `completed-sibling-foreign`, `completed-sibling-stage-content`, a stale
   revision on the second graph.
 
+```skip
+path: tenant-commit-sync-staged/both/forward
+path: tenant-commit-sync-staged/both/reverse
+path: tenant-commit-sync-staged/both/pending-second
+path: tenant-commit-sync-staged/both/restart-second
+path: tenant-commit-sync-staged/both/restart-pending-second
+path: tenant-commit-sync-staged/both/completed-sibling-foreign
+path: tenant-commit-sync-staged/both/completed-sibling-stage-content
+path: tenant-commit-sync-staged/both/stale-second
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/commit-sync-staged-both-*, -restart-pending-second and -stale
+(fact-offline-restore-macos-tenant); not covered: restart-second,
+completed-sibling-foreign, completed-sibling-stage-content, a stale second graph
+```
+
 ### 9b: tenant-commit-retain
 
 - **Linux.** Revisions 14 and 16, both RETAINED; `after-begin` (IO, reopen,
@@ -302,6 +486,17 @@ One function registered under nine prefixes, all in suite main.
 - **Verdict.** Partial. Missing: the runtime restart before the retry after
   a pending begin.
 
+```skip
+path: tenant-commit-retain/after-begin
+path: tenant-commit-retain/after-rename
+path: tenant-commit-retain/both/forward
+path: tenant-commit-retain/both/reverse
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/retain/commit-retain (fact-offline-restore-macos-tenant-retain);
+not covered: a runtime restart before the retry after a pending begin
+```
+
 ### 9c: tenant-commit-sync-rollback
 
 - **Linux.** Revisions 18 and 20 in both orders; `after-begin` (IO, foreign
@@ -309,6 +504,18 @@ One function registered under nine prefixes, all in suite main.
 - **macOS.** `macos/tenant/retain/commit-sync-rollback/*`
   (`fact-offline-restore-macos-tenant-retain`).
 - **Verdict.** Partial. Missing: the reverse two-graph order.
+
+```skip
+path: tenant-commit-sync-rollback/after-begin
+path: tenant-commit-sync-rollback/after-fsync
+path: tenant-commit-sync-rollback/both/forward
+path: tenant-commit-sync-rollback/both/reverse
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/retain/commit-sync-rollback
+(fact-offline-restore-macos-tenant-retain); not covered: the reverse two-graph
+order
+```
 
 ### 9d: tenant-commit-sync-retain-dir
 
@@ -319,6 +526,19 @@ One function registered under nine prefixes, all in suite main.
   (`fact-offline-restore-macos-tenant-retain`).
 - **Verdict.** Partial. Missing: the reverse order, a pending begin, a
   foreign rollback while pending, and the fsync fault on a pending retry.
+
+```skip
+path: tenant-commit-sync-retain-dir/after-begin
+path: tenant-commit-sync-retain-dir/after-fsync
+path: tenant-commit-sync-retain-dir/both/forward
+path: tenant-commit-sync-retain-dir/both/reverse
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/retain/commit-sync-retain-dir
+(fact-offline-restore-macos-tenant-retain); not covered: the reverse order, a
+pending begin, a foreign rollback while pending, an fsync fault on a pending
+retry
+```
 
 ### 9e: tenant-commit-publish
 
@@ -331,6 +551,19 @@ One function registered under nine prefixes, all in suite main.
 - **Verdict.** Partial. Missing: the publish step's pending-after-fsync and
   the fault on the pending retry after begin.
 
+```skip
+path: tenant-commit-publish/after-begin
+path: tenant-commit-publish/after-rename
+path: tenant-commit-publish/after-fsync
+path: tenant-commit-publish/sibling-foreign
+path: tenant-commit-publish/both/forward
+path: tenant-commit-publish/both/reverse
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/publish/rename (fact-offline-restore-macos-tenant-publish); not
+covered: pending after the fsync, a fault on the pending retry after begin
+```
+
 ### 9f: tenant-commit-sync-publish-dir
 
 - **Linux.** Revisions 30 and 32, PUBLISHED_DURABLE; `after-begin` (plus a
@@ -342,6 +575,19 @@ One function registered under nine prefixes, all in suite main.
   (`-macos-tenant-retain`).
 - **Verdict.** Partial. Missing: the pending begin with the fault on the
   retry; four of the five premature-step refusals; the retry-order check.
+
+```skip
+path: tenant-commit-sync-publish-dir/after-begin
+path: tenant-commit-sync-publish-dir/after-fsync
+path: tenant-commit-sync-publish-dir/interleaved
+path: tenant-commit-sync-publish-dir/both/forward
+path: tenant-commit-sync-publish-dir/both/reverse
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/publish/dir (fact-offline-restore-macos-tenant-publish-dir); not
+covered: a pending begin with a fault on the retry, four of the five
+premature-step refusals, the retry order
+```
 
 ### 9g: tenant-replacement-reserve
 
@@ -361,6 +607,18 @@ One function registered under nine prefixes, all in suite main.
   from the schema check on a missing row, and a runtime restart before the
   reservation.
 
+```skip
+path: tenant-replacement-reserve/both
+path: tenant-replacement-reserve/driver
+path: tenant-replacement-reserve/driver-conflict
+path: tenant-replacement-reserve/driver-commit-response
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/reserve (fact-offline-restore-macos-tenant-reserve); not covered:
+partial-insert atomicity, the store-level STALE replay, the row guard triggers,
+POLICY on a missing row, a runtime restart before reserving
+```
+
 ### 9h: tenant-companion-sync
 
 - **Linux.** Stale revisions give BUSY with no provision file; rows reach
@@ -379,6 +637,27 @@ One function registered under nine prefixes, all in suite main.
   `restart`, `restart-drift`, `selected-schema`, `selected-schema-phase`,
   `sibling-foreign`, `symlink`, `phase-fail`, and `before-dir-fsync` (the
   Darwin step writes no provisioning file to flush).
+
+```skip
+path: tenant-companion-sync/both
+path: tenant-companion-sync/reverse
+path: tenant-companion-sync/restart
+path: tenant-companion-sync/restart-drift
+path: tenant-companion-sync/selected-schema
+path: tenant-companion-sync/selected-schema-phase
+path: tenant-companion-sync/foreign
+path: tenant-companion-sync/sibling-foreign
+path: tenant-companion-sync/symlink
+path: tenant-companion-sync/phase-fail
+path: tenant-companion-sync/after-link
+path: tenant-companion-sync/before-dir-fsync
+path: tenant-companion-sync/commit-response
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/companion (fact-offline-restore-macos-tenant-companion); not
+covered: the revert guard, restart, restart-drift, selected-schema,
+-schema-phase, sibling-foreign, symlink, phase-fail, before-dir-fsync
+```
 
 ### 9i: tenant-replacement-select
 
@@ -408,6 +687,62 @@ One function registered under nine prefixes, all in suite main.
 
 **Action for 9a-9i.** The skip messages name the partial macOS coverage.
 
+```skip
+path: tenant-replacement-select/both
+path: tenant-replacement-select/restart
+path: tenant-replacement-select/promote-policy
+path: tenant-replacement-select/promote-driver
+path: tenant-replacement-select/promote-driver-restart
+path: tenant-replacement-select/promote-driver-restart-drift
+path: tenant-replacement-select/promote-driver-successor
+path: tenant-replacement-select/promote-driver-successor-chain
+path: tenant-replacement-select/promote-driver-successor-forged
+path: tenant-replacement-select/promote-driver-successor-mixed
+path: tenant-replacement-select/promote-driver-successor-fork
+path: tenant-replacement-select/promote-driver-successor-selected
+path: tenant-replacement-select/promote-driver-stale
+path: tenant-replacement-select/promote-driver-foreign
+path: tenant-replacement-select/promote-driver-graph-fail
+path: tenant-replacement-select/promote-driver-provision-fail
+path: tenant-replacement-select/promote-driver-row-fail
+path: tenant-replacement-select/promote-driver-tenant-begin-fail
+path: tenant-replacement-select/promote-driver-tenant-finish-fail
+path: tenant-replacement-select/promote-driver-claim-fail
+path: tenant-replacement-select/promote-driver-commit-response
+path: tenant-replacement-select/published-schema
+path: tenant-replacement-select/published-schema-claim
+path: tenant-replacement-select/published-schema-journal
+path: tenant-replacement-select/published-schema-row
+path: tenant-replacement-select/published-schema-graph
+path: tenant-replacement-select/published-schema-tenant
+path: tenant-replacement-select/published-schema-later-graph
+path: tenant-replacement-select/published-schema-later-tenant
+path: tenant-replacement-select/published-schema-later-graph-claim
+path: tenant-replacement-select/published-schema-later-tenant-claim
+path: tenant-replacement-select/published-schema-provision
+path: tenant-replacement-select/delete-fail
+path: tenant-replacement-select/insert-fail
+path: tenant-replacement-select/phase-fail
+path: tenant-replacement-select/foreign
+path: tenant-replacement-select/stale
+path: tenant-replacement-select/commit-response
+path: tenant-replacement-select/finalize-policy
+path: tenant-replacement-select/finalize-both
+path: tenant-replacement-select/finalize-reverse
+path: tenant-replacement-select/finalize-partial
+path: tenant-replacement-select/finalize-terminal
+path: tenant-replacement-select/finalize-foreign
+path: tenant-replacement-select/finalize-response
+path: tenant-replacement-select/finalize-begin-response
+path: tenant-replacement-select/finalize-stale
+
+offline restore is Linux-only; partially covered on macOS by
+macos/tenant/select, promote, finalize, selected-cleanup, v7 and v8 (their
+fact-offline-restore-macos-tenant-* suites); not covered: published-schema*,
+promotion successor cases and injected failures, restart, restart-drift, the
+select triggers, the finalize-both reopen and CAS, finalize-reverse by step
+```
+
 ## Row 10: restore-unseal-recovery/published-receipt-sealed-{since,open}
 
 - **Linux.** `test_graph_restore_replacement_reservation`; suite
@@ -435,6 +770,11 @@ One function registered under nine prefixes, all in suite main.
   `macos/commit-published-seal-race`, suite main.
 - **Verdict.** Covered.
 - **Action.** Ported to macOS (#1303).
+
+```runs
+path: restore-unseal-recovery/published-receipt-sealed-since
+path: restore-unseal-recovery/published-receipt-sealed-open
+```
 
 ## Row 11: restore-replacement-darwin-evidence-carry
 
@@ -464,3 +804,7 @@ One function registered under nine prefixes, all in suite main.
   `macos/commit-promote*`, which forge one carry each in a single step.
 - **Verdict.** Covered.
 - **Action.** Ported to macOS (#1303).
+
+```runs
+path: restore-replacement-darwin-evidence-carry
+```

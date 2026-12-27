@@ -230,6 +230,17 @@ test('check-explicit-encoding-self-test', python3,
   timeout : 120,
 )
 
+# The macOS skip messages of test-fact-offline-backup-source against
+# docs/fact-offline-restore-macos-coverage.md (#1656).  The self-test also
+# holds the page's messages to the C source, on every host; the cases
+# themselves are run by fact-offline-backup-source-macos-skips.
+macos_skip_coverage_checker = files('../tools/check-macos-skip-coverage.py')
+test('check-macos-skip-coverage-self-test', python3,
+  args : [macos_skip_coverage_checker, '--self-test'],
+  env : python_strict_encoding_env,
+  timeout : 30,
+)
+
 feature_test_macro_platform_guard_checker = files(
   'test-feature-test-macro-platform-guard.py',
 )
@@ -1132,6 +1143,22 @@ if get_option('enable_fact_store').allowed() and \
               files('test-fact-offline-backup-source.paths')],
       depends : test_offline_backup_source,
       timeout : 30,
+    )
+  endif
+  # Only macOS skips these cases.  Every case of a skip row of
+  # docs/fact-offline-restore-macos-coverage.md is selected without its
+  # children and must skip with its row's message (#1656): 160 cases, in
+  # one run of well under a second.
+  if host_machine.system() == 'darwin'
+    test('fact-offline-backup-source-macos-skips', python3,
+      args : [macos_skip_coverage_checker,
+              files('../docs/fact-offline-restore-macos-coverage.md'),
+              files('test-fact-offline-backup-source.c'),
+              files('meson.build'),
+              test_offline_backup_source.full_path()],
+      depends : test_offline_backup_source,
+      env : python_strict_encoding_env,
+      timeout : 60,
     )
   endif
 endif
