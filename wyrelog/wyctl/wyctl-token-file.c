@@ -962,9 +962,18 @@ wyctl_token_file_replace_discard (int dirfd, const gchar *resolved_parent,
 }
 #endif
 
-WyctlTokenFileStatus
-wyctl_token_file_write_protected (const gchar *path, const gchar *token,
-    gsize token_len)
+/* write_protected, and on OK the identity of the file it created in
+ * *out_file_id_a and *out_file_id_b, in the form remove_if_same_file
+ * compares. The identity is read from the descriptor or handle that creates
+ * the file, before any token byte is written, so it names that file even if
+ * the path names another one by the time the caller uses it; and when it
+ * cannot be read, the file is still empty and is discarded like any failed
+ * write, though on Windows the status is SYMLINK (#1646). The out
+ * parameters are left alone on any other status. */
+static WyctlTokenFileStatus
+wyctl_token_file_write_protected_identified (const gchar *path,
+    const gchar *token, gsize token_len, guint64 *out_file_id_a,
+    guint64 *out_file_id_b)
 {
   if (path == NULL || path[0] == '\0')
     return WYCTL_TOKEN_FILE_MISSING_PATH;
@@ -996,7 +1005,11 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
     return wyctl_token_file_classify_windows_lookup_error
              (WYCTL_TOKEN_FILE_WINDOWS_LOOKUP_CREATE, error);
   }
-  if (wyctl_token_file_windows_handle_is_reparse (h)) {
+  /* One lookup both refuses a reparse point and takes the identity; a
+   * failed lookup is classified as SYMLINK, as handle_is_reparse does. */
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle (h, &info)
+      || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
     WyctlTokenFileStatus status = wyctl_token_file_windows_discard_handle (h,
             WYCTL_TOKEN_FILE_SYMLINK);
     wyctl_token_file_windows_parent_anchor_clear (&anchor);
@@ -1015,6 +1028,11 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
   /* Discard the close result: the data was flushed above. */
   (void) WYCTL_TOKEN_FILE_CLOSE_HANDLE (h);
   wyctl_token_file_windows_parent_anchor_clear (&anchor);
+  if (out_file_id_a != NULL)
+    *out_file_id_a = info.dwVolumeSerialNumber;
+  if (out_file_id_b != NULL)
+    *out_file_id_b = ((guint64) info.nFileIndexHigh << 32)
+        | info.nFileIndexLow;
   return WYCTL_TOKEN_FILE_OK;
 #else
   g_autofree gchar *parent = g_path_get_dirname (path);
@@ -1037,6 +1055,14 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
       return WYCTL_TOKEN_FILE_UNSAFE_PARENT;
     return saved_errno == EACCES || saved_errno == EPERM
            ? WYCTL_TOKEN_FILE_PERMISSION_DENIED : WYCTL_TOKEN_FILE_IO;
+  }
+  struct stat st;
+  if (fstat (fd, &st) != 0) {
+    close (fd);
+    WyctlTokenFileStatus status = wyctl_token_file_discard_new (dirfd,
+            basename);
+    close (dirfd);
+    return status;
   }
   gsize written = 0;
   while (written < token_len) {
@@ -1069,8 +1095,20 @@ wyctl_token_file_write_protected (const gchar *path, const gchar *token,
   (void) WYCTL_TOKEN_FILE_CLOSE_DIR (dirfd);
   if (!parent_sync_ok)
     return WYCTL_TOKEN_FILE_DURABILITY_UNCERTAIN;
+  if (out_file_id_a != NULL)
+    *out_file_id_a = (guint64) st.st_dev;
+  if (out_file_id_b != NULL)
+    *out_file_id_b = (guint64) st.st_ino;
   return WYCTL_TOKEN_FILE_OK;
 #endif
+}
+
+WyctlTokenFileStatus
+wyctl_token_file_write_protected (const gchar *path, const gchar *token,
+    gsize token_len)
+{
+  return wyctl_token_file_write_protected_identified (path, token, token_len,
+             NULL, NULL);
 }
 
 static gchar *
@@ -1523,56 +1561,21 @@ wyctl_token_file_write_pair_protected (const gchar *refresh_path,
   if (refresh_path == NULL || access_path == NULL
       || g_strcmp0 (refresh_canonical, access_canonical) == 0)
     return WYCTL_TOKEN_FILE_INVALID_BYTES;
-  WyctlTokenFileStatus status = wyctl_token_file_write_protected
-        (refresh_path, refresh_token, refresh_token_len);
+  guint64 file_id_a = 0;
+  guint64 file_id_b = 0;
+  WyctlTokenFileStatus status = wyctl_token_file_write_protected_identified
+        (refresh_path, refresh_token, refresh_token_len, &file_id_a,
+          &file_id_b);
   if (status != WYCTL_TOKEN_FILE_OK) {
     if (failed_path != NULL)
       *failed_path = refresh_path;
     return status;
   }
-  guint64 file_id_a = 0;
-  guint64 file_id_b = 0;
-#ifdef G_OS_WIN32
-  WyctlTokenFileWindowsParentAnchor anchor = { NULL, NULL };
-  if (wyctl_token_file_windows_parent_anchor_open (refresh_path, &anchor)) {
-    HANDLE handle = CreateFileW (anchor.child_path, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    BY_HANDLE_FILE_INFORMATION info;
-    if (handle != INVALID_HANDLE_VALUE
-        && GetFileInformationByHandle (handle, &info)
-        && !wyctl_token_file_windows_handle_is_reparse (handle)) {
-      file_id_a = info.dwVolumeSerialNumber;
-      file_id_b = ((guint64) info.nFileIndexHigh << 32) | info.nFileIndexLow;
-    }
-    if (handle != INVALID_HANDLE_VALUE)
-      CloseHandle (handle);
-    wyctl_token_file_windows_parent_anchor_clear (&anchor);
-  }
-#else
-  g_autofree gchar *refresh_parent = g_path_get_dirname (refresh_path);
-  g_autofree gchar *refresh_basename = g_path_get_basename (refresh_path);
-  gchar *resolved_parent = realpath (refresh_parent, NULL);
-  if (resolved_parent != NULL) {
-    int dirfd = open (resolved_parent,
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    free (resolved_parent);
-    if (dirfd >= 0) {
-      struct stat st;
-      if (fstatat (dirfd, refresh_basename, &st, AT_SYMLINK_NOFOLLOW) == 0
-          && S_ISREG (st.st_mode) && st.st_uid == geteuid ()) {
-        file_id_a = (guint64) st.st_dev;
-        file_id_b = (guint64) st.st_ino;
-      }
-      close (dirfd);
-    }
-  }
+#ifndef G_OS_WIN32
+  /* Test only: a concurrent replacement of the refresh file between the
+   * two writes. The rollback below must then leave the new file alone. */
+  WYCTL_TOKEN_FILE_BEFORE_IDENTITY_CHECK ();
 #endif
-  if (file_id_b == 0) {
-    if (failed_path != NULL)
-      *failed_path = refresh_path;
-    return WYCTL_TOKEN_FILE_IO;
-  }
   status = wyctl_token_file_write_protected
         (access_path, access_token, access_token_len);
   /* When the access write leaves an incomplete file (INCOMPLETE_REMAINS)
