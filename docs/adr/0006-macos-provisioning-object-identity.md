@@ -649,9 +649,11 @@ and the one execute of the rollback-side syncs
 (E_TENANT_SYNC_ROLLBACK_ARM); the coupling rules above admit the three
 steps together because they share the proof. `macos/tenant/retain/*` in
 `tests/test-fact-offline-backup-source.c` cover them, each refusal followed
-by the same step succeeding once the damage is undone, and run in their own
-meson suite, `fact-offline-restore-macos-tenant-retain`, which the suite
-above excludes.
+by the same step succeeding once the damage is undone, and run in two meson
+suites of their own, which the suite above excludes:
+`fact-offline-restore-macos-tenant-retain` for `RETAIN` and
+`fact-offline-restore-macos-tenant-retain-sync` for the rollback-side syncs
+(#1632).
 
 ### macOS tenant publication
 

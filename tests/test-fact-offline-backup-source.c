@@ -9912,14 +9912,14 @@ macos_cover_for (const gchar *mode)
     { "retain-sync-dir-",
       "offline restore is Linux-only; partially covered on macOS by "
       "macos/tenant/retain/commit-sync-retain-dir "
-      "(fact-offline-restore-macos-tenant-retain); not covered: the reverse "
-      "order, a pending begin, a foreign rollback while pending, an fsync "
-      "fault on a pending retry" },
+      "(fact-offline-restore-macos-tenant-retain-sync); not covered: the "
+      "reverse order, a pending begin, a foreign rollback while pending, an "
+      "fsync fault on a pending retry" },
     { "retain-sync-",
       "offline restore is Linux-only; partially covered on macOS by "
       "macos/tenant/retain/commit-sync-rollback "
-      "(fact-offline-restore-macos-tenant-retain); not covered: the reverse "
-      "two-graph order" },
+      "(fact-offline-restore-macos-tenant-retain-sync); not covered: the "
+      "reverse two-graph order" },
     { "retain-",
       "offline restore is Linux-only; partially covered on macOS by "
       "macos/tenant/retain/commit-retain "
@@ -40093,8 +40093,8 @@ main (int argc, char **argv)
     ("/fact-offline-backup-source/macos/tenant/commit-sync-staged-pending-substituted-main",
       "pending-substituted-main", test_tenant_commit_sync_staged_macos);
   /* macOS tenant retain and rollback syncs by evidence (#1303 U6-3), one
-   * child component, macos/tenant/retain, for their own suite; each case
-   * skips off macOS. */
+   * child component, macos/tenant/retain, split between two suites
+   * (#1632); each case skips off macOS. */
   g_test_add_data_func
     ("/fact-offline-backup-source/macos/tenant/retain/commit-retain/applied",
       "commit-retain/applied", test_tenant_commit_retain_macos);

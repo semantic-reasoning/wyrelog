@@ -772,17 +772,31 @@ if get_option('enable_fact_store').allowed() and \
     timeout : 300,
   )
   # The macOS tenant RETAIN and rollback-side syncs (#1303 U6-3), one child
-  # component of the suite above, which excludes it, so each step's cases
-  # stay inside one -r prefix and one TAP plan.  34 cases: 79.2 seconds
-  # alone on one Apple M2 Max, and 155.9 seconds inside the full run there
-  # at #1303 U6-4b, where the suite above took 112.0; 127.1 seconds on the
-  # macos-latest CI runner.  By #1632 it took 77.2 seconds alone on the same
-  # machine but 282 to 294 seconds inside the full run, and over 300 seconds
-  # once one more serial suite joined it, so it gets about twice the slowest.
+  # component of the suite above, which excludes it.  As one suite of 34
+  # cases it took 77 to 80 seconds alone on one Apple M2 Max but 282 to 313
+  # inside the full run there, contending with the other restore suites,
+  # and 82 to 134 seconds in 14 macos-latest CI runs from 2026-12-23 to
+  # 2026-12-27, so #1632 split it in two, each in one TAP plan.  RETAIN,
+  # 16 cases: 31.8 seconds alone and 108 to 125 inside three full runs on
+  # the same machine, so the timeout is about twice the slowest; the
+  # macos-latest CI runner has not measured either half yet.
   test('fact-offline-restore-macos-tenant-retain', test_offline_backup_source,
-    args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant/retain'],
+    args : ['--tap', '-r',
+            '/fact-offline-backup-source/macos/tenant/retain/commit-retain'],
     protocol : 'tap',
-    timeout : 600,
+    timeout : 300,
+  )
+  # The rollback-side syncs, SYNC_ROLLBACK and SYNC_RETAIN_DIR, 18 cases:
+  # 44.2 seconds alone and 164 to 185 inside the same three full runs, so
+  # the timeout is about twice the slowest.  The 16 RETAIN cases show as
+  # SKIP here.
+  test('fact-offline-restore-macos-tenant-retain-sync',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/macos/tenant/retain',
+            '-x',
+            '/fact-offline-backup-source/macos/tenant/retain/commit-retain'],
+    protocol : 'tap',
+    timeout : 400,
   )
   # The macOS tenant PUBLISH and SYNC_PUBLISH_DIR (#1303 U6-4b), one child
   # component of the first suite above, which excludes it, split by step
