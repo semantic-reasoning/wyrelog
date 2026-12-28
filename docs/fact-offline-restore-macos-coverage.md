@@ -502,7 +502,7 @@ not covered: a runtime restart before the retry after a pending begin
 - **Linux.** Revisions 18 and 20 in both orders; `after-begin` (IO, foreign
   rollback refused), `after-fsync` (IO, reopen, retry).
 - **macOS.** `macos/tenant/retain/commit-sync-rollback/*`
-  (`fact-offline-restore-macos-tenant-retain`).
+  (`fact-offline-restore-macos-tenant-retain-sync`).
 - **Verdict.** Partial. Missing: the reverse two-graph order.
 
 ```skip
@@ -513,8 +513,8 @@ path: tenant-commit-sync-rollback/both/reverse
 
 offline restore is Linux-only; partially covered on macOS by
 macos/tenant/retain/commit-sync-rollback
-(fact-offline-restore-macos-tenant-retain); not covered: the reverse two-graph
-order
+(fact-offline-restore-macos-tenant-retain-sync); not covered: the reverse
+two-graph order
 ```
 
 ### 9d: tenant-commit-sync-retain-dir
@@ -523,7 +523,7 @@ order
   rollback refused, then a directory fsync fault on the pending retry),
   `after-fsync`.
 - **macOS.** `macos/tenant/retain/commit-sync-retain-dir/*`
-  (`fact-offline-restore-macos-tenant-retain`).
+  (`fact-offline-restore-macos-tenant-retain-sync`).
 - **Verdict.** Partial. Missing: the reverse order, a pending begin, a
   foreign rollback while pending, and the fsync fault on a pending retry.
 
@@ -535,9 +535,9 @@ path: tenant-commit-sync-retain-dir/both/reverse
 
 offline restore is Linux-only; partially covered on macOS by
 macos/tenant/retain/commit-sync-retain-dir
-(fact-offline-restore-macos-tenant-retain); not covered: the reverse order, a
-pending begin, a foreign rollback while pending, an fsync fault on a pending
-retry
+(fact-offline-restore-macos-tenant-retain-sync); not covered: the reverse
+order, a pending begin, a foreign rollback while pending, an fsync fault on a
+pending retry
 ```
 
 ### 9e: tenant-commit-publish
@@ -572,7 +572,7 @@ covered: pending after the fsync, a fault on the pending retry after begin
   retry order.
 - **macOS.** `macos/tenant/publish/dir/*`
   (`fact-offline-restore-macos-tenant-publish-dir`); `rollback-closes-retain`
-  (`-macos-tenant-retain`).
+  (`-macos-tenant-retain-sync`).
 - **Verdict.** Partial. Missing: the pending begin with the fault on the
   retry; four of the five premature-step refusals; the retry-order check.
 
