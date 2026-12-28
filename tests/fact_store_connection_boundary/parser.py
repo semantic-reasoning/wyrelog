@@ -444,6 +444,22 @@ def resolve_project_include(
     return next((candidate for candidate in candidates if candidate in files), None)
 
 
+DIRECTIVE = re.compile(r"^\s*#\s*([A-Za-z_]\w*)\b(.*)$")
+
+
+@functools.lru_cache(maxsize=4096)
+def preprocessor_directives(source: str) -> tuple[tuple[str, str], ...]:
+    """The (command, stripped argument) of each directive SOURCE keeps
+    outside literal #if 0 blocks, in order.  Cached by text: the self-test
+    walks the same unchanged headers for every mutant."""
+    directives = []
+    for line in preprocessing_lines(strip_literal_if_zero(source)):
+        directive = DIRECTIVE.match(line)
+        if directive is not None:
+            directives.append((directive.group(1), directive.group(2).strip()))
+    return tuple(directives)
+
+
 def project_include_closure(
     files: dict[str, str], roots: set[str],
 ) -> set[str]:
@@ -456,12 +472,7 @@ def project_include_closure(
             return
         closure.add(path)
         stack.add(path)
-        for line in preprocessing_lines(strip_literal_if_zero(files[path])):
-            directive = re.match(r"^\s*#\s*([A-Za-z_]\w*)\b(.*)$", line)
-            if directive is None:
-                continue
-            command = directive.group(1)
-            argument = directive.group(2).strip()
+        for command, argument in preprocessor_directives(files[path]):
             if command == "define":
                 macro = re.match(
                     r"([A-Za-z_]\w*)(\(([^)]*)\))?\s*(.*)$", argument
@@ -658,6 +669,49 @@ def expanded_function_profiles(
     return expanded
 
 
+C_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+C_IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*\b")
+RAW_AUTHORITY = re.compile(
+    r"(?:->|\.)\s*(?:conn|db|connection)\b"
+    r"|\bduckdb_[A-Za-z_]\w*\s*(?:\)\s*)*\("
+    r"|\bduckdb_(?:connection|database)\b"
+    r"|\bwyl_fact_store_connection_session_get\s*\("
+)
+
+
+@functools.lru_cache(maxsize=4096)
+def directive_lines(
+    source: str,
+) -> tuple[tuple[str, str | None, str], ...]:
+    """Each preprocessing line of SOURCE with its directive command and
+    stripped argument, or None and "" for a line that is not a directive.
+    Cached by text: the self-test rescans the same unchanged headers for
+    every mutant."""
+    result = []
+    for line in preprocessing_lines(source):
+        directive = DIRECTIVE.match(line)
+        if directive is None:
+            result.append((line, None, ""))
+        else:
+            result.append(
+                (line, directive.group(1), directive.group(2).strip())
+            )
+    return tuple(result)
+
+
+@functools.lru_cache(maxsize=65536)
+def literal_free_identifiers(code: str) -> tuple[str, frozenset[str]]:
+    """CODE with its string and character literals blanked, and the
+    identifiers left in it."""
+    code = C_LITERAL.sub(" ", code)
+    return code, frozenset(C_IDENTIFIER.findall(code))
+
+
+@functools.lru_cache(maxsize=65536)
+def raw_authority_count(code: str) -> int:
+    return len(RAW_AUTHORITY.findall(code))
+
+
 def scan_macro_environment(
     files: dict[str, str], path: str,
     definitions: dict[str, MacroDefinition], visited: set[str],
@@ -665,7 +719,7 @@ def scan_macro_environment(
     expanded_code: list[str] | None = None,
     include_code: bool = False,
 ) -> set[tuple[str, str]]:
-    lines = preprocessing_lines(files[path])
+    lines = directive_lines(files[path])
     if path in visited or path in once_included:
         return set()
     visited.add(path)
@@ -678,40 +732,25 @@ def scan_macro_environment(
         if not pending_code or not inspect_code:
             pending_code.clear()
             return
-        code = re.sub(
-            r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
-            " ", "\n".join(pending_code),
-        )
+        code, identifiers = literal_free_identifiers("\n".join(pending_code))
         pending_code.clear()
-        used = set(re.findall(r"\b[A-Za-z_]\w*\b", code)) \
-            & definitions.keys()
+        used = identifiers & definitions.keys()
         if not used:
             if expanded_code is not None:
                 expanded_code.append(code)
             return
         expanded = expand_macros(code, definitions)
-        expanded = re.sub(
-            r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', " ", expanded
-        )
+        expanded = C_LITERAL.sub(" ", expanded)
         if expanded_code is not None:
             expanded_code.append(expanded)
         if expanded == code:
             return
-        raw_pattern = re.compile(
-            r"(?:->|\.)\s*(?:conn|db|connection)\b"
-            r"|\bduckdb_[A-Za-z_]\w*\s*(?:\)\s*)*\("
-            r"|\bduckdb_(?:connection|database)\b"
-            r"|\bwyl_fact_store_connection_session_get\s*\("
-        )
-        if len(raw_pattern.findall(expanded)) > len(raw_pattern.findall(code)):
+        if raw_authority_count(expanded) > raw_authority_count(code):
             escapes.update((path, name) for name in used)
 
-    for line in lines:
-        directive = re.match(r"^\s*#\s*([A-Za-z_]\w*)\b(.*)$", line)
-        if directive is not None:
+    for line, command, argument in lines:
+        if command is not None:
             inspect_pending_code()
-            command = directive.group(1)
-            argument = directive.group(2).strip()
             if command == "if":
                 condition = condition_is_true(
                     argument, definitions, undefined_is_true
@@ -854,6 +893,7 @@ def cached_macro_authority_escapes_for_owner(
     return tuple(sorted(escapes))
 
 
+@functools.lru_cache(maxsize=4096)
 def strip_literal_if_zero(source: str) -> str:
     output = []
     active = True
@@ -1169,6 +1209,11 @@ def closing_brace(source: str, opening: int) -> int:
 
 
 def source_function_spans(source: str) -> list[tuple[int, int, str]]:
+    return list(_source_function_spans(source))
+
+
+@functools.lru_cache(maxsize=4096)
+def _source_function_spans(source: str) -> tuple[tuple[int, int, str], ...]:
     spans = []
     seen_openings = set()
     functions = (
@@ -1204,7 +1249,7 @@ def source_function_spans(source: str) -> list[tuple[int, int, str]]:
                 match.group("name"),
             ))
     spans.sort()
-    return spans
+    return tuple(spans)
 
 
 def token_function_inventory(
