@@ -148,6 +148,11 @@ def _load_bind_wiring():
 BIND = _load_bind_wiring()
 ContractError = BIND.ContractError
 c_code_only = BIND.c_code_only
+# Rule 6 reads every source; the self-test reruns it on each mutant, which
+# changes one file, so the views of the others are cached by text.  Each
+# pass touches every unchanged file, so least-recently-used eviction drops
+# old mutants first.
+code_view = functools.lru_cache(maxsize=1024)(c_code_only)
 
 LOCATOR = "wyrelog/fact/graph-locator-private.c"
 DARWIN = "wyrelog/fact/graph-locator-darwin-private.c"
@@ -1001,7 +1006,7 @@ def check_rule6(sources: dict[str, str]) -> None:
     code = "E_LENS_LOOSE_PUBLIC"
     for path, text in sources.items():
         # Every branch: a loose name under a non-Apple condition counts too.
-        view = c_code_only(text)
+        view = code_view(text)
         if path != DARWIN:
             if LOOSE_NAME.search(view):
                 raise ContractError(f"{code}: {path} names {LENS_TO_LIVE};"

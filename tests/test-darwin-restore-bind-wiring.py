@@ -3761,71 +3761,54 @@ TRIGRAPHS = {
 }
 
 
+C_LITERAL_OPENER = re.compile(r"/[*/]|[\"']")
+# A backslash escapes the next character, newline included; one at the very
+# end escapes nothing.
+C_STRING_BODY = re.compile(r'(?:[^"\\]|\\[\s\S]?)*(?:"|\Z)')
+C_CHARACTER_BODY = re.compile(r"(?:[^'\\]|\\[\s\S]?)*(?:'|\Z)")
+C_NOT_NEWLINE = re.compile(r"[^\n]")
+
+
 def c_code_only(source: str) -> str:
     """Blank C comments and literals while preserving newlines.
 
-    Copied from c_code_only in tests/test-posix-errno-capability-pair.py,
-    which is not importable by module name.  http.c holds JSON literals
-    with ``//`` and unbalanced braces, so its rules need a stripper that
-    knows literals; strip_comments above does not."""
+    Produces the same output as c_code_only in
+    tests/test-posix-errno-capability-pair.py, which is not importable by
+    module name, with a regex scan instead of its per-character loop.
+    http.c holds JSON literals with ``//`` and unbalanced braces, so its
+    rules need a stripper that knows literals; strip_comments above does
+    not."""
     # Translation phase 1 replaces trigraphs, then phase 2 removes each
     # backslash-newline.
     for trigraph, replacement in TRIGRAPHS.items():
         source = source.replace(trigraph, replacement)
     source = re.sub(r"\\(?:\r\n|\n|\r)", "", source)
     source = source.replace("%:%:", "##")
-    output = list(source)
+    # Jump from one comment or literal opener to the next instead of
+    # stepping through every character: the lens self-test strips each
+    # source tree many times.  Every character a comment or literal spans
+    # is blanked except a newline; an unterminated one runs to the end.
+    output = []
     index = 0
-    state = "code"
-    while index < len(source):
-        current = source[index]
-        following = source[index + 1] if index + 1 < len(source) else ""
-        if state == "code":
-            if current == "/" and following == "*":
-                output[index] = output[index + 1] = " "
-                state = "block-comment"
-                index += 2
-                continue
-            if current == "/" and following == "/":
-                output[index] = output[index + 1] = " "
-                state = "line-comment"
-                index += 2
-                continue
-            if current == '"':
-                output[index] = " "
-                state = "string"
-            elif current == "'":
-                output[index] = " "
-                state = "character"
-        elif state == "block-comment":
-            if current == "*" and following == "/":
-                output[index] = output[index + 1] = " "
-                state = "code"
-                index += 2
-                continue
-            if current != "\n":
-                output[index] = " "
-        elif state == "line-comment":
-            if current == "\n":
-                state = "code"
-            else:
-                output[index] = " "
-        elif state in {"string", "character"}:
-            delimiter = '"' if state == "string" else "'"
-            if current == "\\":
-                output[index] = " "
-                if index + 1 < len(source):
-                    if source[index + 1] != "\n":
-                        output[index + 1] = " "
-                    index += 2
-                    continue
-            if current == delimiter:
-                output[index] = " "
-                state = "code"
-            elif current != "\n":
-                output[index] = " "
-        index += 1
-    return "".join(output)
+    while True:
+        opener = C_LITERAL_OPENER.search(source, index)
+        if opener is None:
+            output.append(source[index:])
+            return "".join(output)
+        start = opener.start()
+        output.append(source[index:start])
+        token = opener.group()
+        if token == "/*":
+            end = source.find("*/", start + 2)
+            end = len(source) if end < 0 else end + 2
+        elif token == "//":
+            end = source.find("\n", start + 2)
+            end = len(source) if end < 0 else end
+        else:
+            body = C_STRING_BODY if token == '"' else C_CHARACTER_BODY
+            end = body.match(source, start + 1).end()
+        output.append(C_NOT_NEWLINE.sub(" ", source[start:end]))
+        index = end
 
 
 def flat(text: str) -> str:
