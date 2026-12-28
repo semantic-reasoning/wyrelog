@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from pathlib import Path, PurePath
 import posixpath
@@ -9,8 +10,66 @@ import re
 
 MacroDefinition = tuple[tuple[str, ...] | None, str]
 
+_VALIDATION_CACHES: list = []
+_KEEP_RESULTS = False
+_MISSING = object()
 
-@functools.lru_cache(maxsize=1024)
+
+def validation_cache(function):
+    """Memoize FUNCTION, a pure function of hashable arguments, until the
+    next end_validation(); results computed under results_kept() stay for
+    the life of the process.
+
+    The mutation self-test validates the baseline in each worker under
+    results_kept(), then validates one mutant at a time and ends each
+    validation.  A mutant changes a few files, so it reuses what the
+    baseline computed for the rest, and what it computed itself goes with
+    it: a worker holds about one validation's results however many mutants
+    it runs.  Nothing else is bounded: a caller that validates repeatedly
+    must end each validation, or the results accumulate."""
+    kept: dict = {}
+    current: dict = {}
+
+    @functools.wraps(function)
+    def cached(*arguments):
+        result = kept.get(arguments, _MISSING)
+        if result is _MISSING:
+            result = current.get(arguments, _MISSING)
+        if result is _MISSING:
+            result = function(*arguments)
+            (kept if _KEEP_RESULTS else current)[arguments] = result
+        return result
+
+    def cache_clear() -> None:
+        kept.clear()
+        current.clear()
+
+    cached.cache_clear = cache_clear
+    cached.cache_sizes = lambda: (len(kept), len(current))
+    cached.end_validation = current.clear
+    _VALIDATION_CACHES.append(cached)
+    return cached
+
+
+@contextlib.contextmanager
+def results_kept():
+    """Keep what the validation caches compute inside this block."""
+    global _KEEP_RESULTS
+    outer = _KEEP_RESULTS
+    _KEEP_RESULTS = True
+    try:
+        yield
+    finally:
+        _KEEP_RESULTS = outer
+
+
+def end_validation() -> None:
+    """Drop the validation caches' results that results_kept() did not keep."""
+    for cache in _VALIDATION_CACHES:
+        cache.end_validation()
+
+
+@validation_cache
 def preprocessing_lines(source: str) -> tuple[str, ...]:
     for trigraph, replacement in (
         ("??=", "#"), ("??/", "\\"), ("??'", "^"), ("??(", "["),
@@ -447,7 +506,7 @@ def resolve_project_include(
 DIRECTIVE = re.compile(r"^\s*#\s*([A-Za-z_]\w*)\b(.*)$")
 
 
-@functools.lru_cache(maxsize=4096)
+@validation_cache
 def preprocessor_directives(source: str) -> tuple[tuple[str, str], ...]:
     """The (command, stripped argument) of each directive SOURCE keeps
     outside literal #if 0 blocks, in order.  Cached by text: the self-test
@@ -679,7 +738,7 @@ RAW_AUTHORITY = re.compile(
 )
 
 
-@functools.lru_cache(maxsize=4096)
+@validation_cache
 def directive_lines(
     source: str,
 ) -> tuple[tuple[str, str | None, str], ...]:
@@ -699,7 +758,7 @@ def directive_lines(
     return tuple(result)
 
 
-@functools.lru_cache(maxsize=65536)
+@validation_cache
 def literal_free_identifiers(code: str) -> tuple[str, frozenset[str]]:
     """CODE with its string and character literals blanked, and the
     identifiers left in it."""
@@ -707,7 +766,7 @@ def literal_free_identifiers(code: str) -> tuple[str, frozenset[str]]:
     return code, frozenset(C_IDENTIFIER.findall(code))
 
 
-@functools.lru_cache(maxsize=65536)
+@validation_cache
 def raw_authority_count(code: str) -> int:
     return len(RAW_AUTHORITY.findall(code))
 
@@ -855,7 +914,7 @@ def macro_authority_escapes(
     return escapes
 
 
-@functools.lru_cache(maxsize=512)
+@validation_cache
 def cached_macro_authority_escapes_for_owner(
     owner: str, relevant: tuple[tuple[str, str], ...],
 ) -> tuple[tuple[str, str], ...]:
@@ -893,7 +952,7 @@ def cached_macro_authority_escapes_for_owner(
     return tuple(sorted(escapes))
 
 
-@functools.lru_cache(maxsize=4096)
+@validation_cache
 def strip_literal_if_zero(source: str) -> str:
     output = []
     active = True
@@ -1024,19 +1083,6 @@ def strip_stringified_arguments(
 
 
 def inventory_code(files: dict[str, str], path: str) -> str:
-    relevant = tuple(sorted(
-        (candidate, text) for candidate, text in files.items()
-        if not candidate.startswith("tests/")
-        and candidate.endswith((".c", ".h", ".cc", ".cpp"))
-    ))
-    return cached_inventory_code(path, relevant)
-
-
-@functools.lru_cache(maxsize=128)
-def cached_inventory_code(
-    path: str, relevant: tuple[tuple[str, str], ...],
-) -> str:
-    files = dict(relevant)
     return inventory_code_for_profile(files, path, {
         "WYL_HAS_FACT_STORE": "1", "WYL_TEST_HANDLE_SEAMS": "1"
     })
@@ -1046,17 +1092,30 @@ def inventory_code_for_profile(
     files: dict[str, str], path: str, profile: dict[str, str],
     include_code: bool = False,
 ) -> str:
-    relevant = tuple(sorted(
-        (candidate, text) for candidate, text in files.items()
+    sources = {
+        candidate: text for candidate, text in files.items()
         if not candidate.startswith("tests/")
         and candidate.endswith((".c", ".h", ".cc", ".cpp"))
+    }
+    # The scan reads PATH and the headers its includes resolve to among
+    # SOURCES, and the lexical closure covers those: it follows every include
+    # and every literal header named in a #define, and neither the tree nor
+    # the self-test's mutants compute an include another way, as
+    # source_inventory_profiles and macro_authority_escapes also assume.
+    # Keying on the closure lets a mutant of an unrelated file reuse the
+    # entry.  The closure is taken over SOURCES, not FILES, so a tests/
+    # header cannot win an include's resolution and drop the project header
+    # the scan would have read.
+    relevant = tuple(sorted(
+        (candidate, sources[candidate])
+        for candidate in project_include_closure(sources, {path})
     ))
     return cached_inventory_code_for_profile(
         path, relevant, tuple(sorted(profile.items())), include_code
     )
 
 
-@functools.lru_cache(maxsize=512)
+@validation_cache
 def cached_inventory_code_for_profile(
     path: str, relevant: tuple[tuple[str, str], ...],
     profile: tuple[tuple[str, str], ...],
@@ -1099,7 +1158,7 @@ def source_inventory_profiles(
     ))
 
 
-@functools.lru_cache(maxsize=512)
+@validation_cache
 def cached_source_inventory_profiles(
     path: str, relevant: tuple[tuple[str, str], ...],
     raw_names: tuple[str, ...],
@@ -1212,7 +1271,7 @@ def source_function_spans(source: str) -> list[tuple[int, int, str]]:
     return list(_source_function_spans(source))
 
 
-@functools.lru_cache(maxsize=4096)
+@validation_cache
 def _source_function_spans(source: str) -> tuple[tuple[int, int, str], ...]:
     spans = []
     seen_openings = set()
@@ -1442,7 +1501,7 @@ def raw_helper_pattern(names: set[str]) -> re.Pattern[str]:
     )
 
 
-@functools.lru_cache(maxsize=1024)
+@validation_cache
 def matching_delimiter(
     source: str, opening: int, left: str, right: str,
 ) -> int:
@@ -1535,7 +1594,7 @@ def c_statement_end(source: str, start: int) -> int:
     return len(source)
 
 
-@functools.lru_cache(maxsize=1024)
+@validation_cache
 def conditional_statement_ranges(body: str) -> tuple[tuple[int, int], ...]:
     ranges = []
     for control in re.finditer(r"\b(?:if|for|while|switch)\s*\(", body):
@@ -1577,7 +1636,7 @@ def split_top_level_commas(value: str) -> list[tuple[int, str]]:
     return items
 
 
-@functools.lru_cache(maxsize=1024)
+@validation_cache
 def local_alias_scopes(
     body: str,
 ) -> tuple[tuple[str, str, int, int, int, bool, bool], ...]:

@@ -12,6 +12,7 @@ import re
 from pathlib import PureWindowsPath
 
 from .contract import *
+from .parser import end_validation, results_kept
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,14 @@ _MUTATION_BASELINE: dict[str, str] | None = None
 def initialize_mutation_worker(files: dict[str, str]) -> None:
     global _MUTATION_BASELINE
     _MUTATION_BASELINE = files
+    # Every mutant reuses what the baseline computes for the files it leaves
+    # alone, so keep those results for the worker's life; each mutant's own
+    # are dropped when its validation ends.
+    with results_kept():
+        try:
+            validate(files)
+        except AssertionError:
+            pass
 
 
 def mutation_delta(
@@ -116,6 +125,8 @@ def mutation_validation_error(
         validate(files)
     except AssertionError as error:
         return str(error)
+    finally:
+        end_validation()
     return None
 
 
