@@ -343,7 +343,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-          - os: macos-latest
+          - os: macos-15
     steps:
       - name: Test alpha beta gamma delta secure
         run: |

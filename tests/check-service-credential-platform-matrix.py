@@ -1035,9 +1035,9 @@ def check_ci_workflow(path: Path, ci_text: str) -> None:
     check_ci_windows_token_file_faults(label, ci_text)
 
     # Build-only platform: macOS runner + its native gate present.
-    if "macos-latest" not in ci_text:
-        fail(f"{label}: no macOS (macos-latest) runner job for the build-only "
-             "platform the matrix claims")
+    if "          - os: macos-15\n" not in ci_text:
+        fail(f"{label}: no macOS (macos-15) build-posix runner for the "
+             "build-only platform the matrix claims")
     for gate in MACOS_NATIVE_GATES:
         if gate not in ci_text:
             fail(f"{label}: macOS build-only gate '{gate}' is not present")

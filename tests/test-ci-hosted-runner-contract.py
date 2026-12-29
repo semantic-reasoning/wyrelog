@@ -800,7 +800,7 @@ def expected_matrix(path: str, name: str) -> tuple[tuple[tuple[str, str], ...], 
     if name == "build-posix":
         rows = (
             (("os", "ubuntu-latest"), ("tpm", "enabled")),
-            (("os", "macos-latest"), ("tpm", "disabled")),
+            (("os", "macos-15"), ("tpm", "disabled")),
         )
         if path.endswith("ci-main.yml"):
             rows = (
@@ -2160,6 +2160,19 @@ def run_self_test(root: Path) -> None:
                     text,
                     "          - runner: windows-2025\n",
                     "          - runner: windows-latest\n",
+                ),
+            ),
+            "E_MATRIX",
+        ),
+        (
+            "coordinated-macos-row-back-on-macos-latest",
+            mutate_pair(
+                pr,
+                main,
+                lambda text: replace_once(
+                    text,
+                    "          - os: macos-15\n",
+                    "          - os: macos-latest\n",
                 ),
             ),
             "E_MATRIX",

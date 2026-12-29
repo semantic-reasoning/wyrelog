@@ -62,7 +62,7 @@ jobs:
           - os: ubuntu-latest
             tpm: enabled
             duckdb: prebuilt
-          - os: macos-latest
+          - os: macos-15
             tpm: disabled
             duckdb: subproject
     steps:

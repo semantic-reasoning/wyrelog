@@ -39,7 +39,7 @@ EXPECTED_STEP = """\
             -Denable_audit=enabled -Dduckdb_source=prebuilt
           meson compile -C build-fact
 """
-EXPECTED_RUNNERS = ("ubuntu-latest", "macos-latest")
+EXPECTED_RUNNERS = ("ubuntu-latest", "macos-15")
 LOG_PATH_LINE = "            build-fact/meson-logs/\n"
 LOG_STEP_NAME = "Upload meson logs on failure"
 MESON_FILES = ("meson.build", "wyrelog/meson.build", "tests/meson.build")
@@ -194,9 +194,9 @@ def self_test(root: Path) -> None:
                "E_STEP_DRIFT", f"{path}: fact store not enabled")
         expect(mutate(path, step_head, "      - name: Build fact tree\n"),
                "E_STEP_MISSING", f"{path}: step renamed away")
-        expect(mutate(path, "          - os: macos-latest\n",
-                      "          - os: macos-14\n"),
-               "E_MATRIX", f"{path}: macOS runner dropped")
+        expect(mutate(path, "          - os: macos-15\n",
+                      "          - os: macos-latest\n"),
+               "E_MATRIX", f"{path}: macOS runner back on macos-latest")
         expect(mutate(path, LOG_PATH_LINE, ""),
                "E_LOGS", f"{path}: fact-store logs not uploaded")
         expect(mutate(path, f"  {JOB}:\n", f"  {JOB}:\n"

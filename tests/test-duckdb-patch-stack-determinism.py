@@ -145,7 +145,7 @@ EXPECTED_BUILD_HEADERS = {
         include:
           - os: ubuntu-latest
             tpm: enabled
-          - os: macos-latest
+          - os: macos-15
             tpm: disabled
     steps:
 """,
@@ -168,7 +168,7 @@ EXPECTED_BUILD_HEADERS = {
           - os: ubuntu-latest
             tpm: enabled
             duckdb: prebuilt
-          - os: macos-latest
+          - os: macos-15
             tpm: disabled
             duckdb: subproject
     steps:

@@ -125,7 +125,7 @@ jobs:
         include:
           - os: ubuntu-latest
             tpm: enabled
-          - os: macos-latest
+          - os: macos-15
             tpm: disabled
     steps:
       - name: Check out source
