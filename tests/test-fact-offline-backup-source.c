@@ -5127,8 +5127,11 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_assert_true (g_file_set_contents (token_path, token, -1, &file_error));
   g_assert_no_error (file_error);
   g_assert_cmpint (g_chmod (token_path, 0600), ==, 0);
+  /* Every wyctl call here names its timeout.  The prepare below is held at
+   * an import checkpoint while a retry client logs in and queues, which
+   * outlasts wyctl's 2000 ms default under a sanitizer. */
   const gchar *cli_argv[] = {
-    WYL_TEST_WYCTL_PATH, "--daemon-url", base_url,
+    WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url", base_url,
     "fact", "restore", "dry-run", "--scope", "graph",
     "--tenant", "tenant-a", "--graph", "alpha",
     "--bundle", bundle_path, "--trusted-sha256", digest,
@@ -5200,7 +5203,7 @@ test_restore_daemon_http_graph_lifecycle (void)
 
   const gchar *cli_operation_uuid = "01890c10-2e3f-7000-8000-000000000022";
   const gchar *cli_begin_argv[] = {
-    WYL_TEST_WYCTL_PATH, "--daemon-url", base_url,
+    WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url", base_url,
     "fact", "restore", "begin", "--scope", "graph",
     "--tenant", "tenant-a", "--graph", "alpha", "--uuid",
     cli_operation_uuid, "--bundle", bundle_path, "--trusted-sha256",
@@ -5225,7 +5228,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_free (cli_stdout);
   g_free (cli_stderr);
   const gchar *cli_prepare_argv[] = {
-    WYL_TEST_WYCTL_PATH, "--daemon-url", base_url,
+    WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url", base_url,
     "fact", "restore", "prepare", "--scope", "graph",
     "--tenant", "tenant-a", "--graph", "alpha", "--uuid",
     cli_operation_uuid, "--revision", cli_revision, "--bundle", bundle_path,
@@ -5330,7 +5333,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_cond_clear (&checkpoint.cond);
   g_mutex_clear (&checkpoint.mutex);
   const gchar *cli_status_argv[] = {
-    WYL_TEST_WYCTL_PATH, "--daemon-url", base_url,
+    WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url", base_url,
     "fact", "restore", "status", "--scope", "graph",
     "--tenant", "tenant-a", "--graph", "alpha", "--uuid",
     cli_operation_uuid, "--format", "json", "--access-token-file", token_path,
@@ -5390,7 +5393,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_free (cli_stderr);
 #endif
   const gchar *cli_abort_argv[] = {
-    WYL_TEST_WYCTL_PATH, "--daemon-url", base_url,
+    WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url", base_url,
     "fact", "restore", "abort", "--scope", "graph",
     "--tenant", "tenant-a", "--graph", "alpha", "--uuid",
     cli_operation_uuid, "--revision", cli_revision, "--confirm", "--format",
@@ -5476,6 +5479,7 @@ test_restore_daemon_http_graph_lifecycle (void)
       g_clear_pointer (&response, g_free);
   }
   g_assert_true (committed);
+  g_clear_pointer (&response, g_free);
   body = restore_http_request_body_for_scope ("graph", "tenant-a", "alpha",
           "", "", operation_uuid, 0, FALSE);
   g_assert_true (restore_http_post (session, base_url, token, "status", body,
@@ -5515,7 +5519,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_assert_null (strstr (response, "alpha"));
   g_assert_null (strstr (response, "committed"));
   const gchar *wrong_target_status_argv[] = {
-    WYL_TEST_WYCTL_PATH, "--daemon-url", base_url,
+    WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url", base_url,
     "fact", "restore", "status", "--scope", "graph",
     "--tenant", "tenant-b", "--graph", "alpha", "--uuid",
     operation_uuid, "--format", "json", "--access-token-file", token_path,
