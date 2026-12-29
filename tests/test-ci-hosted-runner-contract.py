@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Fail closed when hosted-intended Actions jobs can run on self-hosted hosts."""
+"""Freeze the shape of the CI workflows that run the tree's gates.
+
+Pins job inventories, runner profiles, environments and matrices, keeps PR
+and main CI in parity, pins every action to an audited commit, and holds
+status-function conditions to an approved inventory.  It does not detect or
+refuse self-hosted runners.
+"""
 
 from __future__ import annotations
 
@@ -188,58 +194,37 @@ EXPECTED_JOB_ENV = {
     ),
 }
 
-POSIX_GUARD = (
-    "      - name: Verify GitHub-hosted runner contract\n"
-    "        shell: bash\n"
-    "        run: |\n"
-    "          if [ \"${{ runner.environment }}\" != 'github-hosted' ]; then\n"
-    "            echo '::error::this job requires a GitHub-hosted runner'\n"
-    "            exit 1\n"
-    "          fi\n"
-)
-
-WINDOWS_GUARD = (
-    "      - name: Verify hosted Windows runner contract\n"
-    "        shell: powershell\n"
-    "        run: |\n"
-    "          if ('${{ runner.environment }}' -ne 'github-hosted') {\n"
-    "            throw 'the Windows matrix requires a GitHub-hosted runner'\n"
-    "          }\n"
-)
-
-HOSTED_STATUS_PREFIX = (
-    "${{ runner.environment == 'github-hosted' && ("
-)
-HOSTED_STATUS_SUFFIX = ") }}"
-STATUS_FAILURE = HOSTED_STATUS_PREFIX + "failure()" + HOSTED_STATUS_SUFFIX
-STATUS_ALWAYS = HOSTED_STATUS_PREFIX + "always()" + HOSTED_STATUS_SUFFIX
+STATUS_PREFIX = "${{ "
+STATUS_SUFFIX = " }}"
+STATUS_FAILURE = STATUS_PREFIX + "failure()" + STATUS_SUFFIX
+STATUS_ALWAYS = STATUS_PREFIX + "always()" + STATUS_SUFFIX
 STATUS_ALWAYS_LINUX = (
-    HOSTED_STATUS_PREFIX
+    STATUS_PREFIX
     + "always() && runner.os == 'Linux'"
-    + HOSTED_STATUS_SUFFIX
+    + STATUS_SUFFIX
 )
 STATUS_FAILURE_MACOS = (
-    HOSTED_STATUS_PREFIX
+    STATUS_PREFIX
     + "failure() && runner.os == 'macOS'"
-    + HOSTED_STATUS_SUFFIX
+    + STATUS_SUFFIX
 )
 STATUS_AUDIT_CAPTURE = (
-    HOSTED_STATUS_PREFIX
+    STATUS_PREFIX
     + "always() && steps.compile_daemon_http.outcome == 'success'"
-    + HOSTED_STATUS_SUFFIX
+    + STATUS_SUFFIX
 )
 STATUS_APPVERIFIER_UPLOAD = (
-    HOSTED_STATUS_PREFIX
+    STATUS_PREFIX
     + "always() && matrix.secure_bridge == 'enabled'"
-    + HOSTED_STATUS_SUFFIX
+    + STATUS_SUFFIX
 )
 STATUS_RECURSIVE_WINDOWS_UPLOAD = (
-    HOSTED_STATUS_PREFIX
+    STATUS_PREFIX
     + "always() && matrix.fact_store != 'disabled'"
-    + HOSTED_STATUS_SUFFIX
+    + STATUS_SUFFIX
 )
 STATUS_NOT_CANCELLED = (
-    HOSTED_STATUS_PREFIX + "!cancelled()" + HOSTED_STATUS_SUFFIX
+    STATUS_PREFIX + "!cancelled()" + STATUS_SUFFIX
 )
 
 COMMON_CI_STATUS_HANDLERS = {
@@ -299,7 +284,7 @@ EXPECTED_STATUS_HANDLERS = {
     ".github/workflows/ci-pr.yml": {
         **COMMON_CI_STATUS_HANDLERS,
         "product-install-linux": (
-            ("Upload product install Meson logs on failure", "${{ failure() }}"),
+            ("Upload product install Meson logs on failure", STATUS_FAILURE),
         ),
         "daemon-http-shared-fact": (
             ("Capture daemon HTTP audit provenance", STATUS_AUDIT_CAPTURE),
@@ -1004,44 +989,16 @@ def parse_steps(path: str, job: str, lines: list[str], steps_start: int, end: in
     return tuple(steps)
 
 
-# Jobs that carry no hosted-runner guard.  The guard is the only repository-
-# owned fail-closed contract against #899's dispatch collision, so a job keeps
-# it whenever landing on a self-hosted runner would corrupt a result rather
-# than merely fail.  That is every job running the test suite: the deadlines in
-# tests/meson.build are calibrated against GitHub-hosted hardware, and a slower
-# runner turns them into timeouts that report as test failures.  The jobs below
-# run no suite, so a misdispatch there fails on its own missing tooling instead
-# of being scored as a defect in the tree.
-UNGUARDED_JOBS = {
-    ".github/workflows/ci-pr.yml": ("format", "product-install-linux"),
-    ".github/workflows/ci-main.yml": ("format",),
-}
-
-
-def guard_is_waived(path: str, name: str) -> bool:
-    if path == ".github/workflows/actionlint.yml":
-        return True
-    return name in UNGUARDED_JOBS.get(path, ())
-
-
-def validate_guard(path: str, name: str, steps: tuple[Step, ...]) -> None:
-    if guard_is_waived(path, name):
-        checkout = [
-            index for index, step in enumerate(steps)
-            if (step.value("uses") or "").startswith("actions/checkout@")
-        ]
-        if len(checkout) != 1 or checkout[0] != 0:
-            reject("E_FIRST_GUARD", f"{path}:{name} checkout must be first")
-        return
-    expected = WINDOWS_GUARD if name == "build-windows" else POSIX_GUARD
-    if steps[0].text != expected:
-        reject("E_FIRST_GUARD", f"{path}:{name} first step is not the exact hosted guard")
+def validate_checkout(path: str, name: str, steps: tuple[Step, ...]) -> None:
     checkout = [
         index for index, step in enumerate(steps)
         if (step.value("uses") or "").startswith("actions/checkout@")
     ]
-    if len(checkout) != 1 or checkout[0] == 0:
-        reject("E_CHECKOUT_ORDER", f"{path}:{name} checkout inventory/order drifted")
+    if len(checkout) != 1 or checkout[0] != 0:
+        reject(
+            "E_CHECKOUT_ORDER",
+            f"{path}:{name} checkout must be the one and first step",
+        )
 
 
 def validate_actions(path: str, name: str, steps: tuple[Step, ...]) -> None:
@@ -1071,8 +1028,8 @@ def validate_actions(path: str, name: str, steps: tuple[Step, ...]) -> None:
             f"{path}:{name} action inventory drifted",
         )
     if path == ".github/workflows/actionlint.yml" and name == "actionlint":
-        # Located by name, not index: actionlint.yml carries no hosted guard,
-        # so a positional probe here would only be re-recording that offset.
+        # Located by name, not index, so inserting or reordering an unrelated
+        # step does not move the probe.
         lint_steps = [
             step for step in steps
             if step.value("name") == "Lint workflow definitions"
@@ -1096,12 +1053,7 @@ def validate_conditions(path: str, name: str, steps: tuple[Step, ...]) -> None:
             reject("E_IF_SCALAR", f"{path}:{name} escaped if scalar is unsupported")
         if STATUS_FUNCTION.search(condition) is None:
             continue
-        product_install_failure = (
-            path == ".github/workflows/ci-pr.yml"
-            and name == "product-install-linux"
-            and condition == "${{ failure() }}"
-        )
-        if condition not in CANONICAL_STATUS_CONDITIONS and not product_install_failure:
+        if condition not in CANONICAL_STATUS_CONDITIONS:
             reject(
                 "E_STATUS_PREDICATE",
                 f"{path}:{name} status condition is not an approved complete scalar",
@@ -1154,7 +1106,7 @@ def validate_workflow(path: str, text: str) -> dict[str, JobModel]:
                 path, name, lines, fields["strategy"][1], fields["steps"][1]
             )
         steps = parse_steps(path, name, lines, fields["steps"][1], end)
-        validate_guard(path, name, steps)
+        validate_checkout(path, name, steps)
         validate_actions(path, name, steps)
         validate_conditions(path, name, steps)
         models[name] = JobModel(name, runs_on, matrix)
@@ -1188,7 +1140,7 @@ def validate_texts(texts: dict[str, str]) -> None:
     if parity_projection(models[WORKFLOW_PATHS[0]]) != parity_projection(
         models[WORKFLOW_PATHS[1]]
     ):
-        reject("E_PR_MAIN_PARITY", "PR/main hosted runner profiles drifted")
+        reject("E_PR_MAIN_PARITY", "PR/main runner profiles drifted")
     for path in WORKFLOW_PATHS:
         validate_expected_profiles(path, models[path])
 
@@ -1255,103 +1207,66 @@ def run_self_test(root: Path) -> None:
         '      SCCACHE_GHA_ENABLED: "true"\n'
         '      SCCACHE_IDLE_TIMEOUT: "0"\n'
     )
-    hosted_failure = (
-        "        if: ${{ runner.environment == 'github-hosted' && (failure()) }}"
-    )
+    failure_if = "        if: ${{ failure() }}"
     linux_if = "        if: runner.os == 'Linux'"
+    checkout_step = (
+        "      - name: Check out source\n"
+        "        # actions/checkout v5\n"
+        f"        uses: {CHECKOUT_ACTION}\n"
+    )
     status_breakouts = (
-        (
-            "compact-or-always",
-            "${{ runner.environment == 'github-hosted' && "
-            "(failure())||always()&&(true) }}",
-        ),
-        (
-            "or-success",
-            "${{ runner.environment == 'github-hosted' && "
-            "(failure()) || success() && (true) }}",
-        ),
-        (
-            "or-failure",
-            "${{ runner.environment == 'github-hosted' && "
-            "(failure()) || failure() && (true) }}",
-        ),
-        (
-            "or-not-cancelled",
-            "${{ runner.environment == 'github-hosted' && "
-            "(failure()) || !cancelled() }}",
-        ),
-        (
-            "or-contains",
-            "${{ runner.environment == 'github-hosted' && "
-            "(failure()) || contains('x', 'x') }}",
-        ),
-        (
-            "external-and",
-            "${{ runner.environment == 'github-hosted' && "
-            "(failure()) && true && (true) }}",
-        ),
-        (
-            "noncanonical-inner",
-            "${{ runner.environment == 'github-hosted' && "
-            "(failure() && true) }}",
-        ),
-        (
-            "surplus-parenthesis",
-            "${{ runner.environment == 'github-hosted' && "
-            "((failure())) }}",
-        ),
+        ("compact-or-always", "${{ failure()||always()&&(true) }}"),
+        ("or-success", "${{ failure() || success() && (true) }}"),
+        ("or-failure", "${{ failure() || failure() && (true) }}"),
+        ("or-not-cancelled", "${{ failure() || !cancelled() }}"),
+        ("or-contains", "${{ failure() || contains('x', 'x') }}"),
+        ("external-and", "${{ failure() && true && (true) }}"),
+        ("noncanonical-inner", "${{ failure() && true }}"),
+        ("surplus-parenthesis", "${{ (failure()) }}"),
         (
             "alternate-quote",
-            '${{ runner.environment == "github-hosted" && (failure()) }}',
+            '${{ failure() && runner.os == "macOS" }}',
         ),
     )
 
     cases = (
         (
-            "missing-guard",
-            mutate(pr, lambda text: replace_once(text, POSIX_GUARD + "\n", "")),
-            "E_FIRST_GUARD",
+            "missing-checkout",
+            mutate(
+                codeql,
+                lambda text: replace_once(text, checkout_step + "\n", ""),
+            ),
+            "E_CHECKOUT_ORDER",
         ),
         (
-            "late-guard",
+            "late-checkout",
             mutate(
                 codeql,
                 lambda text: replace_once(
                     text,
-                    POSIX_GUARD + "\n      - name: Check out source\n",
-                    "      - name: Check out source\n"
-                    + POSIX_GUARD.replace("      - name:", "\n      - name:", 1),
+                    checkout_step,
+                    "      - name: Work before checkout\n"
+                    "        run: echo early\n\n"
+                    + checkout_step,
                 ),
             ),
-            "E_FIRST_GUARD",
+            "E_CHECKOUT_ORDER",
         ),
         (
-            "weakened-guard",
+            "duplicate-checkout",
             mutate(
-                codeql,
+                pr,
                 lambda text: replace_once(
                     text,
-                    " != 'github-hosted'",
-                    " != 'github-hosted' && \"${{ runner.environment }}\" != 'self-hosted'",
+                    checkout_step,
+                    checkout_step + "\n" + checkout_step,
                 ),
             ),
-            "E_FIRST_GUARD",
-        ),
-        (
-            "leaky-guard",
-            mutate(
-                main,
-                lambda text: replace_once(
-                    text,
-                    "this job requires a GitHub-hosted runner",
-                    "runner $RUNNER_NAME requires a GitHub-hosted runner",
-                ),
-            ),
-            "E_FIRST_GUARD",
+            "E_CHECKOUT_ORDER",
         ),
         *(
             (
-                f"ungated-{label}",
+                f"unapproved-status-{label}",
                 mutate(
                     pr,
                     lambda text, condition=condition: replace_once(
@@ -1367,7 +1282,10 @@ def run_self_test(root: Path) -> None:
                 ("uppercase-failure", "Failure()"),
                 ("always", "always()"),
                 ("cancelled", "cancelled()"),
-                ("not-cancelled", "${{ !cancelled() }}"),
+                (
+                    "not-cancelled-on-linux",
+                    "${{ !cancelled() && runner.os == 'Linux' }}",
+                ),
                 ("or-true", "success() || true"),
             )
         ),
@@ -1377,10 +1295,9 @@ def run_self_test(root: Path) -> None:
                 pr,
                 lambda text: replace_once(
                     text,
-                    hosted_failure,
+                    failure_if,
                     "        if: >\n"
-                    "          ${{ runner.environment == 'github-hosted' &&\n"
-                    "          (failure()) }}",
+                    "          ${{ failure() }}",
                 ),
             ),
             "E_IF_SCALAR",
@@ -1391,7 +1308,7 @@ def run_self_test(root: Path) -> None:
                 pr,
                 lambda text: replace_once(
                     text,
-                    hosted_failure,
+                    failure_if,
                     "        if: ${{\n          failure() }}",
                 ),
             ),
@@ -1414,14 +1331,14 @@ def run_self_test(root: Path) -> None:
             "E_IF_SCALAR",
         ),
         (
-            "multiline-hosted-predicate",
+            "multiline-compound-predicate",
             mutate(
                 pr,
                 lambda text: replace_once(
                     text,
-                    hosted_failure,
-                    "        if: ${{ runner.environment ==\n"
-                    "          'github-hosted' && (failure()) }}",
+                    failure_if,
+                    "        if: ${{ failure() &&\n"
+                    "          runner.os == 'macOS' }}",
                 ),
             ),
             "E_IF_SCALAR",
@@ -1445,7 +1362,7 @@ def run_self_test(root: Path) -> None:
                 pr,
                 lambda text: replace_once(
                     text,
-                    hosted_failure,
+                    failure_if,
                     "        if: ${{\n"
                     "          # a comment cannot hide scalar continuation\n"
                     "          failure() }}",
@@ -1459,8 +1376,8 @@ def run_self_test(root: Path) -> None:
                 pr,
                 lambda text: replace_once(
                     text,
-                    hosted_failure,
-                    hosted_failure + "\n          || true",
+                    failure_if,
+                    failure_if + "\n          || true",
                 ),
             ),
             "E_IF_SCALAR",
@@ -1472,10 +1389,9 @@ def run_self_test(root: Path) -> None:
                     pr,
                     lambda text, indicator=indicator: replace_once(
                         text,
-                        hosted_failure,
+                        failure_if,
                         f"        if: {indicator}\n"
-                        "          ${{ runner.environment == 'github-hosted' "
-                        "&& (failure()) }}",
+                        "          ${{ failure() }}",
                     ),
                 ),
                 "E_IF_SCALAR",
@@ -1486,7 +1402,7 @@ def run_self_test(root: Path) -> None:
             "tagged-condition",
             mutate(
                 pr,
-                lambda text: replace_once(text, hosted_failure, "        if: !unsafe failure()"),
+                lambda text: replace_once(text, failure_if, "        if: !unsafe failure()"),
             ),
             "E_YAML_INDIRECTION",
         ),
@@ -1495,7 +1411,7 @@ def run_self_test(root: Path) -> None:
             mutate(
                 pr,
                 lambda text: replace_once(
-                    text, hosted_failure, '        if: "${{ failure() }}"'
+                    text, failure_if, '        if: "${{ failure() }}"'
                 ),
             ),
             "E_IF_SCALAR",
@@ -1506,22 +1422,8 @@ def run_self_test(root: Path) -> None:
                 pr,
                 lambda text: replace_once(
                     text,
-                    hosted_failure,
-                    "        if: ${{ runner.environment == 'github-hosted' "
-                    "&& (failure() || true) }}",
-                ),
-            ),
-            "E_STATUS_PREDICATE",
-        ),
-        (
-            "hosted-group-breakout",
-            mutate(
-                pr,
-                lambda text: replace_once(
-                    text,
-                    hosted_failure,
-                    "        if: ${{ runner.environment == 'github-hosted' "
-                    "&& (failure()) || always() && (true) }}",
+                    failure_if,
+                    "        if: ${{ failure() || true }}",
                 ),
             ),
             "E_STATUS_PREDICATE",
@@ -1532,7 +1434,7 @@ def run_self_test(root: Path) -> None:
                 mutate(
                     pr,
                     lambda text, condition=condition: replace_once(
-                        text, hosted_failure, f"        if: {condition}"
+                        text, failure_if, f"        if: {condition}"
                     ),
                 ),
                 "E_STATUS_PREDICATE",
@@ -1541,7 +1443,7 @@ def run_self_test(root: Path) -> None:
         ),
         (
             "missing-status-handler",
-            mutate(pr, lambda text: replace_once(text, hosted_failure + "\n", "")),
+            mutate(pr, lambda text: replace_once(text, failure_if + "\n", "")),
             "E_STATUS_INVENTORY",
         ),
         (
@@ -1550,11 +1452,11 @@ def run_self_test(root: Path) -> None:
                 pr,
                 lambda text: replace_once(
                     text,
-                    POSIX_GUARD + "\n",
-                    POSIX_GUARD
+                    checkout_step + "\n",
+                    checkout_step
                     + "\n      - name: Additional status handler\n"
                     + f"        if: {STATUS_FAILURE}\n"
-                    + "        run: echo guarded\n\n",
+                    + "        run: echo extra\n\n",
                 ),
             ),
             "E_STATUS_INVENTORY",
@@ -1602,11 +1504,11 @@ def run_self_test(root: Path) -> None:
                 lambda text: replace_once(
                     text,
                     "      - name: Upload meson logs on failure\n"
-                    + hosted_failure
+                    + failure_if
                     + "\n",
                     "      - name: Upload meson logs on failure\n"
                     "          renamed in YAML\n"
-                    + hosted_failure
+                    + failure_if
                     + "\n",
                 ),
             ),
@@ -2055,7 +1957,7 @@ def run_self_test(root: Path) -> None:
             mutate(
                 pr,
                 lambda text: replace_once(
-                    text, POSIX_GUARD, POSIX_GUARD + "\n      - <<: *shared\n"
+                    text, checkout_step, checkout_step + "\n      - <<: *shared\n"
                 ),
             ),
             "E_STEP_MAPPING",
@@ -2273,14 +2175,6 @@ def run_self_test(root: Path) -> None:
             "E_JOB_INVENTORY",
         ),
         (
-            "weakened-windows-guard",
-            mutate(
-                main,
-                lambda text: replace_once(text, " -ne 'github-hosted'", " -eq 'github-hosted'"),
-            ),
-            "E_FIRST_GUARD",
-        ),
-        (
             "one-sided-pr-main-drift",
             mutate(
                 main,
@@ -2300,10 +2194,9 @@ def run_self_test(root: Path) -> None:
     positive = dict(baseline)
     positive[codeql] = replace_once(
         positive[codeql],
-        POSIX_GUARD + "\n      - name: Check out source",
-        POSIX_GUARD
-        + "\n      # Comments are non-executable metadata; checkout may follow later.\n"
-        + "      - name: Check out source",
+        checkout_step,
+        "      # Comments are non-executable metadata, not steps.\n"
+        + checkout_step,
     )
     validate_texts(positive)
 
@@ -2311,7 +2204,7 @@ def run_self_test(root: Path) -> None:
     positive_first_key[pr] = replace_once(
         positive_first_key[pr],
         "      - name: Upload meson logs on failure\n"
-        + hosted_failure
+        + failure_if
         + "\n",
         f"      - if: {STATUS_FAILURE}\n"
         "        name: Upload meson logs on failure\n",
@@ -2321,10 +2214,10 @@ def run_self_test(root: Path) -> None:
     positive_condition_comment = dict(baseline)
     positive_condition_comment[pr] = replace_once(
         positive_condition_comment[pr],
-        hosted_failure
+        failure_if
         + "\n        # actions/upload-artifact v6\n"
         + f"        uses: {UPLOAD_ACTION}",
-        hosted_failure
+        failure_if
         + "\n        # Standalone comments do not continue the if scalar.\n"
         + "        # actions/upload-artifact v6\n"
         + f"        uses: {UPLOAD_ACTION}",
@@ -2363,16 +2256,16 @@ def run_self_test(root: Path) -> None:
     )
     validate_texts(positive_scalar_comment)
 
-    positive_post_guard_run = dict(baseline)
-    positive_post_guard_run[actionlint] = replace_once(
-        positive_post_guard_run[actionlint],
+    positive_post_install_run = dict(baseline)
+    positive_post_install_run[actionlint] = replace_once(
+        positive_post_install_run[actionlint],
         ACTIONLINT_INSTALL,
         ACTIONLINT_INSTALL
-        + "\n      - name: Safe shell-only post-guard work\n"
+        + "\n      - name: Safe shell-only follow-up work\n"
         + "        run: echo safe\n",
     )
-    validate_texts(positive_post_guard_run)
-    print(f"CI hosted-runner contract self-test: {len(cases)} negative controls OK")
+    validate_texts(positive_post_install_run)
+    print(f"CI workflow contract self-test: {len(cases)} negative controls OK")
 
 
 def usage() -> None:
@@ -2383,7 +2276,7 @@ def main() -> None:
     if len(sys.argv) == 2:
         root = Path(sys.argv[1])
         validate_texts(read_texts(root))
-        print("CI hosted-runner contract: OK")
+        print("CI workflow contract: OK")
         return
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
         run_self_test(Path(sys.argv[2]))

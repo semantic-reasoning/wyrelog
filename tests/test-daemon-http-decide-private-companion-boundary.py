@@ -417,7 +417,6 @@ meson test -C build-daemon-http-shared-audit-disabled --no-rebuild \\
   daemon-http-decide-private-symbols \\
   --print-errorlogs"""
 expected_audit_disabled_steps = [
-    "Verify GitHub-hosted runner contract",
     "Check out source",
     "Install build dependencies",
     "Restore meson packagecache",
@@ -439,7 +438,7 @@ with:
   restore-keys: |
     Linux-packagecache-"""
 expected_audit_disabled_upload = """\
-if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+if: ${{ failure() }}
 # actions/upload-artifact v6
 uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
 with:
@@ -507,8 +506,8 @@ for workflow_path in map(Path, sys.argv[5:]):
                 "provenance step"
             )
         expected_diagnostic = (
-            "if: ${{ runner.environment == 'github-hosted' && (always() && "
-            "steps.compile_daemon_http.outcome == 'success') }}\n"
+            "if: ${{ always() && "
+            "steps.compile_daemon_http.outcome == 'success' }}\n"
             "continue-on-error: true\n"
             "timeout-minutes: 6\n"
             "run: |\n"

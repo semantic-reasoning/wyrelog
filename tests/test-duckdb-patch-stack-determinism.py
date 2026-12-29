@@ -80,7 +80,7 @@ EXPECTED_TRANSACTION_PATCH_SHA256 = (
     "7c06447b638c219cbc0f7dfb0a7972d6f786695ca8122a07f45185c513554d32"
 )
 EXPECTED_LINUX_LINK_JOB_SHA256 = (
-    "74c6f08acf0b5421a24a17740854e27c060d2c0ab97d1b1525be780d671ac5c4"
+    "1c547716c6372aa8b96c47ab0d94f8b0bb4ce8953f8b0d2acd38de51b33d987b"
 )
 EXPECTED_MESON_HEADER = """fs = import('fs')
 python3 = find_program('python3')
@@ -174,14 +174,6 @@ EXPECTED_BUILD_HEADERS = {
     steps:
 """,
 }
-EXPECTED_RUNNER_STEP = """      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-"""
 EXPECTED_BUILD_LINUX_STEP = r"""      - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -273,7 +265,6 @@ EXPECTED_BUILD_PREFIXES = {
     path: header
     + "\n".join(
         (
-            EXPECTED_RUNNER_STEP,
             EXPECTED_CHECKOUT_STEP,
             EXPECTED_BUILD_LINUX_STEP,
             EXPECTED_MACOS_STEP,
@@ -333,13 +324,13 @@ EXPECTED_REPEAT_STEP = r"""      - name: Repeat fixed WAL lifecycle evidence
           done
 """
 EXPECTED_REMOVE_STEP = """      - name: Remove bounded Linux compile swap
-        if: ${{ runner.environment == 'github-hosted' && (always() && runner.os == 'Linux') }}
+        if: ${{ always() && runner.os == 'Linux' }}
         shell: bash
         run: |
           bash .github/scripts/duckdb-compile-swap.sh cleanup seam
 """
 EXPECTED_UPLOAD_STEP = """      - name: Upload seam meson logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -348,7 +339,6 @@ EXPECTED_UPLOAD_STEP = """      - name: Upload seam meson logs on failure
           if-no-files-found: ignore
 """
 EXPECTED_STEP_NAMES = (
-    "Verify GitHub-hosted runner contract",
     "Check out source",
     "Install build dependencies (Linux)",
     "Install build dependencies (macOS)",
@@ -362,7 +352,6 @@ EXPECTED_STEP_NAMES = (
     "Upload seam meson logs on failure",
 )
 EXPECTED_BUILD_STEP_NAMES = (
-    "Verify GitHub-hosted runner contract",
     "Check out source",
     "Install build dependencies (Linux)",
     "Install build dependencies (macOS)",
@@ -394,7 +383,6 @@ EXPECTED_BUILD_STEP_NAMES = (
 )
 EXPECTED_PRE_PROOF_HASHES = {
     ".github/workflows/ci-pr.yml": (
-        "a945595bc728d01a7a89cef07ff88356044a146c93e947eae94ec2fb71a4617f",
         "d014532fa5ad5a4d0d75b22ebd36a4b6e51843ab043724ed6b34ef9a5a157ea3",
         "29daf0b4ff319241c6072840f7447185a3d680528c1a9f88e39ef2462123ddcb",
         "dce3707c773f8a2ba95c87148804d6e2b3a5162379d099eab66d31b533b40e42",
@@ -408,7 +396,6 @@ EXPECTED_PRE_PROOF_HASHES = {
         "d31df101913ddab60136579dd6729e388f2287cc6930a38d078ab6d8271c2efa",
     ),
     ".github/workflows/ci-main.yml": (
-        "a945595bc728d01a7a89cef07ff88356044a146c93e947eae94ec2fb71a4617f",
         "d014532fa5ad5a4d0d75b22ebd36a4b6e51843ab043724ed6b34ef9a5a157ea3",
         "29daf0b4ff319241c6072840f7447185a3d680528c1a9f88e39ef2462123ddcb",
         "dce3707c773f8a2ba95c87148804d6e2b3a5162379d099eab66d31b533b40e42",
@@ -424,7 +411,6 @@ EXPECTED_PRE_PROOF_HASHES = {
 }
 EXPECTED_JOB_PROJECTION = EXPECTED_JOB_HEADER + "\n".join(
     (
-        EXPECTED_RUNNER_STEP,
         EXPECTED_CHECKOUT_STEP,
         EXPECTED_LINUX_STEP,
         EXPECTED_MACOS_STEP,

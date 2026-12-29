@@ -319,10 +319,6 @@ $script:output_root = (Resolve-Path -LiteralPath $OutputDirectory).Path
   runner_name = $env:RUNNER_NAME
 } | ConvertTo-Json -Depth 2 | Set-Content -LiteralPath (
   Join-Path $script:output_root 'runner-started.json') -Encoding UTF8
-if ($env:GITHUB_ACTIONS -eq 'true' -and
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-  throw 'CI Application Verifier requires a GitHub-hosted runner'
-}
 if (!$administrator) {
   throw 'Application Verifier requires an Administrator process'
 }

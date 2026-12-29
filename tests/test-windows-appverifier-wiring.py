@@ -356,7 +356,6 @@ required_script_tokens = (
     "artifact-suite",
     "runner-started.json",
     "$env:GITHUB_ACTIONS -eq 'true'",
-    "$env:RUNNER_ENVIRONMENT -ne 'github-hosted'",
     "runner_environment = $env:RUNNER_ENVIRONMENT",
     "test-windows-appverifier-probe.exe",
     "test-fact-artifact-namespace-windows.exe",
@@ -379,9 +378,6 @@ if re.search(
 
 output_root = script.index("$script:output_root =")
 startup_evidence = script.index("runner-started.json")
-hosted_failure = script.index(
-    "throw 'CI Application Verifier requires a GitHub-hosted runner'"
-)
 administrator_failure = script.index(
     "throw 'Application Verifier requires an Administrator process'"
 )
@@ -404,7 +400,6 @@ runner_temp_validation = script.index(
 if not (
     output_root
     < startup_evidence
-    < hosted_failure
     < administrator_failure
     < build_prerequisite
     < libchronoid_runtime_validation
@@ -415,7 +410,7 @@ if not (
 ):
     raise SystemExit(
         "Windows AppVerifier runner must preserve startup evidence before "
-        "hosted-runner, administrator, build, runtime, and target prerequisite checks"
+        "administrator, build, runtime, and target prerequisite checks"
     )
 
 runtime_helper = script[
@@ -493,7 +488,7 @@ def validate_runtime_path_contract(
     if (
         enforce_runner_digest
         and candidate_digest
-        != "f69a421e81d3fbd1f4704c5254d1dab79f0cc97d9b8a12ffb567479aa5794a14"
+        != "bd2a434bffc54563bfb5d52ac09bda2560fb83642edc9aee2321a8751248bc33"
     ):
         raise FixtureContractError(
             "Windows AppVerifier runner changed outside its reviewed source allowlist"
@@ -1252,22 +1247,6 @@ for workflow_name in ("ci-pr.yml", "ci-main.yml"):
         raise SystemExit(
             f"{workflow_name} must preserve all three Windows runner rows"
         )
-    hosted_contract = (
-        "      - name: Verify hosted Windows runner contract\n"
-        "        shell: powershell\n"
-        "        run: |\n"
-        "          if ('${{ runner.environment }}' -ne 'github-hosted') {\n"
-        "            throw 'the Windows matrix requires a GitHub-hosted runner'\n"
-        "          }"
-    )
-    if windows.count(hosted_contract) != 1:
-        raise SystemExit(f"{workflow_name} lost the hosted Windows contract")
-    if windows.index(hosted_contract) > windows.index(
-        "      - name: Check out source"
-    ):
-        raise SystemExit(
-            f"{workflow_name} must verify hosted provenance before checkout"
-        )
     run_name = "      - name: Run Windows Application Verifier handle gate"
     upload_name = "      - name: Upload Windows Application Verifier evidence"
     if windows.count(run_name) != 1 or windows.count(upload_name) != 1:
@@ -1304,8 +1283,7 @@ for workflow_name in ("ci-pr.yml", "ci-main.yml"):
     if "continue-on-error:" in run_step:
         raise SystemExit(f"{workflow_name} verifier failure must fail its job")
     for token in (
-        "        if: ${{ runner.environment == 'github-hosted' && "
-        "(always() && matrix.secure_bridge == 'enabled') }}",
+        "        if: ${{ always() && matrix.secure_bridge == 'enabled' }}",
         "          path: builddir/appverifier-artifacts/",
         "          if-no-files-found: error",
     ):

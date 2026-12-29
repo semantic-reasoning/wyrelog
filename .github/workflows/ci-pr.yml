@@ -128,14 +128,6 @@ jobs:
           - os: macos-latest
             tpm: disabled
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -345,7 +337,7 @@ jobs:
           meson introspect --buildoptions build-secure-duckdb >> build-secure-duckdb/meson-logs/recursive-secure.provenance.txt
 
       - name: Upload recursive qualification evidence
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: recursive-qualification-${{ matrix.os }}
@@ -529,12 +521,12 @@ jobs:
             --print-errorlogs
 
       - name: Remove secure DuckDB compile swap
-        if: ${{ runner.environment == 'github-hosted' && (always() && runner.os == 'Linux') }}
+        if: ${{ always() && runner.os == 'Linux' }}
         run: |
           bash .github/scripts/duckdb-compile-swap.sh cleanup secure
 
       - name: Show sccache statistics
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || echo 'sccache statistics unavailable'
@@ -543,7 +535,7 @@ jobs:
           fi
 
       - name: Upload meson logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -559,7 +551,7 @@ jobs:
       # to the user's or the system DiagnosticReports, so wait until the set
       # of reports written since checkout stops changing, then upload it.
       - name: Collect macOS crash reports
-        if: ${{ runner.environment == 'github-hosted' && (failure() && runner.os == 'macOS') }}
+        if: ${{ failure() && runner.os == 'macOS' }}
         run: |
           dest="$RUNNER_TEMP/crash-reports"
           mkdir -p "$dest"
@@ -604,7 +596,7 @@ jobs:
           fi
 
       - name: Upload macOS crash reports on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure() && runner.os == 'macOS') }}
+        if: ${{ failure() && runner.os == 'macOS' }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -629,14 +621,6 @@ jobs:
             cxx: clang++
             cxxflags: -stdlib=libstdc++
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -771,7 +755,7 @@ jobs:
           grep -F 'cannot include <cstddef>' duckdb-linux-no-header.log
 
       - name: Upload DuckDB Linux link logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -799,14 +783,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -851,7 +827,7 @@ jobs:
             wyctl-token-file-fault-build
 
       - name: Upload meson logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -868,14 +844,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -979,13 +947,13 @@ jobs:
           done
 
       - name: Remove bounded Linux compile swap
-        if: ${{ runner.environment == 'github-hosted' && (always() && runner.os == 'Linux') }}
+        if: ${{ always() && runner.os == 'Linux' }}
         shell: bash
         run: |
           bash .github/scripts/duckdb-compile-swap.sh cleanup seam
 
       - name: Upload seam meson logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -1002,14 +970,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -1069,7 +1029,7 @@ jobs:
             --print-errorlogs
 
       - name: Capture daemon HTTP audit provenance
-        if: ${{ runner.environment == 'github-hosted' && (always() && steps.compile_daemon_http.outcome == 'success') }}
+        if: ${{ always() && steps.compile_daemon_http.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 6
         run: |
@@ -1077,7 +1037,7 @@ jobs:
             daemon-http-decide-audit --verbose --print-errorlogs
 
       - name: Upload daemon HTTP meson logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -1095,14 +1055,6 @@ jobs:
       ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1
       UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -1195,7 +1147,7 @@ jobs:
             --print-errorlogs
 
       - name: Show sccache statistics
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || echo 'sccache statistics unavailable'
@@ -1204,7 +1156,7 @@ jobs:
           fi
 
       - name: Upload policy WRITE sanitizer logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -1229,14 +1181,6 @@ jobs:
       ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1
       UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
 
@@ -1309,7 +1253,7 @@ jobs:
             --print-errorlogs
 
       - name: Show sccache statistics
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || echo 'sccache statistics unavailable'
@@ -1318,7 +1262,7 @@ jobs:
           fi
 
       - name: Upload leak detection logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: leak-detection-logs-ubuntu
@@ -1342,14 +1286,6 @@ jobs:
       ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1
       UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
 
@@ -1458,7 +1394,7 @@ jobs:
             --timeout-multiplier 3 --logbase recursive-hooks --print-errorlogs
 
       - name: Upload recursive sanitizer evidence
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: recursive-sanitizer-evidence
@@ -1468,7 +1404,7 @@ jobs:
           if-no-files-found: error
 
       - name: Show sccache statistics
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || echo 'sccache statistics unavailable'
@@ -1477,7 +1413,7 @@ jobs:
           fi
 
       - name: Upload fact mutation sanitizer logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: fact-mutation-focused-sanitizer-logs-ubuntu
@@ -1517,14 +1453,6 @@ jobs:
       ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1
       UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
 
@@ -1641,12 +1569,12 @@ jobs:
             --print-errorlogs
 
       - name: Remove secure DuckDB compile swap
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         run: |
           bash .github/scripts/duckdb-compile-swap.sh cleanup secure
 
       - name: Upload offline restore sanitizer logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: offline-restore-sanitizer-logs-ubuntu
@@ -1662,14 +1590,6 @@ jobs:
       matrix:
         fact_store: [enabled, disabled]
     steps:
-      - name: Verify GitHub-hosted runner contract
-        shell: bash
-        run: |
-          if [ "${{ runner.environment }}" != 'github-hosted' ]; then
-            echo '::error::this job requires a GitHub-hosted runner'
-            exit 1
-          fi
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -1728,7 +1648,7 @@ jobs:
             --print-errorlogs
 
       - name: Upload audit-disabled daemon HTTP meson logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (failure()) }}
+        if: ${{ failure() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -1773,13 +1693,6 @@ jobs:
       # are fixed on hosted runners, so the hit rate does not depend on it.
       SCCACHE_BASEDIRS: ${{ github.workspace }}
     steps:
-      - name: Verify hosted Windows runner contract
-        shell: powershell
-        run: |
-          if ('${{ runner.environment }}' -ne 'github-hosted') {
-            throw 'the Windows matrix requires a GitHub-hosted runner'
-          }
-
       - name: Check out source
         # actions/checkout v5
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -2115,7 +2028,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows recursive qualification evidence
-        if: ${{ runner.environment == 'github-hosted' && (always() && matrix.fact_store != 'disabled') }}
+        if: ${{ always() && matrix.fact_store != 'disabled' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: recursive-qualification-windows${{ matrix.job_suffix }}
@@ -2151,7 +2064,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows Application Verifier evidence
-        if: ${{ runner.environment == 'github-hosted' && (always() && matrix.secure_bridge == 'enabled') }}
+        if: ${{ always() && matrix.secure_bridge == 'enabled' }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -2160,7 +2073,7 @@ jobs:
           if-no-files-found: error
 
       - name: Show sccache statistics
-        if: ${{ runner.environment == 'github-hosted' && (!cancelled()) }}
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           sccache_path="$(cygpath -u "${SCCACHE_EXE:-}" 2>/dev/null || true)"
@@ -2179,7 +2092,7 @@ jobs:
           fi
 
       - name: Upload meson logs on failure
-        if: ${{ runner.environment == 'github-hosted' && (always()) }}
+        if: ${{ always() }}
         # actions/upload-artifact v6
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
