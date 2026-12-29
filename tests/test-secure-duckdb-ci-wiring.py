@@ -251,6 +251,18 @@ offline_suites = (
     "fact-offline-restore-graph-import",
     # The orphan rollback cases, graph and tenant, that #1633 leaked in.
     "fact-offline-restore-graph-rollback",
+    # The whole graph restores run with -p, and the catch-all with the
+    # families split out of it (#1649).
+    "fact-offline-restore-graph-schema-transition",
+    "fact-offline-restore-graph-reserved-abort",
+    "fact-offline-restore-replacement-evidence-carry",
+    "fact-offline-backup-source",
+    "fact-offline-restore-tenant-replacement-select",
+    "fact-offline-restore-tenant-commit-v5-dispatch",
+    "fact-offline-restore-session",
+    "fact-offline-restore-record",
+    "fact-offline-restore-tenant-companion-sync",
+    "fact-offline-restore-tenant-commit-sync-staged",
 )
 offline_jobs = {}
 for workflow_name in ("ci-pr.yml", "ci-main.yml"):
