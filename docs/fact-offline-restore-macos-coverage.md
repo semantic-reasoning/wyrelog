@@ -170,13 +170,14 @@ sibling's bind
 
 - **Linux.** `test_tenant_commit_v5_dispatch`, modes `full`, `mixed`,
   `restart`, `sync-fsync`, `foreign-terminal`, `missing-rollback`,
-  `inode-swap`; suite main. A run at revision minus one gives BUSY. `mixed`
-  stage-syncs alpha only before the run. `sync-fsync` injects
-  `EXECUTE_SYNC_STAGED_FSYNC` into the dispatcher; `restart` loses a commit
-  response (`WYRELOG_E_IO`) and reopens. After OK: TENANT_BOUND,
-  `policy_generation_published` false, every graph PUBLISHED_DURABLE. At
-  terminal a foreign file gives POLICY and a parked rollback or a replaced
-  main is refused, both through the dispatcher. A rerun keeps the revision.
+  `inode-swap`; suite fact-offline-restore-tenant-commit-v5-dispatch. A run
+  at revision minus one gives BUSY. `mixed` stage-syncs alpha only before
+  the run. `sync-fsync` injects `EXECUTE_SYNC_STAGED_FSYNC` into the
+  dispatcher; `restart` loses a commit response (`WYRELOG_E_IO`) and
+  reopens. After OK: TENANT_BOUND, `policy_generation_published` false,
+  every graph PUBLISHED_DURABLE. At terminal a foreign file gives POLICY and
+  a parked rollback or a replaced main is refused, both through the
+  dispatcher. A rerun keeps the revision.
 - **macOS.** `test_tenant_commit_v5_dispatch_macos`,
   `macos/tenant/v5/dispatch/*`
   (`fact-offline-restore-macos-tenant-v5-dispatch`);
@@ -365,11 +366,11 @@ path: restore-unseal-recovery/tenant-published-sealed-open
 - **Linux.** `test_tenant_commit_v5_dispatch_restart_step`, 21 modes with
   seams: `sync-complete` and `{begin,effect,cas,complete}` for each of the
   `retain`, `rollback`, `retain-dir`, `publish` and `publish-dir` steps;
-  suite main. Drives `resume_one` to the step, makes the dispatcher fail
-  inside it (checkpoint IO, a lost first commit response, or a lost
-  COMPLETE response), asserts IO with no graphs, reopens the store, and
-  asserts the dispatcher finishes: OK, TENANT_BOUND, both graphs
-  PUBLISHED_DURABLE.
+  suite fact-offline-restore-tenant-commit-v5-dispatch. Drives `resume_one`
+  to the step, makes the dispatcher fail inside it (checkpoint IO, a lost
+  first commit response, or a lost COMPLETE response), asserts IO with no
+  graphs, reopens the store, and asserts the dispatcher finishes: OK,
+  TENANT_BOUND, both graphs PUBLISHED_DURABLE.
 - **macOS.** `test_tenant_commit_v5_dispatch_macos` modes `restart` (lost
   first begin at the stage sync, reopen, resume) and `unknown` (publish
   begun, no reopen); `test_tenant_resume_one_macos`;
@@ -416,7 +417,8 @@ step followed by a store reopen and a dispatcher resume
 
 - **Linux.** `test_tenant_commit_sync_staged_first`, modes `fresh`,
   `pending`, `sibling-unknown`, `begin-response`, `complete-response`,
-  `sibling-schema`, `sibling-foreign`; suite main. From revision 8, alpha's
+  `sibling-schema`, `sibling-foreign`; suite
+  fact-offline-restore-tenant-commit-sync-staged. From revision 8, alpha's
   sync reaches revision 10 (READY, RETAIN next, COMPLETED). `pending`
   checks the store BEGIN as APPLIED with one effect call. With alpha
   UNKNOWN, zeta gives POLICY. Lost begin or complete responses give IO, then
@@ -445,7 +447,10 @@ APPLIED check of pending
 
 ## Rows 9a-9i: test_tenant_commit_sync_staged_both
 
-One function registered under nine prefixes, all in suite main.
+One function registered under nine prefixes: 9a in suite
+fact-offline-restore-tenant-commit-sync-staged, 9h in
+fact-offline-restore-tenant-companion-sync, 9i in
+fact-offline-restore-tenant-replacement-select, the rest in suite main.
 
 ### 9a: tenant-commit-sync-staged/both
 

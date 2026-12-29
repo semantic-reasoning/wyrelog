@@ -370,11 +370,11 @@ jobs:
 
       # Offline restore exists only in secure-bridge builds, so this is the
       # one place CI can see it.  Its artifact-observation race (#1348) went
-      # unnoticed because no job ran it.  fact-offline-backup-source runs for
-      # several minutes against a 900 s budget; the multiplier keeps a slow
-      # runner from turning that into a timeout.  The registration guard
-      # compares the binary's case list with a committed manifest on both
-      # runners, so a case lost on macOS fails here (#1391).
+      # unnoticed because no job ran it.  fact-offline-backup-source and the
+      # families split out of it (#1649) run for up to several minutes; the
+      # multiplier keeps a slow runner from turning that into a timeout.  The
+      # registration guard compares the binary's case list with a committed
+      # manifest on both runners, so a case lost on macOS fails here (#1391).
       - name: Test offline backup and restore with secure DuckDB
         run: |
           meson compile -C build-secure-duckdb -j 3 \
@@ -386,6 +386,12 @@ jobs:
           meson test -C build-secure-duckdb --no-rebuild \
             fact-offline-backup-source-registrations \
             fact-offline-backup-source \
+            fact-offline-restore-tenant-replacement-select \
+            fact-offline-restore-tenant-commit-v5-dispatch \
+            fact-offline-restore-session \
+            fact-offline-restore-record \
+            fact-offline-restore-tenant-companion-sync \
+            fact-offline-restore-tenant-commit-sync-staged \
             fact-offline-restore-tenant-old-binding \
             fact-offline-restore-tenant-bound-abort \
             fact-offline-restore-unseal-recovery \
@@ -1435,15 +1441,17 @@ jobs:
   # inside its timeout. Uninstrumented code still allocates through the
   # sanitizer's malloc, so leak detection still covers it.
   #
-  # The catch-all fact-offline-backup-source suite is left out: about a
-  # thousand cases took 84 minutes under ASan locally. The macOS suites are
-  # left out because they skip on Linux.
+  # The catch-all fact-offline-backup-source suite runs here too, its six
+  # slowest families split out of it so that no suite holds the job up
+  # (#1649). The macOS suites are left out because they skip on Linux.
   offline-restore-sanitizer:
     name: offline-restore-sanitizer-ubuntu
     runs-on: ubuntu-latest
     # The secure DuckDB source build took 826 s uninstrumented on
-    # ubuntu-latest; the suites below took about 7.5 minutes there
-    # uninstrumented and four to five times that under ASan locally.
+    # ubuntu-latest. Before #1649 the suites below took 360 s there under
+    # ASan; with the catch-all and its split families they took 2370 s
+    # locally, where the suites already here took 2.3 to 2.5 times as long
+    # as on ubuntu-latest, so about 1000 s there.
     timeout-minutes: 75
     env:
       # detect_leaks is deliberately left at its default (on). #1059 forbids
@@ -1563,6 +1571,16 @@ jobs:
             fact-offline-restore-graph-coordinator \
             fact-offline-restore-graph-import \
             fact-offline-restore-graph-rollback \
+            fact-offline-restore-graph-schema-transition \
+            fact-offline-restore-graph-reserved-abort \
+            fact-offline-restore-replacement-evidence-carry \
+            fact-offline-backup-source \
+            fact-offline-restore-tenant-replacement-select \
+            fact-offline-restore-tenant-commit-v5-dispatch \
+            fact-offline-restore-session \
+            fact-offline-restore-record \
+            fact-offline-restore-tenant-companion-sync \
+            fact-offline-restore-tenant-commit-sync-staged \
             --num-processes 2 \
             --timeout-multiplier 5 \
             --print-errorlogs

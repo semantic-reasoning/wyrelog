@@ -555,14 +555,75 @@ if get_option('enable_fact_store').allowed() and \
             '-x', '/fact-offline-backup-source/daemon-tenant-force-tenant-restore',
             '-x', '/fact-offline-backup-source/force-recovery',
             '-x', '/fact-offline-backup-source/macos/tenant',
-            '-x', '/fact-offline-backup-source/remount'],
+            '-x', '/fact-offline-backup-source/remount',
+            # Run apart, by the suites below and fact-offline-restore-graph-
+            # rollback.  The trailing slash keeps a sibling such as
+            # session-invalid-constructor here: -x matches any path that
+            # starts with its argument, -r only whole path components.
+            '-x', '/fact-offline-backup-source/rollback/',
+            '-x', '/fact-offline-backup-source/session/',
+            '-x', '/fact-offline-backup-source/record/',
+            '-x', '/fact-offline-backup-source/tenant-replacement-select/',
+            '-x', '/fact-offline-backup-source/tenant-commit-v5-dispatch/',
+            '-x', '/fact-offline-backup-source/tenant-companion-sync/',
+            '-x', '/fact-offline-backup-source/tenant-commit-sync-staged/'],
     protocol : 'tap',
     # DuckDB 2.0 made this binary 1.19 times slower (#1449): 934.0 to 1107.7
     # seconds in the secure-bridge suite at one wyrelog commit on one Linux
     # host.  ubuntu-latest took 718 seconds on 1.5.5, which that factor puts
     # at 855 against the former 900-second deadline.  #1303 U6-12 runs
     # tenant-commit-resume-v5 here on macOS too, about 14 seconds more.
+    # #1649 moved its six slowest families into the suites below, and left
+    # rollback to fact-offline-restore-graph-rollback, so that the
+    # offline-restore-sanitizer job can run all of it under ASan: what is
+    # left took 354 seconds alone uninstrumented on one Linux host, where
+    # the whole suite took 943, and 1330 under ASan beside the job's other
+    # suites.  The timeout stays: macOS runs its macos/commit-* cases here.
     timeout : 1200,
+  )
+  # The families split out of fact-offline-backup-source (#1649), one -r
+  # each: GLib prints a TAP plan per -r, and meson rejects a second plan.
+  # On one Linux host, seconds uninstrumented with the seven run together,
+  # then under ASan inside the offline-restore-sanitizer suite list:
+  # tenant-replacement-select 257 and 655, tenant-commit-v5-dispatch 149
+  # and 347, session 68 and 210, record 70 and 195, tenant-companion-sync
+  # 76 and 159, tenant-commit-sync-staged 53 and 134.  Each timeout is over
+  # twice the uninstrumented time.  macOS is unmeasured.
+  test('fact-offline-restore-tenant-replacement-select',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/tenant-replacement-select'],
+    protocol : 'tap',
+    timeout : 600,
+  )
+  test('fact-offline-restore-tenant-commit-v5-dispatch',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/tenant-commit-v5-dispatch'],
+    protocol : 'tap',
+    timeout : 360,
+  )
+  test('fact-offline-restore-session',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/session'],
+    protocol : 'tap',
+    timeout : 240,
+  )
+  test('fact-offline-restore-record',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/record'],
+    protocol : 'tap',
+    timeout : 240,
+  )
+  test('fact-offline-restore-tenant-companion-sync',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/tenant-companion-sync'],
+    protocol : 'tap',
+    timeout : 240,
+  )
+  test('fact-offline-restore-tenant-commit-sync-staged',
+    test_offline_backup_source,
+    args : ['--tap', '-r', '/fact-offline-backup-source/tenant-commit-sync-staged'],
+    protocol : 'tap',
+    timeout : 180,
   )
   # The macOS remount cases (#1303), on APFS disk images that
   # tests/darwin-remount-run.sh remounts under a new st_dev, one process per
