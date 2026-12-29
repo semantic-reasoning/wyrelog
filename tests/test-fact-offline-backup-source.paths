@@ -1003,3 +1003,4 @@
 /fact-offline-backup-source/windows/rollback-staged
 /fact-offline-backup-source/windows/rollback-unbound
 /fact-offline-backup-source/windows/rollback-unbound-callback-identity
+/fact-offline-backup-source/wyctl-spawn-environment

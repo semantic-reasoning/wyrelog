@@ -148,6 +148,54 @@ test_recover_unbound_callback_windows_identity (void)
 }
 #endif
 
+/* The environment a spawned wyctl runs with: a fixed one, plus this
+ * process's sanitizer options, so that a sanitizer report halts wyctl as it
+ * halts the test (#1650).  meson test sets halting values when they are
+ * unset; a wyctl built without sanitizers ignores them. */
+static gchar **
+wyctl_spawn_environ_from (const gchar *const *parent)
+{
+  static const gchar *const inherited[] = { "ASAN_OPTIONS", "UBSAN_OPTIONS" };
+  gchar **envp = g_environ_setenv (g_new0 (gchar *, 1),
+          "WYCTL_DISABLE_GSETTINGS", "1", TRUE);
+  for (gsize i = 0; i < G_N_ELEMENTS (inherited); i++) {
+    const gchar *value = g_environ_getenv ((gchar **) parent, inherited[i]);
+    if (value != NULL)
+      envp = g_environ_setenv (envp, inherited[i], value, TRUE);
+  }
+  return envp;
+}
+
+#ifndef G_OS_WIN32
+static gchar **
+wyctl_spawn_environ (void)
+{
+  g_auto (GStrv) parent = g_get_environ ();
+  return wyctl_spawn_environ_from ((const gchar *const *) parent);
+}
+#endif
+
+static void
+test_wyctl_spawn_environment (void)
+{
+  const gchar *const sanitized[] = {
+    "HOME=/h", "ASAN_OPTIONS=a", "PATH=/p", "UBSAN_OPTIONS=b",
+    "WYCTL_DISABLE_GSETTINGS=0", NULL
+  };
+  const gchar *const sanitized_expected[] = {
+    "WYCTL_DISABLE_GSETTINGS=1", "ASAN_OPTIONS=a", "UBSAN_OPTIONS=b", NULL
+  };
+  g_auto (GStrv) from_sanitized = wyctl_spawn_environ_from (sanitized);
+  g_assert_true (g_strv_equal ((const gchar *const *) from_sanitized,
+      sanitized_expected));
+
+  const gchar *const plain[] = { "HOME=/h", NULL };
+  const gchar *const plain_expected[] = { "WYCTL_DISABLE_GSETTINGS=1", NULL };
+  g_auto (GStrv) from_plain = wyctl_spawn_environ_from (plain);
+  g_assert_true (g_strv_equal ((const gchar *const *) from_plain,
+      plain_expected));
+}
+
 /* An in-memory engine for runtime sessions.  The Windows cases use it
  * too, so it lives outside the POSIX-only session block below. */
 static wyrelog_error_t
@@ -3033,6 +3081,7 @@ typedef struct
 typedef struct
 {
   const gchar *const *argv;
+  gchar **envp;
   gchar *stdout_text;
   gchar *stderr_text;
   gint wait_status;
@@ -3063,7 +3112,7 @@ restore_cli_spawn_thread (gpointer user_data)
 {
   RestoreCliSpawn *spawn = user_data;
   spawn->spawned = g_spawn_sync (NULL, (gchar **) spawn->argv,
-          (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL }, G_SPAWN_DEFAULT,
+          spawn->envp, G_SPAWN_DEFAULT,
           NULL, NULL, &spawn->stdout_text, &spawn->stderr_text,
           &spawn->wait_status, &spawn->error);
   return NULL;
@@ -3810,6 +3859,7 @@ test_restore_daemon_http_lifecycle (void)
       "CLI, the fault proxy, the parked-request cancel, ABORTING, the "
       "wrong-digest 403");
 #else
+  g_auto (GStrv) wyctl_envp = wyctl_spawn_environ ();
   SessionFixture f = { 0 };
   session_fixture_init (&f, "daemon-http");
   for (guint i = 0; i < G_N_ELEMENTS (f.snapshots); i++)
@@ -3931,7 +3981,7 @@ test_restore_daemon_http_lifecycle (void)
   gchar *cli_stdout = NULL, *cli_stderr = NULL;
   gint cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) cli_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4076,7 +4126,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) missing_confirm_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4100,7 +4150,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) wrong_digest_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4132,7 +4182,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) begin_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4161,7 +4211,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4185,7 +4235,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) text_status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4223,7 +4273,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) prepare_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4244,7 +4294,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4271,7 +4321,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) stale_abort_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4305,7 +4355,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4337,7 +4387,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) abort_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4357,7 +4407,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4381,7 +4431,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) retry_abort_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4416,7 +4466,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) unknown_begin_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4452,7 +4502,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) unknown_status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4480,7 +4530,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) unknown_prepare_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4504,7 +4554,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) unknown_abort_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4539,7 +4589,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) refused_begin_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4567,7 +4617,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) retry_status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4598,7 +4648,7 @@ test_restore_daemon_http_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) retry_begin_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -4999,6 +5049,7 @@ test_restore_daemon_http_graph_lifecycle (void)
       "covered: the wyctl CLI, the graph-scope restore_denied 403, a "
       "second-server prepare, abort after an admission fault");
 #else
+  g_auto (GStrv) wyctl_envp = wyctl_spawn_environ ();
   SessionFixture f = { 0 };
   session_fixture_init (&f, "daemon-http");
   for (guint i = 0; i < G_N_ELEMENTS (f.snapshots); i++)
@@ -5142,7 +5193,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   gchar *cli_stdout = NULL, *cli_stderr = NULL;
   gint cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) cli_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -5215,7 +5266,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) cli_begin_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -5241,7 +5292,9 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_cond_init (&checkpoint.cond);
   wyl_fact_offline_restore_import_set_checkpoint_for_test
     (restore_prepare_checkpoint, &checkpoint);
-  RestoreCliSpawn prepare_spawn = { .argv = cli_prepare_argv };
+  RestoreCliSpawn prepare_spawn = {
+    .argv = cli_prepare_argv, .envp = wyctl_envp
+  };
   GThread *prepare_cli_thread = g_thread_new ("restore-cli-prepare",
           restore_cli_spawn_thread, &prepare_spawn);
   g_mutex_lock (&checkpoint.mutex);
@@ -5278,7 +5331,9 @@ test_restore_daemon_http_graph_lifecycle (void)
     retry_token_path, "--guard-timestamp", "123", "--guard-loc-class", "trusted",
     "--guard-risk", "29", NULL
   };
-  RestoreCliSpawn retry_spawn = { .argv = retry_prepare_argv };
+  RestoreCliSpawn retry_spawn = {
+    .argv = retry_prepare_argv, .envp = wyctl_envp
+  };
   GThread *retry_cli_thread = g_thread_new ("restore-cli-prepare-retry",
           restore_cli_spawn_thread, &retry_spawn);
   gboolean retry_queued = restore_http_waiting_writers (retry_http.server, 1,
@@ -5344,7 +5399,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) cli_status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -5379,7 +5434,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   g_assert_cmpuint (reserved_status, ==, 200);
   g_assert_nonnull (strstr (reserved_response, "\"state\":\"prepared\""));
   g_assert_true (g_spawn_sync (NULL, (gchar **) cli_status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -5404,7 +5459,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) cli_abort_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -5530,7 +5585,7 @@ test_restore_daemon_http_graph_lifecycle (void)
   cli_stderr = NULL;
   cli_wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) wrong_target_status_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL },
+      wyctl_envp,
       G_SPAWN_DEFAULT, NULL, NULL, &cli_stdout, &cli_stderr,
       &cli_wait_status, &file_error));
   g_assert_no_error (file_error);
@@ -37166,6 +37221,7 @@ test_restore_daemon_http_tenant_force_tenant_restore (gconstpointer data)
   g_assert_true (g_file_set_contents (token_path, d.token, -1, &error));
   g_assert_no_error (error);
   g_assert_cmpint (g_chmod (token_path, 0600), ==, 0);
+  g_auto (GStrv) wyctl_envp = wyctl_spawn_environ ();
   const gchar *wyctl_argv[] = {
     WYL_TEST_WYCTL_PATH, "--timeout-ms", "60000", "--daemon-url",
     d.base_url, "graph", "reconcile", "--tenant", "tenant-a", "--graph",
@@ -37176,7 +37232,7 @@ test_restore_daemon_http_tenant_force_tenant_restore (gconstpointer data)
   g_autofree gchar *wyctl_err = NULL;
   gint wait_status = 0;
   g_assert_true (g_spawn_sync (NULL, (gchar **) wyctl_argv,
-      (gchar *[]) { "WYCTL_DISABLE_GSETTINGS=1", NULL }, G_SPAWN_DEFAULT,
+      wyctl_envp, G_SPAWN_DEFAULT,
       NULL, NULL, &wyctl_out, &wyctl_err, &wait_status, &error));
   g_assert_no_error (error);
   if (!g_spawn_check_wait_status (wait_status, &error))
@@ -39248,6 +39304,8 @@ main (int argc, char **argv)
       test_restore_validation_session_invalid_constructor);
   g_test_add_func ("/fact-offline-backup-source/session-windows-fail-closed",
       test_restore_validation_session_windows_fail_closed);
+  g_test_add_func ("/fact-offline-backup-source/wyctl-spawn-environment",
+      test_wyctl_spawn_environment);
 #ifndef G_OS_WIN32
   g_test_add_data_func ("/fact-offline-backup-source/tenant-external-import/straight",
       "straight", test_tenant_external_import);

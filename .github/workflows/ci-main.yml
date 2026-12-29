@@ -1459,10 +1459,9 @@ jobs:
             wyctl
 
       # The half that keeps this job honest (#1059). wyctl is listed because
-      # the daemon suites spawn it. The tests spawn it with a fixed
-      # environment, so it runs with the sanitizer defaults: a leak fails the
-      # case through its exit status, but a UBSan report only reaches the
-      # captured stderr.
+      # the daemon suites spawn it. The tests pass it this job's ASAN_OPTIONS
+      # and UBSAN_OPTIONS beside its otherwise fixed environment (#1650), so a
+      # leak or a UBSan report in wyctl halts it and fails the case.
       - name: Verify leak detection is active
         run: |
           sh tools/check-leak-detection-active.sh \
