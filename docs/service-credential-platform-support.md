@@ -118,7 +118,7 @@ additionally already POSIX-shell/`sh`-driven and gated to Linux for these
 packaged suites.
 
 What actually runs on macOS (build evidence, `.github/workflows/ci-*.yml`,
-`build-posix` job, `macos-latest`):
+`build-posix` job, `macos-15`):
 
 - Builds the project from pinned-source DuckDB (`-Dduckdb_source=subproject`)
   and runs `meson test -C builddir --print-errorlogs --suite wyrelog`.
@@ -164,7 +164,7 @@ against these authoritative artifacts:
    is nested one level deeper under `enable_fault_injection`.
 2. **CI workflow definitions** — `.github/workflows/ci-main.yml` and
    `.github/workflows/ci-pr.yml`. The `build-posix` job provides the Linux
-   (`ubuntu-latest`) and macOS (`macos-latest`) runners; the Linux leg runs the
+   (`ubuntu-latest`) and macOS (`macos-15`) runners; the Linux leg runs the
    `meson test ... --suite wyrelog` packaged suite. The `build-windows` job
    provides the Windows runner and its named native gates
    (`secure-duckdb-bridge`, `secure-duckdb-recording-filesystem`,
