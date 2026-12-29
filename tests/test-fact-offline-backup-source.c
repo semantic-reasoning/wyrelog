@@ -3848,6 +3848,22 @@ session_fixture_clear (SessionFixture *f)
   fixture_clear (&f->fixture);
 }
 
+/* What session_fixture_clear frees, without its assertions, for a case that
+ * ends early in a state they do not describe. */
+static void
+session_fixture_abandon (SessionFixture *f)
+{
+  g_clear_pointer (&f->session,
+      wyl_fact_offline_restore_validation_session_free);
+  for (guint i = 0; i < 2; i++)
+    g_clear_pointer (&f->snapshots[i], wyl_fact_graph_snapshot_unref);
+  g_clear_object (&f->cancel);
+  g_clear_pointer (&f->journal_before, g_bytes_unref);
+  wyl_fact_offline_restore_journal_clear (&f->committed);
+  destination_capture_clear (&f->capture);
+  fixture_clear (&f->fixture);
+}
+
 static void
 test_restore_daemon_http_lifecycle (void)
 {
@@ -4085,6 +4101,7 @@ test_restore_daemon_http_lifecycle (void)
   g_assert_cmpuint (status, ==, 200);
   guint64 abort_revision = restore_http_revision (response);
   g_clear_pointer (&body, g_free);
+  g_clear_pointer (&response, g_free);
   body = restore_http_request_body ("", "", aborted_uuid, abort_revision,
           FALSE);
   g_assert_true (restore_http_post (session, base_url, token, "abort", body,
@@ -12792,15 +12809,7 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
                         || g_str_has_suffix (mode,
                         "promote-driver-successor-fork")) {
                       g_assert_cmpint (successor_rc, ==, WYRELOG_E_POLICY);
-                      g_clear_pointer (&f.session,
-                          wyl_fact_offline_restore_validation_session_free);
-                      for (guint i = 0; i < 2; i++)
-                        g_clear_pointer (&f.snapshots[i],
-                            wyl_fact_graph_snapshot_unref);
-                      g_clear_object (&f.cancel);
-                      g_clear_pointer (&f.journal_before, g_bytes_unref);
-                      destination_capture_clear (&f.capture);
-                      fixture_clear (&f.fixture);
+                      session_fixture_abandon (&f);
                       return;
                     }
                     g_assert_cmpint (successor_rc, ==, WYRELOG_E_OK);
@@ -12865,15 +12874,7 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
                     }
                     wyl_policy_offline_restore_record_free (historical);
                   }
-                  g_clear_pointer (&f.session,
-                      wyl_fact_offline_restore_validation_session_free);
-                  for (guint i = 0; i < 2; i++)
-                    g_clear_pointer (&f.snapshots[i],
-                        wyl_fact_graph_snapshot_unref);
-                  g_clear_object (&f.cancel);
-                  g_clear_pointer (&f.journal_before, g_bytes_unref);
-                  destination_capture_clear (&f.capture);
-                  fixture_clear (&f.fixture);
+                  session_fixture_abandon (&f);
                   return;
                 }
                 if (g_str_has_prefix (mode,
@@ -13027,15 +13028,7 @@ test_tenant_commit_sync_staged_both (gconstpointer data)
                           (f.fixture.policy), ==, valid_change ?
                         WYRELOG_E_OK : WYRELOG_E_POLICY);
                   }
-                  g_clear_pointer (&f.session,
-                      wyl_fact_offline_restore_validation_session_free);
-                  for (guint i = 0; i < 2; i++)
-                    g_clear_pointer (&f.snapshots[i],
-                        wyl_fact_graph_snapshot_unref);
-                  g_clear_object (&f.cancel);
-                  g_clear_pointer (&f.journal_before, g_bytes_unref);
-                  destination_capture_clear (&f.capture);
-                  fixture_clear (&f.fixture);
+                  session_fixture_abandon (&f);
                   return;
                 }
                 if (g_str_has_suffix (mode, "select-finalize-policy")) {
@@ -14794,6 +14787,7 @@ test_graph_populated_schema_transition_roundtrip (gconstpointer data)
     g_assert_cmpint (wyl_fact_replay_scheduler_shutdown (scheduler), ==, WYRELOG_E_OK);
     g_clear_pointer (&bundle, wyl_fact_offline_backup_bundle_free);
     remove_tree (bundle_root);
+    destination_capture_clear (&capture);
     fixture_clear (&fixture);
     return;
   }
