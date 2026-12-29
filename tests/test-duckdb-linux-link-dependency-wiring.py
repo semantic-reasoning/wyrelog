@@ -312,7 +312,6 @@ def validate_ci_job(job: str, path: str) -> None:
         "      fail-fast: false\n",
         "          - compiler: gcc\n            cc: gcc\n            cxx: g++\n            cxxflags: \"\"\n",
         "          - compiler: clang-libstdcxx\n            cc: clang\n            cxx: clang++\n            cxxflags: -stdlib=libstdc++\n",
-        "      - name: Verify GitHub-hosted runner contract\n",
         "      - name: Configure source-offbridge C-link closure\n",
         "      - name: Run DuckDB source overlay proof\n",
         "      - name: Compile Clang/libstdc++ C consumer\n",

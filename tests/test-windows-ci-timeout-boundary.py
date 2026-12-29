@@ -15,9 +15,9 @@ REQUIRED_STEPS = (
     "      - name: Build and test (clang-cl)",
     "      - name: Verify Windows CI timeout boundary",
     "      - name: Show sccache statistics",
-    "        if: ${{ runner.environment == 'github-hosted' && (!cancelled()) }}",
+    "        if: ${{ !cancelled() }}",
     "      - name: Upload meson logs on failure",
-    "        if: ${{ runner.environment == 'github-hosted' && (always()) }}",
+    "        if: ${{ always() }}",
     "          path: builddir/meson-logs/",
     "secure-duckdb-recording-filesystem",
     "--test-args=\"-p /secure-duckdb-bridge/recording-filesystem/"
