@@ -241,6 +241,16 @@ test('check-macos-skip-coverage-self-test', python3,
   timeout : 30,
 )
 
+# The suites a GLib test binary is split into must partition it (#1670):
+# a suite whose -r names no whole component selects nothing and meson
+# reports it as SKIP.  This self-test runs on every host.
+glib_test_suites_checker = files('../tools/check-glib-test-suites.py')
+test('check-glib-test-suites-self-test', python3,
+  args : [glib_test_suites_checker, '--self-test'],
+  env : python_strict_encoding_env,
+  timeout : 30,
+)
+
 feature_test_macro_platform_guard_checker = files(
   'test-feature-test-macro-platform-guard.py',
 )
