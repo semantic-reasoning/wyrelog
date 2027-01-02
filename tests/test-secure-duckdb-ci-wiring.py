@@ -2,6 +2,7 @@
 """Guard the hosted-runner build boundary for source-pinned DuckDB."""
 
 from pathlib import Path
+import re
 import sys
 
 
@@ -31,14 +32,32 @@ def logical_commands(step):
     return commands
 
 
-def job(workflow, name, next_name):
-    start = workflow.index(f"  {name}:\n")
-    end = workflow.index(f"\n  {next_name}:\n", start)
+# A job ends at the next line that is not a comment and is indented less
+# than a job's fields: the next job header, or a top-level key (#1651).
+# Ending it at a named later job instead lets a check on this job pass by
+# matching text in a job that was added in between.
+NEXT_JOB = re.compile(r"^ {0,3}[^\s#]", re.M)
+
+
+def job(workflow, name):
+    header = f"  {name}:\n"
+    starts = [
+        match.start()
+        for match in re.finditer(rf"^{re.escape(header)}", workflow, re.M)
+    ]
+    if len(starts) != 1:
+        raise SystemExit(f"workflow job {name} must occur exactly once")
+    start = starts[0]
+    following = NEXT_JOB.search(workflow, start + len(header))
+    end = len(workflow) if following is None else following.start()
     return workflow[start:end]
 
 
 def named_step(job_text, name):
-    start = job_text.index(name)
+    start = job_text.find(name)
+    if start == -1:
+        step = name.strip().removeprefix("- name: ")
+        raise SystemExit(f"workflow step {step!r} is missing from its job")
     end = job_text.find("\n      - name:", start + len(name))
     if end == -1:
         end = len(job_text)
@@ -49,9 +68,9 @@ for workflow_name in ("ci-pr.yml", "ci-main.yml"):
     workflow = (
         root / ".github" / "workflows" / workflow_name
     ).read_text(encoding="utf-8")
-    build_posix = job(workflow, "build-posix", "duckdb-linux-link-closure")
-    checkpoint_seam = job(workflow, "duckdb-checkpoint-seam", "build-windows")
-    windows_build = workflow[workflow.index("  build-windows:\n"):]
+    build_posix = job(workflow, "build-posix")
+    checkpoint_seam = job(workflow, "duckdb-checkpoint-seam")
+    windows_build = job(workflow, "build-windows")
     if "    timeout-minutes: 45\n" in build_posix:
         raise SystemExit(f"{workflow_name} POSIX build timeout was restored")
     provision_secure = named_step(build_posix, provision_secure_name)
@@ -269,11 +288,7 @@ for workflow_name in ("ci-pr.yml", "ci-main.yml"):
     workflow = (
         root / ".github" / "workflows" / workflow_name
     ).read_text(encoding="utf-8")
-    offline = job(
-        workflow,
-        "offline-restore-sanitizer",
-        "daemon-http-shared-fact-audit-disabled",
-    )
+    offline = job(workflow, "offline-restore-sanitizer")
     offline_jobs[workflow_name] = offline
     setup = active_commands(named_step(
         offline, "      - name: Configure offline restore sanitizer build"
