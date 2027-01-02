@@ -12793,13 +12793,28 @@ check_policy_permission_mutation_contract (SoupServer *server,
           expired_access_token, &status, &body);
   if (rc != 0)
     return rc;
-  if (status != 401
-      || !capture_permission_mutation_snapshot (store, "expired-target",
-      "site.policy.read", "tenant-a", "permission_state.grant",
-      "site.policy.read", "tenant-a", &expired_transition_after)
-      || !permission_mutation_snapshot_unchanged (&expired_transition_before,
-      &expired_transition_after))
-    return 2699;
+  gboolean snapshot_captured = capture_permission_mutation_snapshot (store,
+          "expired-target", "site.policy.read", "tenant-a",
+          "permission_state.grant", "site.policy.read", "tenant-a",
+          &expired_transition_after);
+  gboolean absent_and_unchanged = snapshot_captured
+      && permission_mutation_snapshot_unchanged (&expired_transition_before,
+          &expired_transition_after);
+  if (status != 401 || !snapshot_captured || !absent_and_unchanged) {
+    g_printerr ("WYRELOG_TEST_DIAG expired_transition_reject status=%u "
+        "snapshot_captured=%s absent_and_unchanged=%s body=%s\n", status,
+        snapshot_captured ? "true" : "false",
+        !snapshot_captured ? "unknown"
+        : (absent_and_unchanged ? "true" : "false"),
+        body != NULL ? body : "(null)");
+    print_permission_mutation_snapshot_difference ("expired_transition_reject",
+        0, &expired_transition_before, &expired_transition_after);
+    if (status != 401)
+      return 2699;
+    if (!snapshot_captured)
+      return 2708;
+    return 2718;
+  }
   g_clear_pointer (&body, g_free);
 
   /*
@@ -13325,10 +13340,15 @@ check_policy_permission_mutation_contract (SoupServer *server,
    * generic route, even with a syntactically valid guard tuple. */
   g_auto (ServiceResolverFixture) service_bearer = { 0 };
   if (!service_resolver_fixture_init (server, &service_bearer,
-      WYL_SERVICE_AUTH_ACTIVE, 0)
-      || !service_resolver_expect (server, &service_bearer,
-      service_bearer.token, TRUE))
-    return 2699;
+      WYL_SERVICE_AUTH_ACTIVE, 0)) {
+    g_printerr ("WYRELOG_TEST_DIAG service_bearer_setup stage=fixture_init\n");
+    return 2719;
+  }
+  if (!service_resolver_expect (server, &service_bearer,
+      service_bearer.token, TRUE)) {
+    g_printerr ("WYRELOG_TEST_DIAG service_bearer_setup stage=expect\n");
+    return 2724;
+  }
   PermissionMutationSnapshot service_transition_before;
   PermissionMutationSnapshot service_transition_after = { 0 };
   if (!capture_permission_mutation_snapshot (store, "service-target",
