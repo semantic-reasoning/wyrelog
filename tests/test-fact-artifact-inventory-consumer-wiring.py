@@ -1209,10 +1209,26 @@ def validate_meson(inputs: dict[str, str]) -> None:
     )
 
 
-def section(workflow: str, start: str, end: str | None) -> str:
-    begin = workflow.find(start)
-    finish = len(workflow) if end is None else workflow.find(end, begin + len(start))
-    require(begin >= 0 and finish > begin, "E_INVENTORY_CI_SHAPE", f"workflow section {start!r} is missing")
+# A job ends at the next line that is not a comment and is indented less
+# than a job's fields: the next job header, or a top-level key (#1651, #1675).
+# Ending it at a named later job instead lets a check on this job pass by
+# matching text in a job that was added in between.
+NEXT_JOB = re.compile(r"^ {0,3}[^\s#]", re.M)
+
+
+def job_bounds(workflow: str, name: str, code: str) -> tuple[int, int]:
+    header = f"  {name}:\n"
+    starts = [
+        match.start()
+        for match in re.finditer(rf"^{re.escape(header)}", workflow, re.M)
+    ]
+    require(len(starts) == 1, code, f"workflow job {name} must occur exactly once")
+    following = NEXT_JOB.search(workflow, starts[0] + len(header))
+    return starts[0], len(workflow) if following is None else following.start()
+
+
+def workflow_job(workflow: str, name: str) -> str:
+    begin, finish = job_bounds(workflow, name, "E_INVENTORY_CI_SHAPE")
     return workflow[begin:finish]
 
 
@@ -1617,19 +1633,15 @@ def windows_command(step: str, prefix: str, anchor: str) -> tuple[str, ...]:
 
 
 def inventory_commands(workflow: str) -> tuple[tuple[str, ...], ...]:
-    posix = section(workflow, "  build-posix:", "  duckdb-linux-link-closure:")
+    posix = workflow_job(workflow, "build-posix")
     default_step = named_step(posix, "Verify artifact inventory consumer contract")
     secure_step = named_step(posix, "Build secure DuckDB backend from pinned source")
-    sanitizer = section(
-        workflow,
-        "  policy-write-focused-sanitizer:",
-        "  daemon-http-shared-fact-audit-disabled:",
-    )
+    sanitizer = workflow_job(workflow, "policy-write-focused-sanitizer")
     sanitizer_compile_step = named_step(
         sanitizer, "Compile focused policy WRITE tests"
     )
     sanitizer_test_step = named_step(sanitizer, "Test focused policy WRITE paths")
-    windows = section(workflow, "  build-windows:", None)
+    windows = workflow_job(workflow, "build-windows")
     windows_step = named_step(windows, "Build and test (clang-cl)")
     return (
         posix_command(default_step, "meson test -C builddir --no-rebuild"),
@@ -1658,13 +1670,9 @@ def inventory_commands(workflow: str) -> tuple[tuple[str, ...], ...]:
 
 
 def active_inventory_commands(workflow: str) -> tuple[str, ...]:
-    posix = section(workflow, "  build-posix:", "  duckdb-linux-link-closure:")
-    sanitizer = section(
-        workflow,
-        "  policy-write-focused-sanitizer:",
-        "  daemon-http-shared-fact-audit-disabled:",
-    )
-    windows = section(workflow, "  build-windows:", None)
+    posix = workflow_job(workflow, "build-posix")
+    sanitizer = workflow_job(workflow, "policy-write-focused-sanitizer")
+    windows = workflow_job(workflow, "build-windows")
     secure_step = named_step(
         posix, "Build secure DuckDB backend from pinned source"
     )
@@ -1688,32 +1696,12 @@ def active_inventory_commands(workflow: str) -> tuple[str, ...]:
 
 def validate_workflow(path: str, workflow: str) -> None:
     validate_workflow_mapping_profile(workflow)
-    posix = section(workflow, "  build-posix:", "  duckdb-linux-link-closure:")
-    sanitizer = section(
-        workflow,
-        "  policy-write-focused-sanitizer:",
-        "  leak-detection:",
-    )
-    # #1059 put the leak job between the two sanitizer jobs, so the slice above
-    # would otherwise span both and its key profile would read as drift.
-    leak_sanitizer = section(
-        workflow,
-        "  leak-detection:",
-        "  fact-mutation-focused-sanitizer:",
-    )
-    fact_sanitizer = section(
-        workflow,
-        "  fact-mutation-focused-sanitizer:",
-        "  offline-restore-sanitizer:",
-    )
-    # #1641 put the offline restore job after the fact mutation job; the same
-    # reasoning as for the leak job above.
-    offline_sanitizer = section(
-        workflow,
-        "  offline-restore-sanitizer:",
-        "  daemon-http-shared-fact-audit-disabled:",
-    )
-    windows = section(workflow, "  build-windows:", None)
+    posix = workflow_job(workflow, "build-posix")
+    sanitizer = workflow_job(workflow, "policy-write-focused-sanitizer")
+    leak_sanitizer = workflow_job(workflow, "leak-detection")
+    fact_sanitizer = workflow_job(workflow, "fact-mutation-focused-sanitizer")
+    offline_sanitizer = workflow_job(workflow, "offline-restore-sanitizer")
+    windows = workflow_job(workflow, "build-windows")
     validate_job_profile(
         posix,
         "E_INVENTORY_CI_POSIX",
@@ -1914,23 +1902,17 @@ def replaced_model_function_body(
     return result
 
 
-def replace_in_workflow_section(
-    workflow: str, start: str, end: str | None, old: str, new: str
-) -> str:
-    begin = workflow.find(start)
-    finish = len(workflow) if end is None else workflow.find(end, begin + len(start))
-    require(begin >= 0 and finish > begin, "E_SELF_TEST", f"mutation section missing: {start}")
+def replace_in_workflow_section(workflow: str, job: str, old: str, new: str) -> str:
+    begin, finish = job_bounds(workflow, job, "E_SELF_TEST")
     body = workflow[begin:finish]
-    require(old in body, "E_SELF_TEST", f"mutation anchor missing in {start}: {old}")
+    require(old in body, "E_SELF_TEST", f"mutation anchor missing in {job}: {old}")
     return workflow[:begin] + body.replace(old, new) + workflow[finish:]
 
 
 def replace_in_named_step(
-    workflow: str, job_start: str, job_end: str | None, name: str, old: str, new: str
+    workflow: str, job_name: str, name: str, old: str, new: str
 ) -> str:
-    begin = workflow.find(job_start)
-    finish = len(workflow) if job_end is None else workflow.find(job_end, begin + len(job_start))
-    require(begin >= 0 and finish > begin, "E_SELF_TEST", f"mutation job missing: {job_start}")
+    begin, finish = job_bounds(workflow, job_name, "E_SELF_TEST")
     job = workflow[begin:finish]
     marker = f"      - name: {name}"
     step_begin = job.find(marker)
@@ -1945,13 +1927,9 @@ def replace_in_named_step(
 
 
 def replace_once_in_named_step(
-    workflow: str, job_start: str, job_end: str | None, name: str, old: str, new: str
+    workflow: str, job_name: str, name: str, old: str, new: str
 ) -> str:
-    begin = workflow.find(job_start)
-    finish = len(workflow) if job_end is None else workflow.find(
-        job_end, begin + len(job_start)
-    )
-    require(begin >= 0 and finish > begin, "E_SELF_TEST", "probe job is missing")
+    begin, finish = job_bounds(workflow, job_name, "E_SELF_TEST")
     job = workflow[begin:finish]
     marker = f"      - name: {name}"
     step_begin = job.find(marker)
@@ -1979,16 +1957,14 @@ def move_secure_patch_probe_after_setup(workflow: str) -> str:
     )
     without_probe = replace_once_in_named_step(
         workflow,
-        "  build-posix:",
-        "  duckdb-linux-link-closure:",
+        "build-posix",
         "Build secure DuckDB backend from pinned source",
         probe,
         "",
     )
     return replace_once_in_named_step(
         without_probe,
-        "  build-posix:",
-        "  duckdb-linux-link-closure:",
+        "build-posix",
         "Build secure DuckDB backend from pinned source",
         "          fi\n          if [ \"$RUNNER_OS\" = Linux ]; then\n"
         "            time_args=(-v)\n",
@@ -2000,8 +1976,7 @@ def move_secure_patch_probe_after_setup(workflow: str) -> str:
 
 
 def move_windows_inventory_command_to_else(workflow: str) -> str:
-    job_start = workflow.find("  build-windows:\n")
-    require(job_start >= 0, "E_SELF_TEST", "Windows job mutation anchor is missing")
+    job_start, _ = job_bounds(workflow, "build-windows", "E_SELF_TEST")
     marker = "      - name: Build and test (clang-cl)"
     step_start = workflow.find(marker, job_start)
     require(step_start >= 0, "E_SELF_TEST", "Windows test step mutation anchor is missing")
@@ -2033,6 +2008,21 @@ def move_windows_inventory_command_to_else(workflow: str) -> str:
     lines.insert(else_index + 1, command)
     changed = "".join(lines)
     return workflow[:step_start] + changed + workflow[step_end:]
+
+
+def move_step_into_job(workflow: str, step: str, job: str) -> str:
+    marker = f"      - name: {step}\n"
+    require(workflow.count(marker) == 1, "E_SELF_TEST", f"move source missing: {step}")
+    begin = workflow.find(marker)
+    finish = workflow.find("\n      - name:", begin + len(marker)) + 1
+    require(finish > begin, "E_SELF_TEST", f"move source has no successor: {step}")
+    text = workflow[begin:finish]
+    workflow = workflow[:begin] + workflow[finish:]
+    header = workflow.find(f"\n  {job}:\n")
+    first = workflow.find("      - name:", header)
+    second = workflow.find("      - name:", first + 1)
+    require(0 <= header < first < second, "E_SELF_TEST", f"move target missing: {job}")
+    return workflow[:second] + text + workflow[second:]
 
 
 def run_self_test(inputs: dict[str, str]) -> None:
@@ -3208,11 +3198,10 @@ def run_self_test(inputs: dict[str, str]) -> None:
         )
         mutations.append((label, meson_continuation_decoy, expected))
 
-    for label, job_start, job_end, step_name, old, new, expected in (
+    for label, job_name, step_name, old, new, expected in (
         (
             "posix-step-if-false",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Verify artifact inventory consumer contract",
             "        run: |\n",
             "        if: ${{ false }}\n        run: |\n",
@@ -3220,8 +3209,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "sanitizer-step-continue-on-error",
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "Test focused policy WRITE paths",
             "        run: |\n",
             "        continue-on-error: true\n        run: |\n",
@@ -3229,8 +3217,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "windows-step-nonexecuting-shell",
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             "        shell: powershell\n",
             "        shell: bash -n {0}\n",
@@ -3241,33 +3228,29 @@ def run_self_test(inputs: dict[str, str]) -> None:
         for path in (CI_PR, CI_MAIN):
             metadata_bypass[path] = replace_in_named_step(
                 metadata_bypass[path],
-                job_start,
-                job_end,
+                job_name,
                 step_name,
                 old,
                 new,
             )
         mutations.append((label, metadata_bypass, {expected}))
 
-    for label, start, end, insertion, expected in (
+    for label, job_name, insertion, expected in (
         (
             "posix-job-if-false",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "  build-posix:\n    if: ${{ false }}",
             "E_INVENTORY_CI_POSIX",
         ),
         (
             "sanitizer-job-continue-on-error",
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "  policy-write-focused-sanitizer:\n    continue-on-error: true",
             "E_INVENTORY_CI_SANITIZER",
         ),
         (
             "windows-job-run-defaults",
-            "  build-windows:",
-            None,
+            "build-windows",
             "  build-windows:\n    defaults:\n      run:\n        shell: bash -n {0}",
             "E_INVENTORY_CI_WINDOWS",
         ),
@@ -3275,7 +3258,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         job_bypass = dict(inputs)
         for path in (CI_PR, CI_MAIN):
             job_bypass[path] = replace_in_workflow_section(
-                job_bypass[path], start, end, start, insertion
+                job_bypass[path], job_name, f"  {job_name}:", insertion
             )
         mutations.append((label, job_bypass, {expected}))
 
@@ -3306,35 +3289,50 @@ def run_self_test(inputs: dict[str, str]) -> None:
             (label, unusual_workflow_key, {"E_INVENTORY_CI_SHAPE"})
         )
 
-    for label, start, end, insertion, expected in (
+    for label, job_name, insertion, expected in (
         (
             "posix-job-if-after-steps",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "    if: ${{ false }}\n\n",
             "E_INVENTORY_CI_POSIX",
         ),
         (
             "sanitizer-job-continue-after-steps",
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "    continue-on-error: true\n\n",
             "E_INVENTORY_CI_SANITIZER",
         ),
         (
             "sanitizer-job-defaults-after-steps",
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "    defaults:\n      run:\n        shell: bash -n {0}\n\n",
+            "E_INVENTORY_CI_SANITIZER",
+        ),
+        (
+            "leak-detection-job-continue-after-steps",
+            "leak-detection",
+            "    continue-on-error: true\n\n",
+            "E_INVENTORY_CI_SANITIZER",
+        ),
+        (
+            "fact-mutation-focused-sanitizer-job-continue-after-steps",
+            "fact-mutation-focused-sanitizer",
+            "    continue-on-error: true\n\n",
+            "E_INVENTORY_CI_SANITIZER",
+        ),
+        (
+            "offline-restore-sanitizer-job-continue-after-steps",
+            "offline-restore-sanitizer",
+            "    continue-on-error: true\n\n",
             "E_INVENTORY_CI_SANITIZER",
         ),
     ):
         post_steps_control = dict(inputs)
         for path in (CI_PR, CI_MAIN):
-            boundary = end
-            require(boundary is not None, "E_SELF_TEST", "post-step boundary is missing")
-            post_steps_control[path] = post_steps_control[path].replace(
-                boundary, insertion + boundary, 1
+            workflow = post_steps_control[path]
+            _, finish = job_bounds(workflow, job_name, "E_SELF_TEST")
+            post_steps_control[path] = (
+                workflow[:finish] + insertion + workflow[finish:]
             )
         mutations.append((label, post_steps_control, {expected}))
 
@@ -3346,8 +3344,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         for path in (CI_PR, CI_MAIN):
             unusual_job_key[path] = replace_in_workflow_section(
                 unusual_job_key[path],
-                "  build-posix:",
-                "  duckdb-linux-link-closure:",
+                "build-posix",
                 "  build-posix:\n",
                 "  build-posix:\n" + key_text,
             )
@@ -3355,25 +3352,22 @@ def run_self_test(inputs: dict[str, str]) -> None:
             (label, unusual_job_key, {"E_INVENTORY_CI_POSIX"})
         )
 
-    for label, start, end, token, expected in (
+    for label, job_name, token, expected in (
         (
             "posix-ci",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "fact-artifact-namespace-inventory",
             "E_INVENTORY_CI_POSIX",
         ),
         (
             "sanitizer-ci",
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "test-fact-artifact-inventory-consumers",
             "E_INVENTORY_CI_SANITIZER",
         ),
         (
             "windows-ci",
-            "  build-windows:",
-            None,
+            "build-windows",
             "fact-artifact-namespace-windows-inventory",
             "E_INVENTORY_CI_WINDOWS",
         ),
@@ -3381,7 +3375,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         mutated = dict(inputs)
         for path in (CI_PR, CI_MAIN):
             mutated[path] = replace_in_workflow_section(
-                mutated[path], start, end, token, f"disabled-{label}"
+                mutated[path], job_name, token, f"disabled-{label}"
             )
         mutations.append((label, mutated, {expected}))
 
@@ -3389,8 +3383,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         secure_compile[path] = replace_in_named_step(
             secure_compile[path],
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "test-fact-artifact-inventory-consumers",
             "removed-fact-artifact-inventory-consumers",
@@ -3401,8 +3394,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         secure_runtime[path] = replace_in_named_step(
             secure_runtime[path],
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "fact-artifact-inventory-consumer-wiring-self",
             "removed-fact-artifact-inventory-consumer-wiring-self",
@@ -3443,8 +3435,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         for path in (CI_PR, CI_MAIN):
             probe_mutation[path] = replace_once_in_named_step(
                 probe_mutation[path],
-                "  build-posix:",
-                "  duckdb-linux-link-closure:",
+                "build-posix",
                 "Build secure DuckDB backend from pinned source",
                 old,
                 new,
@@ -3461,8 +3452,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     probe_parity = dict(inputs)
     probe_parity[CI_PR] = replace_once_in_named_step(
         probe_parity[CI_PR],
-        "  build-posix:",
-        "  duckdb-linux-link-closure:",
+        "build-posix",
         "Build secure DuckDB backend from pinned source",
         "            gpatch --version\n",
         "            unapproved-patch --version\n",
@@ -3475,11 +3465,10 @@ def run_self_test(inputs: dict[str, str]) -> None:
         )
     )
 
-    for label, job_start, job_end, step_name, old, new, expected in (
+    for label, job_name, step_name, old, new, expected in (
         (
             "comment-default-runtime",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Verify artifact inventory consumer contract",
             "fact-artifact-inventory-contract",
             "# fact-artifact-inventory-contract",
@@ -3487,8 +3476,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "comment-secure-compile",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "test-fact-artifact-inventory-consumers",
             "# test-fact-artifact-inventory-consumers",
@@ -3496,8 +3484,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "comment-secure-runtime",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "fact-artifact-inventory-consumer-wiring-self",
             "# fact-artifact-inventory-consumer-wiring-self",
@@ -3505,8 +3492,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "comment-sanitizer-compile",
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "Compile focused policy WRITE tests",
             "test-fact-artifact-inventory-consumers",
             "# test-fact-artifact-inventory-consumers",
@@ -3516,7 +3502,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         commented = dict(inputs)
         for path in (CI_PR, CI_MAIN):
             commented[path] = replace_in_named_step(
-                commented[path], job_start, job_end, step_name, old, new
+                commented[path], job_name, step_name, old, new
             )
         mutations.append((label, commented, {expected}))
 
@@ -3524,16 +3510,14 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         windows_decoy[path] = replace_in_named_step(
             windows_decoy[path],
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             "fact-artifact-namespace-windows-inventory",
             "disabled-fact-artifact-namespace-windows-inventory",
         )
         windows_decoy[path] = replace_in_named_step(
             windows_decoy[path],
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             "          '@",
             "          rem fact-artifact-namespace-windows-inventory\n          '@",
@@ -3544,8 +3528,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         windows_unsafe_rem[path] = replace_in_named_step(
             windows_unsafe_rem[path],
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             '          if "${{ matrix.secure_bridge }}"=="enabled" (',
             '          rem advisory & exit /b 0\n'
@@ -3559,8 +3542,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         sanitizer_swallow[path] = replace_in_named_step(
             sanitizer_swallow[path],
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "Test focused policy WRITE paths",
             "            --print-errorlogs",
             "            --print-errorlogs || true",
@@ -3573,8 +3555,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         windows_swallow[path] = replace_in_named_step(
             windows_swallow[path],
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             "fact-artifact-main-transition --print-errorlogs",
             "fact-artifact-main-transition --print-errorlogs & exit /b 0",
@@ -3589,8 +3570,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         windows_trailing_swallow[path] = replace_in_named_step(
             windows_trailing_swallow[path],
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             "fact-artifact-main-transition --print-errorlogs\n"
             "            if errorlevel 1 goto :fail\n",
@@ -3610,8 +3590,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         windows_exit_in_block[path] = replace_in_named_step(
             windows_exit_in_block[path],
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             "fact-artifact-main-transition --print-errorlogs\n"
             "            if errorlevel 1 goto :fail\n",
@@ -3652,8 +3631,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         for path in (CI_PR, CI_MAIN):
             pre_block_swallow[path] = replace_in_named_step(
                 pre_block_swallow[path],
-                "  build-windows:",
-                None,
+                "build-windows",
                 "Build and test (clang-cl)",
                 f"{command}\n          {guard}\n",
                 f"{command}\n{replacement}",
@@ -3671,11 +3649,10 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ("windows-wrong-branch", windows_wrong_branch, {"E_INVENTORY_CI_WINDOWS"})
     )
 
-    for label, job_start, job_end, step_name, old, new, expected in (
+    for label, job_name, step_name, old, new, expected in (
         (
             "default-early-success",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Verify artifact inventory consumer contract",
             "          meson test -C builddir",
             "          exit 0\n          meson test -C builddir",
@@ -3683,8 +3660,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "secure-early-success",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "          /usr/bin/time",
             "          exit 0\n          /usr/bin/time",
@@ -3692,8 +3668,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "sanitizer-early-success",
-            "  policy-write-focused-sanitizer:",
-            "  daemon-http-shared-fact-audit-disabled:",
+            "policy-write-focused-sanitizer",
             "Test focused policy WRITE paths",
             "          meson test -C build-policy-write-sanitizer",
             "          exit 0\n          meson test -C build-policy-write-sanitizer",
@@ -3701,8 +3676,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "windows-early-success",
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             '          if "${{ matrix.secure_bridge }}"=="enabled" (',
             '          exit /b 0\n          if "${{ matrix.secure_bridge }}"=="enabled" (',
@@ -3712,15 +3686,14 @@ def run_self_test(inputs: dict[str, str]) -> None:
         early_success = dict(inputs)
         for path in (CI_PR, CI_MAIN):
             early_success[path] = replace_in_named_step(
-                early_success[path], job_start, job_end, step_name, old, new
+                early_success[path], job_name, step_name, old, new
             )
         mutations.append((label, early_success, {expected}))
 
-    for label, job_start, job_end, step_name, old, new, expected in (
+    for label, job_name, step_name, old, new, expected in (
         (
             "secure-wrapped-success-exit",
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "          /usr/bin/time",
             "          if true; then exit 0; fi\n          /usr/bin/time",
@@ -3728,8 +3701,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         ),
         (
             "windows-wrapped-success-exit",
-            "  build-windows:",
-            None,
+            "build-windows",
             "Build and test (clang-cl)",
             '          if "${{ matrix.secure_bridge }}"=="enabled" (',
             '          if 1==1 exit /b 0\n          if "${{ matrix.secure_bridge }}"=="enabled" (',
@@ -3739,7 +3711,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
         wrapped_success = dict(inputs)
         for path in (CI_PR, CI_MAIN):
             wrapped_success[path] = replace_in_named_step(
-                wrapped_success[path], job_start, job_end, step_name, old, new
+                wrapped_success[path], job_name, step_name, old, new
             )
         mutations.append((label, wrapped_success, {expected}))
 
@@ -3747,16 +3719,14 @@ def run_self_test(inputs: dict[str, str]) -> None:
     for path in (CI_PR, CI_MAIN):
         secure_false_branch[path] = replace_in_named_step(
             secure_false_branch[path],
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "          /usr/bin/time",
             "          if false; then\n          /usr/bin/time",
         )
         secure_false_branch[path] = replace_in_named_step(
             secure_false_branch[path],
-            "  build-posix:",
-            "  duckdb-linux-link-closure:",
+            "build-posix",
             "Build secure DuckDB backend from pinned source",
             "            --print-errorlogs",
             "            --print-errorlogs\n          fi",
@@ -3768,8 +3738,7 @@ def run_self_test(inputs: dict[str, str]) -> None:
     parity = dict(inputs)
     parity[CI_PR] = replace_in_named_step(
         parity[CI_PR],
-        "  build-posix:",
-        "  duckdb-linux-link-closure:",
+        "build-posix",
         "Build secure DuckDB backend from pinned source",
         "            --print-errorlogs",
         "            --print-errorlogs\n          echo fact-artifact-inventory-contract parity-probe",
@@ -3781,6 +3750,54 @@ def run_self_test(inputs: dict[str, str]) -> None:
             {"E_INVENTORY_CI_POSIX", "E_INVENTORY_CI_PARITY"},
         )
     )
+
+    # A job repeated further down must be refused, not read up to its first
+    # copy (#1675).
+    repeated_header = dict(inputs)
+    for path in (CI_PR, CI_MAIN):
+        repeated_header[path] = repeated_header[path].replace(
+            "  build-windows:\n",
+            "  policy-write-focused-sanitizer:\n    runs-on: ubuntu-latest\n\n"
+            "  build-windows:\n",
+            1,
+        )
+    mutations.append(
+        ("sanitizer-job-header-repeated", repeated_header, {"E_INVENTORY_CI_SHAPE"})
+    )
+
+    # The two inventory readers sliced the policy WRITE job up to the
+    # audit-disabled job, so a policy WRITE step moved into one of the three
+    # jobs in between still satisfied them (#1675).  validate_workflow slices
+    # that job on its own and already refused the move, so the readers are
+    # called directly here.
+    for path in (CI_PR, CI_MAIN):
+        for step in (
+            "Compile focused policy WRITE tests",
+            "Test focused policy WRITE paths",
+        ):
+            for job in (
+                "leak-detection",
+                "fact-mutation-focused-sanitizer",
+                "offline-restore-sanitizer",
+            ):
+                moved = move_step_into_job(inputs[path], step, job)
+                for reader in (inventory_commands, active_inventory_commands):
+                    try:
+                        reader(moved)
+                    except ContractError as error:
+                        require(
+                            error.code == "E_INVENTORY_CI_SHAPE"
+                            and f"workflow step {step!r}" in str(error),
+                            "E_SELF_TEST",
+                            f"{reader.__name__} refused {step!r} moved into "
+                            f"{job} for another reason: {error}",
+                        )
+                    else:
+                        raise ContractError(
+                            "E_SELF_TEST",
+                            f"{reader.__name__} accepted {step!r} moved into "
+                            f"{job} ({path})",
+                        )
 
     for label, mutated, expected in mutations:
         actual = diagnostic_codes(mutated)
