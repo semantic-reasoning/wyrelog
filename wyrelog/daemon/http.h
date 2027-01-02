@@ -442,6 +442,11 @@ void wyl_daemon_http_advance_data_credential_clock_for_test
   (SoupServer * server, gint64 offset_us);
 void wyl_daemon_http_set_service_auth_clock_for_test (SoupServer * server,
     gboolean enabled, gint64 now_seconds);
+/* The clock the service resolver verifies tokens against, read the way the
+ * resolver reads it: it ratchets the floor exactly as a resolution does. */
+gint64 wyl_daemon_http_service_auth_now_for_test (SoupServer * server);
+/* The floor that clock has reached, read without moving it. */
+gint64 wyl_daemon_http_service_auth_clock_floor_for_test (SoupServer * server);
 gboolean wyl_daemon_http_service_auth_maintenance_active_for_test
   (SoupServer * server, guint * out_ticks);
 void wyl_daemon_http_suspend_service_auth_maintenance_for_test

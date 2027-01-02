@@ -6532,6 +6532,27 @@ wyl_daemon_http_set_service_auth_clock_for_test (SoupServer *server,
   g_mutex_unlock (&ctx->lock);
 }
 
+gint64
+wyl_daemon_http_service_auth_now_for_test (SoupServer *server)
+{
+  WylDaemonHttpContext *ctx = wyl_daemon_http_get_context (server);
+  if (ctx == NULL)
+    return -1;
+  return service_auth_now_seconds (ctx);
+}
+
+gint64
+wyl_daemon_http_service_auth_clock_floor_for_test (SoupServer *server)
+{
+  WylDaemonHttpContext *ctx = wyl_daemon_http_get_context (server);
+  if (ctx == NULL)
+    return -1;
+  g_mutex_lock (&ctx->lock);
+  gint64 floor_seconds = ctx->service_auth_clock_floor;
+  g_mutex_unlock (&ctx->lock);
+  return floor_seconds;
+}
+
 gboolean
 wyl_daemon_http_service_auth_maintenance_active_for_test (SoupServer *server,
     guint *out_ticks)

@@ -3530,6 +3530,11 @@ typedef struct
   gboolean registry_reserved;
   gboolean session_stored;
   gboolean access_token_stored;
+  /* Set when init fails: the step that failed, and its return code when the
+   * step has one.  Only diagnostics read these. */
+  const gchar *failed_step;
+  gint failed_rc;
+  gboolean failed_has_rc;
 } ServiceResolverFixture;
 
 static void
@@ -3557,6 +3562,25 @@ service_resolver_fixture_clear (ServiceResolverFixture *fixture)
 G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC (ServiceResolverFixture,
     service_resolver_fixture_clear)
 static gboolean
+service_resolver_fixture_fail (ServiceResolverFixture *fixture,
+    const gchar *step)
+{
+  fixture->failed_step = step;
+  fixture->failed_has_rc = FALSE;
+  return FALSE;
+}
+
+static gboolean
+service_resolver_fixture_fail_rc (ServiceResolverFixture *fixture,
+    const gchar *step, wyrelog_error_t rc)
+{
+  fixture->failed_step = step;
+  fixture->failed_rc = (gint) rc;
+  fixture->failed_has_rc = TRUE;
+  return FALSE;
+}
+
+static gboolean
 service_resolver_fixture_init_tenant_credential (SoupServer *server,
     ServiceResolverFixture *fixture, gint registry_state,
     guint registry_mismatch, const gchar *tenant_id,
@@ -3569,31 +3593,44 @@ service_resolver_fixture_init_tenant_credential (SoupServer *server,
   wyl_id_t sid = WYL_ID_NIL, jti = WYL_ID_NIL;
   wyl_id_t other_sid = WYL_ID_NIL, other_jti = WYL_ID_NIL;
   guint8 secret[32] = { 0 };
-  fixture->now = g_get_real_time () / G_USEC_PER_SEC;
+  wyrelog_error_t rc = WYRELOG_E_OK;
+  /* #1644: the resolver checks not-before and expiry against the daemon's
+   * service-auth clock with no leeway, and production mints issued_at from
+   * that clock.  A wall-clock read here can be ahead of it, after a backward
+   * step or under an injected clock, and would sign a not-before the
+   * resolver has not reached yet. */
+  fixture->now = wyl_daemon_http_service_auth_now_for_test (server);
+  if (fixture->now < 0 || fixture->now > G_MAXINT64 - 300)
+    return service_resolver_fixture_fail (fixture, "service_auth_now");
   g_strlcpy (fixture->tenant, tenant_id, sizeof fixture->tenant);
   fixture->key_id = wyl_daemon_http_dup_access_token_key_id (server);
-  if (fixture->key_id == NULL || wyl_id_new (&sid) != WYRELOG_E_OK
-      || wyl_id_new (&jti) != WYRELOG_E_OK
-      || wyl_id_new (&other_sid) != WYRELOG_E_OK
-      || wyl_id_new (&other_jti) != WYRELOG_E_OK
-      || wyl_id_format (&sid, fixture->sid, sizeof fixture->sid)
-      != WYRELOG_E_OK || wyl_id_format (&jti, fixture->jti, sizeof fixture->jti)
+  if (fixture->key_id == NULL)
+    return service_resolver_fixture_fail (fixture, "key_id");
+  if ((rc = wyl_id_new (&sid)) != WYRELOG_E_OK
+      || (rc = wyl_id_new (&jti)) != WYRELOG_E_OK
+      || (rc = wyl_id_new (&other_sid)) != WYRELOG_E_OK
+      || (rc = wyl_id_new (&other_jti)) != WYRELOG_E_OK
+      || (rc = wyl_id_format (&sid, fixture->sid, sizeof fixture->sid))
       != WYRELOG_E_OK
-      || wyl_id_format (&other_sid, fixture->other_sid,
-      sizeof fixture->other_sid) != WYRELOG_E_OK
-      || wyl_id_format (&other_jti, fixture->other_jti,
-      sizeof fixture->other_jti) != WYRELOG_E_OK
-      || wyl_service_credential_id_new (fixture->other_credential,
-      sizeof fixture->other_credential) != WYRELOG_E_OK)
-    return FALSE;
+      || (rc = wyl_id_format (&jti, fixture->jti, sizeof fixture->jti))
+      != WYRELOG_E_OK
+      || (rc = wyl_id_format (&other_sid, fixture->other_sid,
+      sizeof fixture->other_sid)) != WYRELOG_E_OK
+      || (rc = wyl_id_format (&other_jti, fixture->other_jti,
+      sizeof fixture->other_jti)) != WYRELOG_E_OK)
+    return service_resolver_fixture_fail_rc (fixture, "ids", rc);
+  if ((rc = wyl_service_credential_id_new (fixture->other_credential,
+      sizeof fixture->other_credential)) != WYRELOG_E_OK)
+    return service_resolver_fixture_fail_rc (fixture, "other_credential_id",
+               rc);
   if (credential_id == NULL) {
-    if (wyl_service_credential_id_new (fixture->credential,
-        sizeof fixture->credential) != WYRELOG_E_OK)
-      return FALSE;
+    if ((rc = wyl_service_credential_id_new (fixture->credential,
+        sizeof fixture->credential)) != WYRELOG_E_OK)
+      return service_resolver_fixture_fail_rc (fixture, "credential_id", rc);
     credential_generation = 9;
   } else if (!wyl_service_credential_id_is_canonical (credential_id,
       strlen (credential_id)) || credential_generation == 0) {
-    return FALSE;
+    return service_resolver_fixture_fail (fixture, "credential_id_input");
   } else {
     g_strlcpy (fixture->credential, credential_id, sizeof fixture->credential);
   }
@@ -3606,19 +3643,19 @@ service_resolver_fixture_init_tenant_credential (SoupServer *server,
     .expires_at_seconds = fixture->now + 300,
   };
   g_autoptr (WylSession) session = NULL;
-  if (wyl_session_new_service_detached (&descriptor, &session)
+  if ((rc = wyl_session_new_service_detached (&descriptor, &session))
       != WYRELOG_E_OK)
-    return FALSE;
+    return service_resolver_fixture_fail_rc (fixture, "session_new", rc);
   if (!wyl_daemon_http_replace_session_for_test (server, fixture->sid,
       session))
-    return FALSE;
+    return service_resolver_fixture_fail (fixture, "replace_session");
   fixture->session_stored = TRUE;
   if (!wyl_daemon_http_store_service_access_token_for_test (server,
       fixture->jti, fixture->sid, descriptor.subject_id,
       descriptor.tenant_id, fixture->key_id, fixture->now + 300,
       WYL_SESSION_AUTH_METHOD_SERVICE_CREDENTIAL, fixture->credential,
       credential_generation, FALSE))
-    return FALSE;
+    return service_resolver_fixture_fail (fixture, "store_access_token");
   fixture->access_token_stored = TRUE;
   const gchar *reg_sid = registry_mismatch == 1 ? fixture->other_sid
       : fixture->sid;
@@ -3643,25 +3680,25 @@ service_resolver_fixture_init_tenant_credential (SoupServer *server,
   fixture->registry_generation = reg_generation;
   gboolean changed = FALSE;
   if (registry_state >= 0
-      && wyl_daemon_http_service_registry_transition_for_test (server,
+      && (rc = wyl_daemon_http_service_registry_transition_for_test (server,
       reg_sid, reg_jti, reg_cred, reg_generation, reg_subject, reg_tenant,
-      WYL_DAEMON_SERVICE_REGISTRY_RESERVE, &changed) != WYRELOG_E_OK)
-    return FALSE;
+      WYL_DAEMON_SERVICE_REGISTRY_RESERVE, &changed)) != WYRELOG_E_OK)
+    return service_resolver_fixture_fail_rc (fixture, "registry_reserve", rc);
   if (registry_state >= 0)
     fixture->registry_reserved = TRUE;
   if (registry_state >= WYL_SERVICE_AUTH_ACTIVE
-      && wyl_daemon_http_service_registry_transition_for_test (server,
+      && (rc = wyl_daemon_http_service_registry_transition_for_test (server,
       reg_sid, reg_jti, reg_cred, reg_generation, reg_subject, reg_tenant,
-      WYL_DAEMON_SERVICE_REGISTRY_ACTIVATE, &changed) != WYRELOG_E_OK)
-    return FALSE;
+      WYL_DAEMON_SERVICE_REGISTRY_ACTIVATE, &changed)) != WYRELOG_E_OK)
+    return service_resolver_fixture_fail_rc (fixture, "registry_activate", rc);
   if (registry_state == WYL_SERVICE_AUTH_REVOKED
-      && wyl_daemon_http_service_registry_transition_for_test (server,
+      && (rc = wyl_daemon_http_service_registry_transition_for_test (server,
       reg_sid, reg_jti, reg_cred, reg_generation, reg_subject, reg_tenant,
-      WYL_DAEMON_SERVICE_REGISTRY_REVOKE, &changed) != WYRELOG_E_OK)
-    return FALSE;
-  if (wyl_daemon_http_copy_access_token_secret (server, secret,
-      sizeof secret) != WYRELOG_E_OK)
-    return FALSE;
+      WYL_DAEMON_SERVICE_REGISTRY_REVOKE, &changed)) != WYRELOG_E_OK)
+    return service_resolver_fixture_fail_rc (fixture, "registry_revoke", rc);
+  if ((rc = wyl_daemon_http_copy_access_token_secret (server, secret,
+      sizeof secret)) != WYRELOG_E_OK)
+    return service_resolver_fixture_fail_rc (fixture, "copy_secret", rc);
   wyl_jwt_service_issue_input_t input = {
     .key_id = fixture->key_id,.jti = fixture->jti,
     .subject = descriptor.subject_id,.issuer = "wyrelogd",
@@ -3669,10 +3706,12 @@ service_resolver_fixture_init_tenant_credential (SoupServer *server,
     .session_id = fixture->sid,.credential_id = fixture->credential,
     .credential_generation = credential_generation,.issued_at = fixture->now,
   };
-  wyrelog_error_t rc = wyl_jwt_sign_hs256_service (&input, secret,
-          sizeof secret, &fixture->token);
+  rc = wyl_jwt_sign_hs256_service (&input, secret, sizeof secret,
+          &fixture->token);
   sodium_memzero (secret, sizeof secret);
-  return rc == WYRELOG_E_OK;
+  if (rc != WYRELOG_E_OK)
+    return service_resolver_fixture_fail_rc (fixture, "sign", rc);
+  return TRUE;
 }
 
 static gboolean
@@ -5050,6 +5089,85 @@ check_service_resolver_prelatched_unavailable (void)
   return snapshot.active_readers == 0 && !snapshot.writer_active;
 }
 
+/*
+ * #1644: a fixture token must resolve whatever the wall clock says, because
+ * the resolver checks not-before against the daemon's service-auth clock with
+ * no leeway.  Production mints issued_at from that same clock, so its tokens
+ * are never born ahead of the verifier; a fixture that reads the wall clock
+ * instead signs a not-before the resolver may not have reached yet.
+ *
+ * The daemon clock is pinned here and the wall clock is then let run past it,
+ * which is the state a backward wall-clock step leaves behind.  The pin has to
+ * sit at the clock's current value: service_auth_now_seconds never reports
+ * less than the floor it has already reached, and a fresh context starts the
+ * floor at the wall clock, so an injected value behind it would be clamped
+ * and open no gap at all.  Waiting for the next wall-clock second is what
+ * opens one.  The server is private because the pin would otherwise hold the
+ * clock still for every later check on the shared one.
+ */
+static gboolean
+check_service_resolver_fixture_daemon_clock_isolated (void)
+{
+  g_autoptr (WylHandle) handle = NULL;
+  if (wyl_init (WYL_TEST_TEMPLATE_DIR, &handle) != WYRELOG_E_OK)
+    return FALSE;
+  WylDaemonOptions opts = {
+    .template_dir = WYL_TEST_TEMPLATE_DIR,.listen_port = 0,
+  };
+  g_autoptr (GError) error = NULL;
+  g_autoptr (SoupServer) server = wyl_daemon_start_http_server (&opts, handle,
+          &error);
+  if (server == NULL)
+    return FALSE;
+  gint64 pinned = wyl_daemon_http_service_auth_now_for_test (server);
+  if (pinned < 0) {
+    g_printerr ("WYRELOG_TEST_DIAG fixture_daemon_clock stage=pin\n");
+    return FALSE;
+  }
+  wyl_daemon_http_set_service_auth_clock_for_test (server, TRUE, pinned);
+  gint64 deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+  while (g_get_real_time () / G_USEC_PER_SEC <= pinned) {
+    if (g_get_monotonic_time () >= deadline) {
+      g_printerr ("WYRELOG_TEST_DIAG fixture_daemon_clock stage=wait "
+          "pinned=%" G_GINT64_FORMAT " wall_now=%" G_GINT64_FORMAT "\n",
+          pinned, g_get_real_time () / G_USEC_PER_SEC);
+      return FALSE;
+    }
+    g_usleep (20 * G_TIME_SPAN_MILLISECOND);
+  }
+  gint64 held = wyl_daemon_http_service_auth_now_for_test (server);
+  if (held != pinned) {
+    g_printerr ("WYRELOG_TEST_DIAG fixture_daemon_clock stage=hold "
+        "pinned=%" G_GINT64_FORMAT " daemon_now=%" G_GINT64_FORMAT "\n",
+        pinned, held);
+    return FALSE;
+  }
+  g_auto (ServiceResolverFixture) fixture = { 0 };
+  if (!service_resolver_fixture_init (server, &fixture,
+      WYL_SERVICE_AUTH_ACTIVE, 0)) {
+    g_autofree gchar *rc_text = fixture.failed_has_rc
+        ? g_strdup_printf ("%d", fixture.failed_rc) : g_strdup ("none");
+    g_printerr ("WYRELOG_TEST_DIAG fixture_daemon_clock stage=fixture_init "
+        "step=%s rc=%s\n", fixture.failed_step != NULL
+        ? fixture.failed_step : "unknown", rc_text);
+    return FALSE;
+  }
+  gboolean resolved = service_resolver_expect (server, &fixture,
+          fixture.token, TRUE);
+  if (!resolved) {
+    g_autofree gchar *diag_sid = NULL;
+    g_autofree gchar *diag_actor = NULL;
+    g_autofree gchar *diag_tenant = NULL;
+    wyrelog_error_t resolve_rc = wyl_daemon_http_resolve_bearer_for_test
+          (server, fixture.token, &diag_sid, &diag_actor, &diag_tenant);
+    g_printerr ("WYRELOG_TEST_DIAG fixture_daemon_clock stage=resolve "
+        "resolve_rc=%d fixture_now=%" G_GINT64_FORMAT " daemon_now=%"
+        G_GINT64_FORMAT "\n", (gint) resolve_rc, fixture.now,
+        wyl_daemon_http_service_auth_now_for_test (server));
+  }
+  return resolved;
+}
+
 static gboolean
 check_service_resolver_terminal_failure (void)
 {
@@ -5388,6 +5506,8 @@ check_service_bearer_resolver_contract (SoupServer *server)
     return 1974;
   if (!check_service_resolver_terminal_failure ())
     return 1975;
+  if (!check_service_resolver_fixture_daemon_clock_isolated ())
+    return 2725;
   if (!check_service_resolver_crypto_pre_read (server, &control))
     return 1977;
   if (!check_service_resolver_conflicting_candidate (server))
@@ -13341,12 +13461,53 @@ check_policy_permission_mutation_contract (SoupServer *server,
   g_auto (ServiceResolverFixture) service_bearer = { 0 };
   if (!service_resolver_fixture_init (server, &service_bearer,
       WYL_SERVICE_AUTH_ACTIVE, 0)) {
-    g_printerr ("WYRELOG_TEST_DIAG service_bearer_setup stage=fixture_init\n");
+    if (service_bearer.failed_has_rc)
+      g_printerr ("WYRELOG_TEST_DIAG service_bearer_setup stage=fixture_init"
+          " step=%s rc=%d\n", service_bearer.failed_step,
+          service_bearer.failed_rc);
+    else
+      g_printerr ("WYRELOG_TEST_DIAG service_bearer_setup stage=fixture_init"
+          " step=%s rc=none\n", service_bearer.failed_step != NULL
+          ? service_bearer.failed_step : "unknown");
     return 2719;
   }
   if (!service_resolver_expect (server, &service_bearer,
       service_bearer.token, TRUE)) {
-    g_printerr ("WYRELOG_TEST_DIAG service_bearer_setup stage=expect\n");
+    /* Resolve once more for the code, and record the two things that refuse
+     * a valid token: the service-auth clock, and the authority latched
+     * unavailable (the retirement tick latches it when retiring fails).  The
+     * failed resolve above has already ratcheted the floor, so clock_floor is
+     * the daemon clock as of that resolve; it is read before the one below,
+     * which moves it again.  The token and secret stay out of the log. */
+    g_autofree gchar *diag_sid = NULL;
+    g_autofree gchar *diag_actor = NULL;
+    g_autofree gchar *diag_tenant = NULL;
+    gint64 clock_floor =
+        wyl_daemon_http_service_auth_clock_floor_for_test (server);
+    gint64 wall_now = g_get_real_time () / G_USEC_PER_SEC;
+    wyrelog_error_t resolve_rc = wyl_daemon_http_resolve_bearer_for_test
+          (server, service_bearer.token, &diag_sid, &diag_actor, &diag_tenant);
+    gint64 daemon_now = wyl_daemon_http_service_auth_now_for_test (server);
+    WylServiceAuthUnavailableReason unavailable_reason =
+        WYL_SERVICE_AUTH_UNAVAILABLE_NONE;
+    wyrelog_error_t available_rc = wyl_service_auth_authority_validate_available
+          (wyl_handle_get_service_auth_authority (handle), handle,
+            &unavailable_reason);
+    WylServiceAuthAuthoritySnapshot authority = { 0 };
+    wyl_daemon_http_service_authority_snapshot_for_test (server, &authority);
+    guint retirement_ticks = 0;
+    gboolean maintenance_active =
+        wyl_daemon_http_service_auth_maintenance_active_for_test (server,
+            &retirement_ticks);
+    g_printerr ("WYRELOG_TEST_DIAG service_bearer_setup stage=expect"
+        " resolve_rc=%d fixture_now=%" G_GINT64_FORMAT " wall_now=%"
+        G_GINT64_FORMAT " daemon_now=%" G_GINT64_FORMAT " clock_floor=%"
+        G_GINT64_FORMAT " available_rc=%d unavailable_reason=%d closing=%d"
+        " retirement_ticks=%u maintenance_active=%d\n", (gint) resolve_rc,
+        service_bearer.now, wall_now, daemon_now, clock_floor,
+        (gint) available_rc, (gint) unavailable_reason,
+        authority.closing ? 1 : 0, retirement_ticks,
+        maintenance_active ? 1 : 0);
     return 2724;
   }
   PermissionMutationSnapshot service_transition_before;
