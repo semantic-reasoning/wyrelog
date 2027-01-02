@@ -296,6 +296,89 @@ EXPECTED_STATUS_HANDLERS = {
     ".github/workflows/codeql.yml": {},
 }
 
+# Every step condition without a status function is pinned as well (#1651).
+# A plain condition such as `if: false` skips a gate without failing it, so a
+# new conditional step has to be added here with its exact condition.
+PLAIN_LINUX = "runner.os == 'Linux'"
+PLAIN_MACOS = "runner.os == 'macOS'"
+PLAIN_CLANG_LIBSTDCXX = "matrix.compiler == 'clang-libstdcxx'"
+PLAIN_GCC = "matrix.compiler == 'gcc'"
+PLAIN_FACT_STORE_ENABLED = "matrix.fact_store == 'enabled'"
+PLAIN_FACT_STORE_DISABLED = "matrix.fact_store == 'disabled'"
+PLAIN_FACT_STORE_PRESENT = "matrix.fact_store != 'disabled'"
+PLAIN_SECURE_BRIDGE = "matrix.secure_bridge == 'enabled'"
+PLAIN_VCPKG_INSTALLED_RESTORE_FAILED = (
+    "steps.vcpkg-installed-cache.outcome == 'failure'"
+)
+PLAIN_VCPKG_SAVE = "steps.vcpkg-cache.outputs.cache-hit != 'true'"
+PLAIN_VCPKG_INSTALLED_SAVE = (
+    "steps.vcpkg-installed-cache.outcome == 'success' && "
+    "steps.vcpkg-installed-cache.outputs.cache-hit != 'true'"
+)
+PLAIN_PACKAGECACHE_SAVE = "steps.meson-packagecache.outputs.cache-hit != 'true'"
+
+COMMON_CI_PLAIN_CONDITIONS = {
+    "build-posix": (
+        ("Install build dependencies (Linux)", PLAIN_LINUX),
+        ("Install build dependencies (macOS)", PLAIN_MACOS),
+        ("Provision secure DuckDB compile swap", PLAIN_LINUX),
+        ("Test macOS remount recovery with secure DuckDB", PLAIN_MACOS),
+    ),
+    "duckdb-linux-link-closure": (
+        ("Compile Clang/libstdc++ C consumer", PLAIN_CLANG_LIBSTDCXX),
+        ("Run Clang/libstdc++ C consumer proof", PLAIN_CLANG_LIBSTDCXX),
+        ("Run GCC source-offbridge full suite", PLAIN_GCC),
+        ("Reject unsupported C++ ABI configurations", PLAIN_CLANG_LIBSTDCXX),
+    ),
+    "duckdb-checkpoint-seam": (
+        ("Install build dependencies (Linux)", PLAIN_LINUX),
+        ("Install build dependencies (macOS)", PLAIN_MACOS),
+        ("Provision bounded Linux compile swap", PLAIN_LINUX),
+    ),
+    "daemon-http-shared-fact": (
+        ("Install build dependencies (Linux)", PLAIN_LINUX),
+        ("Install build dependencies (macOS)", PLAIN_MACOS),
+    ),
+    "daemon-http-shared-fact-audit-disabled": (
+        (
+            "Test daemon HTTP private symbols without audit",
+            PLAIN_FACT_STORE_ENABLED,
+        ),
+    ),
+}
+
+WINDOWS_TEST_CONDITIONS = (
+    ("Test token-file fault injection (clang-cl)", PLAIN_FACT_STORE_DISABLED),
+    ("Test data credentials with secure DuckDB (clang-cl)", PLAIN_SECURE_BRIDGE),
+    ("Test fact forget transaction cleanup seam (clang-cl)", PLAIN_SECURE_BRIDGE),
+    ("Test fact-store DuckDB hardening (clang-cl)", PLAIN_FACT_STORE_PRESENT),
+    ("Qualify recursive packs on native Windows", PLAIN_FACT_STORE_PRESENT),
+    ("Run Windows Application Verifier handle gate", PLAIN_SECURE_BRIDGE),
+)
+
+EXPECTED_PLAIN_CONDITIONS = {
+    ".github/workflows/ci-pr.yml": {
+        **COMMON_CI_PLAIN_CONDITIONS,
+        "build-windows": (
+            ("Clear failed vcpkg installed restore", PLAIN_VCPKG_INSTALLED_RESTORE_FAILED),
+            ("Save vcpkg binary packages", PLAIN_VCPKG_SAVE),
+            ("Save vcpkg installed tree", PLAIN_VCPKG_INSTALLED_SAVE),
+            ("Save meson packagecache", PLAIN_PACKAGECACHE_SAVE),
+            *WINDOWS_TEST_CONDITIONS,
+        ),
+    },
+    ".github/workflows/ci-main.yml": {
+        **COMMON_CI_PLAIN_CONDITIONS,
+        "build-windows": (
+            ("Clear failed vcpkg installed restore", PLAIN_VCPKG_INSTALLED_RESTORE_FAILED),
+            ("Save vcpkg installed tree", PLAIN_VCPKG_INSTALLED_SAVE),
+            *WINDOWS_TEST_CONDITIONS,
+        ),
+    },
+    ".github/workflows/actionlint.yml": {},
+    ".github/workflows/codeql.yml": {},
+}
+
 # These exact action manifests were audited at the pinned commits. They are
 # node24 actions with no runs.pre and no Docker or composite-action indirection.
 CHECKOUT_ACTION = (
@@ -1043,6 +1126,7 @@ def validate_actions(path: str, name: str, steps: tuple[Step, ...]) -> None:
 
 def validate_conditions(path: str, name: str, steps: tuple[Step, ...]) -> None:
     actual_status_handlers = []
+    actual_plain_conditions = []
     for step in steps:
         condition = step.value("if")
         if condition is None:
@@ -1052,6 +1136,10 @@ def validate_conditions(path: str, name: str, steps: tuple[Step, ...]) -> None:
         if "\\" in condition:
             reject("E_IF_SCALAR", f"{path}:{name} escaped if scalar is unsupported")
         if STATUS_FUNCTION.search(condition) is None:
+            step_name = step.value("name")
+            if step_name is None:
+                reject("E_CONDITION_NAME", f"{path}:{name} conditional step has no name")
+            actual_plain_conditions.append((step_name, condition))
             continue
         if condition not in CANONICAL_STATUS_CONDITIONS:
             reject(
@@ -1067,6 +1155,12 @@ def validate_conditions(path: str, name: str, steps: tuple[Step, ...]) -> None:
         reject(
             "E_STATUS_INVENTORY",
             f"{path}:{name} status handler inventory drifted",
+        )
+    expected_plain = EXPECTED_PLAIN_CONDITIONS[path].get(name, ())
+    if tuple(actual_plain_conditions) != expected_plain:
+        reject(
+            "E_CONDITION_INVENTORY",
+            f"{path}:{name} plain condition inventory drifted",
         )
 
 
@@ -1903,6 +1997,98 @@ def run_self_test(root: Path) -> None:
             "E_ACTIONLINT_INSTALL",
         ),
         (
+            "plain-condition-disables-offline-tests",
+            mutate_pair(
+                pr,
+                main,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Run offline restore tests under sanitizers\n",
+                    "      - name: Run offline restore tests under sanitizers\n"
+                    "        if: false\n",
+                ),
+            ),
+            "E_CONDITION_INVENTORY",
+        ),
+        (
+            "plain-condition-expression-false",
+            mutate(
+                main,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Run offline restore tests under sanitizers\n",
+                    "      - name: Run offline restore tests under sanitizers\n"
+                    "        if: ${{ false }}\n",
+                ),
+            ),
+            "E_CONDITION_INVENTORY",
+        ),
+        (
+            "plain-condition-narrowed",
+            mutate(
+                pr,
+                lambda text: replace_once(
+                    text,
+                    "        if: matrix.secure_bridge == 'enabled'\n",
+                    "        if: matrix.secure_bridge == 'disabled'\n",
+                ),
+            ),
+            "E_CONDITION_INVENTORY",
+        ),
+        (
+            "plain-condition-dropped",
+            mutate(
+                main,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Provision secure DuckDB compile swap\n"
+                    + linux_if
+                    + "\n",
+                    "      - name: Provision secure DuckDB compile swap\n",
+                ),
+            ),
+            "E_CONDITION_INVENTORY",
+        ),
+        (
+            "plain-condition-unpinned-job",
+            mutate(
+                pr,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Install pinned Uncrustify\n",
+                    "      - name: Install pinned Uncrustify\n"
+                    "        if: false\n",
+                ),
+            ),
+            "E_CONDITION_INVENTORY",
+        ),
+        (
+            "plain-condition-codeql-analysis",
+            mutate(
+                codeql,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Perform CodeQL analysis\n",
+                    "      - name: Perform CodeQL analysis\n"
+                    "        if: false\n",
+                ),
+            ),
+            "E_CONDITION_INVENTORY",
+        ),
+        (
+            "plain-condition-unnamed",
+            mutate(
+                pr,
+                lambda text: replace_once(
+                    text,
+                    checkout_step + "\n",
+                    checkout_step
+                    + "\n      - if: false\n        run: echo skipped\n\n",
+                ),
+            ),
+            "E_CONDITION_NAME",
+        ),
+        (
             "first-key-condition",
             mutate(
                 pr,
@@ -1999,7 +2185,7 @@ def run_self_test(root: Path) -> None:
                 ),
                 "E_JOB_FIELDS",
             )
-            for field in ("container", "services", "defaults", "continue-on-error", "uses")
+            for field in ("container", "services", "defaults", "continue-on-error", "uses", "if")
         ),
         (
             "workflow-defaults",
@@ -2223,6 +2409,17 @@ def run_self_test(root: Path) -> None:
         "        name: Upload meson logs on failure\n",
     )
     validate_texts(positive_first_key)
+
+    positive_plain_first_key = dict(baseline)
+    positive_plain_first_key[pr] = replace_once(
+        positive_plain_first_key[pr],
+        "      - name: Install build dependencies (Linux)\n"
+        + linux_if
+        + "\n",
+        f"      - if: {PLAIN_LINUX}\n"
+        "        name: Install build dependencies (Linux)\n",
+    )
+    validate_texts(positive_plain_first_key)
 
     positive_condition_comment = dict(baseline)
     positive_condition_comment[pr] = replace_once(
