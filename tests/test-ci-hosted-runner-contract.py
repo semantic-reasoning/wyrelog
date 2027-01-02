@@ -379,6 +379,45 @@ EXPECTED_PLAIN_CONDITIONS = {
     ".github/workflows/codeql.yml": {},
 }
 
+# Every step-level continue-on-error is pinned too (#1676). It keeps a failed
+# step green, as `if: false` skips one, so a new step that sets it has to be
+# added here with its exact value.
+CONTINUE_ON_ERROR_TRUE = "true"
+SCCACHE_CONTINUE_ON_ERROR = (("Set up sccache", CONTINUE_ON_ERROR_TRUE),)
+
+COMMON_CI_CONTINUE_ON_ERROR = {
+    "build-posix": SCCACHE_CONTINUE_ON_ERROR,
+    "policy-write-focused-sanitizer": SCCACHE_CONTINUE_ON_ERROR,
+    "leak-detection": SCCACHE_CONTINUE_ON_ERROR,
+    "fact-mutation-focused-sanitizer": SCCACHE_CONTINUE_ON_ERROR,
+}
+
+EXPECTED_CONTINUE_ON_ERROR = {
+    ".github/workflows/ci-pr.yml": {
+        **COMMON_CI_CONTINUE_ON_ERROR,
+        "daemon-http-shared-fact": (
+            ("Capture daemon HTTP audit provenance", CONTINUE_ON_ERROR_TRUE),
+        ),
+        "build-windows": (
+            *SCCACHE_CONTINUE_ON_ERROR,
+            ("Restore vcpkg installed tree", CONTINUE_ON_ERROR_TRUE),
+            ("Save vcpkg binary packages", CONTINUE_ON_ERROR_TRUE),
+            ("Save vcpkg installed tree", CONTINUE_ON_ERROR_TRUE),
+            ("Save meson packagecache", CONTINUE_ON_ERROR_TRUE),
+        ),
+    },
+    ".github/workflows/ci-main.yml": {
+        **COMMON_CI_CONTINUE_ON_ERROR,
+        "build-windows": (
+            *SCCACHE_CONTINUE_ON_ERROR,
+            ("Restore vcpkg installed tree", CONTINUE_ON_ERROR_TRUE),
+            ("Save vcpkg installed tree", CONTINUE_ON_ERROR_TRUE),
+        ),
+    },
+    ".github/workflows/actionlint.yml": {},
+    ".github/workflows/codeql.yml": {},
+}
+
 # These exact action manifests were audited at the pinned commits. They are
 # node24 actions with no runs.pre and no Docker or composite-action indirection.
 CHECKOUT_ACTION = (
@@ -1164,6 +1203,27 @@ def validate_conditions(path: str, name: str, steps: tuple[Step, ...]) -> None:
         )
 
 
+def validate_continue_on_error(path: str, name: str, steps: tuple[Step, ...]) -> None:
+    actual = []
+    for step in steps:
+        value = step.value("continue-on-error")
+        if value is None:
+            continue
+        step_name = step.value("name")
+        if step_name is None:
+            reject(
+                "E_CONTINUE_ON_ERROR_NAME",
+                f"{path}:{name} step sets continue-on-error without a name",
+            )
+        actual.append((step_name, value))
+    expected = EXPECTED_CONTINUE_ON_ERROR[path].get(name, ())
+    if tuple(actual) != expected:
+        reject(
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+            f"{path}:{name} continue-on-error inventory drifted",
+        )
+
+
 def validate_workflow(path: str, text: str) -> dict[str, JobModel]:
     if "\r" in text:
         reject("E_LINE_ENDING", f"{path} must use LF line endings")
@@ -1203,6 +1263,7 @@ def validate_workflow(path: str, text: str) -> dict[str, JobModel]:
         validate_checkout(path, name, steps)
         validate_actions(path, name, steps)
         validate_conditions(path, name, steps)
+        validate_continue_on_error(path, name, steps)
         models[name] = JobModel(name, runs_on, matrix)
     return models
 
@@ -2089,6 +2150,109 @@ def run_self_test(root: Path) -> None:
             "E_CONDITION_NAME",
         ),
         (
+            "continue-on-error-offline-tests",
+            mutate_pair(
+                pr,
+                main,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Run offline restore tests under sanitizers\n",
+                    "      - name: Run offline restore tests under sanitizers\n"
+                    "        continue-on-error: true\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+        ),
+        (
+            "continue-on-error-codeql-analysis",
+            mutate(
+                codeql,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Perform CodeQL analysis\n",
+                    "      - name: Perform CodeQL analysis\n"
+                    "        continue-on-error: true\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+        ),
+        (
+            "continue-on-error-false-unlisted",
+            mutate(
+                main,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Run offline restore tests under sanitizers\n",
+                    "      - name: Run offline restore tests under sanitizers\n"
+                    "        continue-on-error: false\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+        ),
+        (
+            "continue-on-error-expression",
+            mutate(
+                pr,
+                lambda text: replace_once(
+                    text,
+                    "        id: sccache\n        continue-on-error: true\n",
+                    "        id: sccache\n        continue-on-error: ${{ true }}\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+        ),
+        (
+            "continue-on-error-dropped",
+            mutate(
+                pr,
+                lambda text: replace_once(
+                    text,
+                    "        if: ${{ always() && steps.compile_daemon_http.outcome == 'success' }}\n"
+                    "        continue-on-error: true\n",
+                    "        if: ${{ always() && steps.compile_daemon_http.outcome == 'success' }}\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+        ),
+        (
+            "continue-on-error-value-changed",
+            mutate(
+                main,
+                lambda text: replace_once(
+                    text,
+                    "        id: sccache\n        continue-on-error: true\n",
+                    "        id: sccache\n        continue-on-error: false\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+        ),
+        (
+            "continue-on-error-unpinned-job",
+            mutate(
+                pr,
+                lambda text: replace_once(
+                    text,
+                    "      - name: Install pinned Uncrustify\n",
+                    "      - name: Install pinned Uncrustify\n"
+                    "        continue-on-error: true\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_INVENTORY",
+        ),
+        (
+            "continue-on-error-unnamed",
+            mutate(
+                pr,
+                lambda text: replace_once(
+                    text,
+                    checkout_step + "\n",
+                    checkout_step
+                    + "\n      - continue-on-error: true\n        run: echo unchecked\n\n",
+                ),
+            ),
+            "E_CONTINUE_ON_ERROR_NAME",
+        ),
+        (
             "first-key-condition",
             mutate(
                 pr,
@@ -2420,6 +2584,18 @@ def run_self_test(root: Path) -> None:
         "        name: Install build dependencies (Linux)\n",
     )
     validate_texts(positive_plain_first_key)
+
+    positive_continue_first_key = dict(baseline)
+    positive_continue_first_key[main] = replace_once(
+        positive_continue_first_key[main],
+        "      - name: Set up sccache\n"
+        "        id: sccache\n"
+        "        continue-on-error: true\n",
+        "      - continue-on-error: true\n"
+        "        name: Set up sccache\n"
+        "        id: sccache\n",
+    )
+    validate_texts(positive_continue_first_key)
 
     positive_condition_comment = dict(baseline)
     positive_condition_comment[pr] = replace_once(

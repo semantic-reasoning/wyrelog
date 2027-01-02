@@ -2,7 +2,29 @@
 """Guard separation between regular and seam-enabled DuckDB targets."""
 
 from pathlib import Path
+import re
 import sys
+
+
+# A job ends at the next line that is not a comment and is indented less
+# than a job's fields: the next job header, or a top-level key (#1651, #1675).
+# Ending it at a named later job instead lets a check on this job pass by
+# matching text in a job that was added in between.
+NEXT_JOB = re.compile(r"^ {0,3}[^\s#]", re.M)
+
+
+def workflow_job(workflow, name):
+    header = f"  {name}:\n"
+    starts = [
+        match.start()
+        for match in re.finditer(rf"^{re.escape(header)}", workflow, re.M)
+    ]
+    if len(starts) != 1:
+        raise SystemExit(f"workflow job {name} must occur exactly once")
+    start = starts[0]
+    following = NEXT_JOB.search(workflow, start + len(header))
+    end = len(workflow) if following is None else following.start()
+    return workflow[start:end]
 
 
 root = Path(sys.argv[1])
@@ -70,9 +92,7 @@ for workflow_name in ("ci-pr.yml", "ci-main.yml"):
     workflow = (
         root / ".github" / "workflows" / workflow_name).read_text(
             encoding="utf-8")
-    job_start = workflow.index("  duckdb-checkpoint-seam:")
-    job_end = workflow.index("\n  daemon-http-shared-fact:", job_start)
-    job = workflow[job_start:job_end]
+    job = workflow_job(workflow, "duckdb-checkpoint-seam")
     required = (
         "os: [ubuntu-latest, macos-latest]",
         "timeout-minutes: 45",
