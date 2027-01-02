@@ -374,7 +374,8 @@ jobs:
       # families split out of it (#1649) run for up to several minutes; the
       # multiplier keeps a slow runner from turning that into a timeout.  The
       # registration guard compares the binary's case list with a committed
-      # manifest on both runners, so a case lost on macOS fails here (#1391).
+      # manifest on both runners, so a case lost on macOS fails here (#1391),
+      # and the suites guard fails a suite that selects no case (#1670).
       - name: Test offline backup and restore with secure DuckDB
         run: |
           meson compile -C build-secure-duckdb -j 3 \
@@ -385,6 +386,7 @@ jobs:
             wyctl
           meson test -C build-secure-duckdb --no-rebuild \
             fact-offline-backup-source-registrations \
+            fact-offline-backup-source-suites \
             fact-offline-backup-source \
             fact-offline-restore-tenant-replacement-select \
             fact-offline-restore-tenant-commit-v5-dispatch \
