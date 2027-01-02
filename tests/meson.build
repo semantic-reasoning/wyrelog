@@ -545,6 +545,10 @@ if get_option('enable_fact_store').allowed() and \
   # every non-Windows host and skip it at runtime, then regenerate the
   # manifest from a Linux build with
   # tools/check-glib-test-list.sh --print <binary>.
+  #
+  # An -r or -p names whole path components, while an -x is a string
+  # prefix.  fact-offline-backup-source-suites fails a suite below that
+  # selects no case, and a case that no suite, or two suites, select.
   test('fact-offline-backup-source', test_offline_backup_source,
     depends : wyctl_exe,
     args : ['--tap',
@@ -1233,6 +1237,20 @@ if get_option('enable_fact_store').allowed() and \
               files('test-fact-offline-backup-source.paths')],
       depends : test_offline_backup_source,
       timeout : 30,
+    )
+    # Every meson test that runs this binary must select at least one
+    # case, and together they must select each case of the manifest
+    # exactly once (#1670).  Only darwin-remount-run.sh runs the remount
+    # cases, and it lists them itself, so they are left unselected here.
+    test('fact-offline-backup-source-suites', python3,
+      args : [glib_test_suites_checker,
+              meson.project_build_root() / 'meson-info' / 'intro-tests.json',
+              test_offline_backup_source.full_path(),
+              files('test-fact-offline-backup-source.paths'),
+              '--unselected', '/fact-offline-backup-source/remount'],
+      depends : test_offline_backup_source,
+      env : python_strict_encoding_env,
+      timeout : 60,
     )
   endif
   # Only macOS skips these cases.  Every case of a skip row of
